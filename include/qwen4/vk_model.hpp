@@ -159,6 +159,10 @@ public:
     void snapshot_state();
     void restore_state();
 
+    // GEMV multi-row self-test: compares batch_m = 1..4 against separate single-row calls
+    // on real weights of every dense type present in the model. Returns true if all match.
+    bool verify_multrow_gemv(bool trace = false);
+
     // Synthetic 8192-token sparse QSA parity & multi-step execution self-test (Gate 4b)
     bool verify_synthetic_8k_qsa(bool trace = false);
 
@@ -273,6 +277,9 @@ private:
 
     void cmd_gemv(VkCommandBuffer cmd, const GpuTensor& w, uint32_t K, uint32_t N,
                   VkDeviceAddress x_addr, VkDeviceAddress y_addr) const;
+    void cmd_gemv_multi(VkCommandBuffer cmd, const GpuTensor& w, uint32_t K, uint32_t N,
+                        VkDeviceAddress x_addr, VkDeviceAddress y_addr,
+                        uint32_t batch_m, uint32_t in_stride, uint32_t out_stride) const;
     void cmd_rms_norm(VkCommandBuffer cmd, VkDeviceAddress x_addr, VkDeviceAddress w_addr,
                       VkDeviceAddress y_addr, uint32_t cols, uint32_t groups,
                       bool shared_weight) const;

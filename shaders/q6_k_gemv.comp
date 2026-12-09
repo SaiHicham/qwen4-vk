@@ -30,8 +30,18 @@ layout(push_constant) uniform PushConstants {
     uint K;
     uint N;
     uint flags;
-    uint _pad;
+    uint batch_m;
+    uint in_stride;
+    uint out_stride;
 } pc;
+
+float row_dot(vec2 q1, vec2 q2, vec2 q3, vec2 q4, float s0, float s2, float s4, float s6,
+              F32Vec2Ref x2, uint x_base2) {
+    return s0 * dot(q1, x2.v[x_base2 +  0u]) +
+           s2 * dot(q2, x2.v[x_base2 + 16u]) +
+           s4 * dot(q3, x2.v[x_base2 + 32u]) +
+           s6 * dot(q4, x2.v[x_base2 + 48u]);
+}
 
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
@@ -40,14 +50,57 @@ void main() {
 
     uint n_blocks = pc.K >> 8u;
     uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 210ul;
-    F32Vec2Ref x2 = F32Vec2Ref(pc.x_ptr);
 
     uint h = lane >> 4u;        // 0..1 (128-element half)
     uint t = lane & 15u;        // 0..15 pair index -> l = 2*t, 2*t+1
     uint is = t >> 3u;          // 0..1 (l/16)
     uint sc_base = 8u * h + is;
 
-    float acc = 0.0;
+    if (pc.batch_m <= 1u) {
+        F32Vec2Ref x2 = F32Vec2Ref(pc.x_ptr);
+        float acc = 0.0;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
+
+            uint ql_a = uint(blk.ql16[h * 32u + t]);
+            uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
+            uint qh_p = uint(blk.qh16[h * 16u + t]);
+
+            vec2 q1 = vec2(
+                float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+                float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+            vec2 q2 = vec2(
+                float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+                float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+            vec2 q3 = vec2(
+                float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+                float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+            vec2 q4 = vec2(
+                float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+                float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+
+            float s0 = float(blk.scales[sc_base + 0u]);
+            float s2 = float(blk.scales[sc_base + 2u]);
+            float s4 = float(blk.scales[sc_base + 4u]);
+            float s6 = float(blk.scales[sc_base + 6u]);
+
+            uint x_base2 = (b << 7u) + (h << 6u) + t;
+            acc += float(blk.d) * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x2, x_base2);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            OutRef(pc.y_ptr).v[row] = acc;
+        }
+        return;
+    }
+
+    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
+    F32Vec2Ref x0 = F32Vec2Ref(pc.x_ptr);
+    F32Vec2Ref x1 = F32Vec2Ref(pc.x_ptr + xs);
+    F32Vec2Ref x2v = F32Vec2Ref(pc.x_ptr + 2ul * xs);
+    F32Vec2Ref x3 = F32Vec2Ref(pc.x_ptr + 3ul * xs);
+
+    vec4 acc = vec4(0.0);
     for (uint b = 0u; b < n_blocks; ++b) {
         Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
 
@@ -72,19 +125,22 @@ void main() {
         float s2 = float(blk.scales[sc_base + 2u]);
         float s4 = float(blk.scales[sc_base + 4u]);
         float s6 = float(blk.scales[sc_base + 6u]);
+        const float dd = float(blk.d);
 
         uint x_base2 = (b << 7u) + (h << 6u) + t;
-        float block_dot =
-            s0 * dot(q1, x2.v[x_base2 +  0u]) +
-            s2 * dot(q2, x2.v[x_base2 + 16u]) +
-            s4 * dot(q3, x2.v[x_base2 + 32u]) +
-            s6 * dot(q4, x2.v[x_base2 + 48u]);
-
-        acc += float(blk.d) * block_dot;
+        acc.x += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x0, x_base2);
+        if (pc.batch_m > 1u) acc.y += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x1, x_base2);
+        if (pc.batch_m > 2u) acc.z += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x2v, x_base2);
+        if (pc.batch_m > 3u) acc.w += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x3, x_base2);
     }
 
     acc = subgroupAdd(acc);
     if (lane == 0u) {
-        OutRef(pc.y_ptr).v[row] = acc;
+        OutRef y0 = OutRef(pc.y_ptr);
+        y0.v[row] = acc.x;
+        const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+        if (pc.batch_m > 1u) OutRef(pc.y_ptr + ys).v[row] = acc.y;
+        if (pc.batch_m > 2u) OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+        if (pc.batch_m > 3u) OutRef(pc.y_ptr + 3ul * ys).v[row] = acc.w;
     }
 }

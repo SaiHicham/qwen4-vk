@@ -1,4 +1,4 @@
-#include "qwen4/vk_model.hpp"
+﻿#include "qwen4/vk_model.hpp"
 #include "qwen4/quant.hpp"
 
 #include <algorithm>
@@ -23,9 +23,11 @@ struct GemvPC {
     uint32_t K = 0;
     uint32_t N = 0;
     uint32_t flags = 0;
-    uint32_t pad = 0;
+    uint32_t batch_m = 1;
+    uint32_t in_stride = 0;
+    uint32_t out_stride = 0;
 };
-static_assert(sizeof(GemvPC) == 40);
+static_assert(sizeof(GemvPC) == 48);
 
 struct IqMoePC {
     uint64_t a_ptr = 0;
@@ -3695,6 +3697,152 @@ void VkQwen4Model::copy_current_R_to_seed() {
     ctx_->cmd_barrier_transfer_to_compute(cmd);
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(seed_copy2)");
     ctx_->submit_and_wait(cmd);
+}
+
+void VkQwen4Model::cmd_gemv_multi(
+    VkCommandBuffer cmd,
+    const GpuTensor& w,
+    uint32_t K,
+    uint32_t N,
+    VkDeviceAddress x_addr,
+    VkDeviceAddress y_addr,
+    uint32_t batch_m,
+    uint32_t in_stride,
+    uint32_t out_stride) const {
+    const ComputePipeline& pipe = gemv_pipeline_for(w.type);
+    GemvPC pc;
+    pc.a_ptr = w.addr;
+    pc.x_ptr = x_addr;
+    pc.y_ptr = y_addr;
+    pc.K = K;
+    pc.N = N;
+    pc.flags = 0u;
+    pc.batch_m = batch_m;
+    pc.in_stride = in_stride;
+    pc.out_stride = out_stride;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+    vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+}
+
+bool VkQwen4Model::verify_multrow_gemv(bool trace) {
+    struct Case {
+        const GpuTensor* w;
+        const char* label;
+        uint32_t K, N;
+    };
+    std::vector<Case> cases;
+    auto consider = [&](const GpuTensor& t, const char* label) {
+        if (t.buffer == VK_NULL_HANDLE || t.ne[0] < 4 || t.ne[1] == 0) return;
+        for (const auto& c : cases) {
+            if (c.w->type == t.type) return;
+        }
+        cases.push_back(Case{&t, label, t.ne[0], t.ne[1]});
+    };
+    for (const auto& lw : layers_) {
+        consider(lw.attn_q, "attn_q");
+        consider(lw.attn_k, "attn_k");
+        consider(lw.attn_v, "attn_v");
+        consider(lw.attn_output, "attn_output");
+        consider(lw.indexer_q_proj, "indexer_q_proj");
+        consider(lw.indexer_k_proj, "indexer_k_proj");
+        consider(lw.ffn_gate_inp, "ffn_gate_inp");
+        consider(lw.ffn_gate_shexp, "ffn_gate_shexp");
+        consider(lw.ffn_up_shexp, "ffn_up_shexp");
+        consider(lw.ffn_down_shexp, "ffn_down_shexp");
+        consider(lw.hc_attn_down_inject, "hc_attn_down_inject");
+        consider(lw.hc_attn_up, "hc_attn_up");
+        if (lw.ssm_out.buffer != VK_NULL_HANDLE) consider(lw.ssm_out, "ssm_out");
+        if (lw.attn_qkv_gate.buffer != VK_NULL_HANDLE) consider(lw.attn_qkv_gate, "attn_qkv_gate");
+        if (lw.ple_conv1d.buffer != VK_NULL_HANDLE) consider(lw.ple_conv1d, "ple_conv1d");
+    }
+    consider(output_, "output");
+
+    bool all_ok = true;
+    const uint32_t max_rows = 4;
+    for (const auto& c : cases) {
+        const uint32_t K = c.K, N = c.N;
+        GpuTensor x = alloc_->alloc(MemoryPoolKind::ReBar, static_cast<uint64_t>(max_rows) * K * sizeof(float), GgmlType::F32);
+        GpuTensor y1 = alloc_->alloc(MemoryPoolKind::DeviceLocal, static_cast<uint64_t>(max_rows) * N * sizeof(float), GgmlType::F32);
+        GpuTensor y2 = alloc_->alloc(MemoryPoolKind::DeviceLocal, static_cast<uint64_t>(max_rows) * max_rows * N * sizeof(float), GgmlType::F32);
+        GpuTensor h1 = alloc_->alloc(MemoryPoolKind::HostCached, static_cast<uint64_t>(max_rows) * N * sizeof(float), GgmlType::F32);
+        GpuTensor h2 = alloc_->alloc(MemoryPoolKind::HostCached, static_cast<uint64_t>(max_rows) * max_rows * N * sizeof(float), GgmlType::F32);
+
+        float* xm = static_cast<float*>(x.mapped);
+        uint32_t rng = 12345u;
+        for (uint64_t i = 0; i < static_cast<uint64_t>(max_rows) * K; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            xm[i] = (static_cast<float>(rng >> 8) / 16777216.0f - 0.5f) * 2.0f;
+        }
+
+        auto record = [&](VkCommandBuffer cmd) {
+            for (uint32_t m = 0; m < max_rows; ++m) {
+                cmd_gemv(cmd, *c.w, K, N, x.addr + static_cast<uint64_t>(m) * K * sizeof(float),
+                         y1.addr + static_cast<uint64_t>(m) * N * sizeof(float));
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+            }
+            for (uint32_t m = 1; m <= max_rows; ++m) {
+                cmd_gemv_multi(cmd, *c.w, K, N, x.addr,
+                               y2.addr + static_cast<uint64_t>(m - 1) * max_rows * N * sizeof(float),
+                               m, K, N);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+            }
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            VkBufferCopy c1{};
+            c1.srcOffset = y1.buffer_offset;
+            c1.dstOffset = h1.buffer_offset;
+            c1.size = static_cast<uint64_t>(max_rows) * N * sizeof(float);
+            vkCmdCopyBuffer(cmd, y1.buffer, h1.buffer, 1, &c1);
+            VkBufferCopy c2{};
+            c2.srcOffset = y2.buffer_offset;
+            c2.dstOffset = h2.buffer_offset;
+            c2.size = static_cast<uint64_t>(max_rows) * max_rows * N * sizeof(float);
+            vkCmdCopyBuffer(cmd, y2.buffer, h2.buffer, 1, &c2);
+            ctx_->cmd_barrier_transfer_to_host(cmd);
+        };
+
+        VkCommandBuffer cmd = cmd_state_->cmd_a;
+        vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(gemv_parity)");
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(gemv_parity)");
+        record(cmd);
+        vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(gemv_parity)");
+        ctx_->submit_and_wait(cmd);
+
+        const float* p1 = static_cast<const float*>(h1.mapped);
+        const float* p2 = static_cast<const float*>(h2.mapped);
+        for (uint32_t m = 1; m <= max_rows; ++m) {
+            float maxd = 0.0f;
+            uint32_t worst = 0;
+            for (uint32_t r = 0; r < m; ++r) {
+                for (uint32_t i = 0; i < N; ++i) {
+                    const float a = p1[static_cast<size_t>(r) * N + i];
+                    const float b = p2[static_cast<size_t>(m - 1) * max_rows * N + static_cast<size_t>(r) * N + i];
+                    const float dd = std::fabs(a - b);
+                    if (dd > maxd) { maxd = dd; worst = i; }
+                }
+            }
+            const bool ok = maxd < 1e-4f;
+            all_ok = all_ok && ok;
+            if (trace) {
+                std::printf("[gemv-parity] %-20s type=%-7s K=%-5u N=%-7u M=%u max|d|=%.3e %s\n",
+                            c.label, ggml_type_name(c.w->type), K, N, m, maxd, ok ? "PASS" : "FAIL");
+            }
+        }
+    }
+    return all_ok;
 }
 
 void VkQwen4Model::snapshot_state() {

@@ -30,8 +30,26 @@ layout(push_constant) uniform PushConstants {
     uint K;
     uint N;
     uint flags; // 0 = FP32 activations; 1 = Q8_0 on-the-fly DP4A (dotPacked4x8EXT)
-    uint _pad;
+    uint batch_m;
+    uint in_stride;
+    uint out_stride;
 } pc;
+
+// DP4A row: quantize the 4 activation components on the fly (subgroup-wide amax).
+float dp_row(vec4 xv, int pw) {
+    float amax = max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w)));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    float dx = amax / 127.0;
+    float idx = (dx != 0.0) ? (1.0 / dx) : 0.0;
+    ivec4 qx = clamp(ivec4(roundEven(xv * idx)), ivec4(-127), ivec4(127));
+    uint px = (uint(qx.x) & 0xFFu) |
+              ((uint(qx.y) & 0xFFu) << 8u) |
+              ((uint(qx.z) & 0xFFu) << 16u) |
+              ((uint(qx.w) & 0xFFu) << 24u);
+    return dx * float(dotPacked4x8EXT(pw, int(px)));
+}
 
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
@@ -40,13 +58,52 @@ void main() {
 
     uint n_blocks = pc.K >> 5u;
     uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 34ul;
-    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
 
     uint blk_lane = lane >> 3u; // 0..3 blocks in parallel across 32 lanes
     uint grp = lane & 7u;       // 0..7 uint32 groups per 32-element block
 
-    float acc = 0.0;
+    if (pc.batch_m <= 1u) {
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+        float acc = 0.0;
+        if (pc.flags == 0u) {
+            for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+                uint b = b0 + blk_lane;
+                if (b < n_blocks) {
+                    Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                    uint lo = uint(blk.qs16[grp * 2u]);
+                    uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                    int pw = int(lo | (hi << 16u));
+                    vec4 wv = vec4(
+                        float(bitfieldExtract(pw,  0, 8)),
+                        float(bitfieldExtract(pw,  8, 8)),
+                        float(bitfieldExtract(pw, 16, 8)),
+                        float(bitfieldExtract(pw, 24, 8)));
+                    acc += float(blk.d) * dot(wv, x4.v[b * 8u + grp]);
+                }
+            }
+        } else {
+            for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+                uint b = b0 + blk_lane;
+                if (b < n_blocks) {
+                    Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                    uint lo = uint(blk.qs16[grp * 2u]);
+                    uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                    int pw = int(lo | (hi << 16u));
+                    vec4 xv = x4.v[b * 8u + grp];
+                    acc += float(blk.d) * dp_row(xv, pw);
+                }
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            OutRef(pc.y_ptr).v[row] = acc;
+        }
+        return;
+    }
 
+    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
+    const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+    vec4 acc = vec4(0.0);
     if (pc.flags == 0u) {
         for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
             uint b = b0 + blk_lane;
@@ -60,7 +117,12 @@ void main() {
                     float(bitfieldExtract(pw,  8, 8)),
                     float(bitfieldExtract(pw, 16, 8)),
                     float(bitfieldExtract(pw, 24, 8)));
-                acc += float(blk.d) * dot(wv, x4.v[b * 8u + grp]);
+                const float dd = float(blk.d);
+                uint xi = b * 8u + grp;
+                acc.x += dd * dot(wv, F32Vec4Ref(pc.x_ptr).v[xi]);
+                if (pc.batch_m > 1u) acc.y += dd * dot(wv, F32Vec4Ref(pc.x_ptr + xs).v[xi]);
+                if (pc.batch_m > 2u) acc.z += dd * dot(wv, F32Vec4Ref(pc.x_ptr + 2ul * xs).v[xi]);
+                if (pc.batch_m > 3u) acc.w += dd * dot(wv, F32Vec4Ref(pc.x_ptr + 3ul * xs).v[xi]);
             }
         }
     } else {
@@ -71,28 +133,22 @@ void main() {
                 uint lo = uint(blk.qs16[grp * 2u]);
                 uint hi = uint(blk.qs16[grp * 2u + 1u]);
                 int pw = int(lo | (hi << 16u));
-
-                vec4 xv = x4.v[b * 8u + grp];
-                float amax = max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w)));
-                amax = max(amax, subgroupShuffleXor(amax, 1u));
-                amax = max(amax, subgroupShuffleXor(amax, 2u));
-                amax = max(amax, subgroupShuffleXor(amax, 4u));
-
-                float dx = amax / 127.0;
-                float idx = (dx != 0.0) ? (1.0 / dx) : 0.0;
-                ivec4 qx = clamp(ivec4(roundEven(xv * idx)), ivec4(-127), ivec4(127));
-                uint px = (uint(qx.x) & 0xFFu) |
-                          ((uint(qx.y) & 0xFFu) << 8u) |
-                          ((uint(qx.z) & 0xFFu) << 16u) |
-                          ((uint(qx.w) & 0xFFu) << 24u);
-                int dp = dotPacked4x8EXT(pw, int(px));
-                acc += (float(blk.d) * dx) * float(dp);
+                const float dd = float(blk.d);
+                uint xi = b * 8u + grp;
+                acc.x += dd * dp_row(F32Vec4Ref(pc.x_ptr).v[xi], pw);
+                if (pc.batch_m > 1u) acc.y += dd * dp_row(F32Vec4Ref(pc.x_ptr + xs).v[xi], pw);
+                if (pc.batch_m > 2u) acc.z += dd * dp_row(F32Vec4Ref(pc.x_ptr + 2ul * xs).v[xi], pw);
+                if (pc.batch_m > 3u) acc.w += dd * dp_row(F32Vec4Ref(pc.x_ptr + 3ul * xs).v[xi], pw);
             }
         }
     }
 
     acc = subgroupAdd(acc);
     if (lane == 0u) {
-        OutRef(pc.y_ptr).v[row] = acc;
+        OutRef y0 = OutRef(pc.y_ptr);
+        y0.v[row] = acc.x;
+        if (pc.batch_m > 1u) OutRef(pc.y_ptr + ys).v[row] = acc.y;
+        if (pc.batch_m > 2u) OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+        if (pc.batch_m > 3u) OutRef(pc.y_ptr + 3ul * ys).v[row] = acc.w;
     }
 }

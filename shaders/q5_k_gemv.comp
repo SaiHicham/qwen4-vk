@@ -29,7 +29,9 @@ layout(push_constant) uniform PushConstants {
     uint K;
     uint N;
     uint flags;
-    uint _pad;
+    uint batch_m;
+    uint in_stride;
+    uint out_stride;
 } pc;
 
 uint get_scale_byte(Q5KBlockRef b, uint idx) {
@@ -47,6 +49,10 @@ void get_scale_min_k4(Q5KBlockRef b, uint j, out uint sc, out uint m) {
     }
 }
 
+float contrib(vec4 q, vec4 x, float d, float mm) {
+    return d * dot(q, x) - mm * ((x.x + x.y) + (x.z + x.w));
+}
+
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
     uint lane = gl_LocalInvocationID.x;
@@ -54,14 +60,64 @@ void main() {
 
     uint n_blocks = pc.K >> 8u;
     uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 176ul;
-    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
 
     uint c = lane >> 3u;
     uint g = lane & 7u;
     uint sh0 = 2u * c;
     uint sh1 = sh0 + 1u;
 
-    float acc = 0.0;
+    if (pc.batch_m <= 1u) {
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+        float acc = 0.0;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
+
+            uint sc0, m0, sc1, m1;
+            get_scale_min_k4(blk, 2u * c + 0u, sc0, m0);
+            get_scale_min_k4(blk, 2u * c + 1u, sc1, m1);
+
+            float d_f = float(blk.d);
+            float dmin_f = float(blk.dmin);
+            float d1 = d_f * float(sc0);
+            float m1_f = dmin_f * float(m0);
+            float d2 = d_f * float(sc1);
+            float m2_f = dmin_f * float(m1);
+
+            uint qw = blk.ql32[lane];
+            uint qhw = blk.qh32[g];
+
+            vec4 q_lo = vec4(
+                float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
+                float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
+                float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
+                float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+            vec4 q_hi = vec4(
+                float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
+                float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
+                float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
+                float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
+
+            uint x_base4 = (b << 6u) + (c << 4u) + g;
+            vec4 x_lo = x4.v[x_base4];
+            vec4 x_hi = x4.v[x_base4 + 8u];
+
+            acc += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+            acc += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            OutRef(pc.y_ptr).v[row] = acc;
+        }
+        return;
+    }
+
+    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
+    F32Vec4Ref x0 = F32Vec4Ref(pc.x_ptr);
+    F32Vec4Ref x1 = F32Vec4Ref(pc.x_ptr + xs);
+    F32Vec4Ref x2v = F32Vec4Ref(pc.x_ptr + 2ul * xs);
+    F32Vec4Ref x3 = F32Vec4Ref(pc.x_ptr + 3ul * xs);
+
+    vec4 acc = vec4(0.0);
     for (uint b = 0u; b < n_blocks; ++b) {
         Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
 
@@ -91,15 +147,34 @@ void main() {
             float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
 
         uint x_base4 = (b << 6u) + (c << 4u) + g;
-        vec4 x_lo = x4.v[x_base4];
-        vec4 x_hi = x4.v[x_base4 + 8u];
-
-        acc += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
-        acc += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        vec4 x_lo = x0.v[x_base4];
+        vec4 x_hi = x0.v[x_base4 + 8u];
+        acc.x += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+        acc.x += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        if (pc.batch_m > 1u) {
+            x_lo = x1.v[x_base4]; x_hi = x1.v[x_base4 + 8u];
+            acc.y += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+            acc.y += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        }
+        if (pc.batch_m > 2u) {
+            x_lo = x2v.v[x_base4]; x_hi = x2v.v[x_base4 + 8u];
+            acc.z += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+            acc.z += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        }
+        if (pc.batch_m > 3u) {
+            x_lo = x3.v[x_base4]; x_hi = x3.v[x_base4 + 8u];
+            acc.w += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+            acc.w += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        }
     }
 
     acc = subgroupAdd(acc);
     if (lane == 0u) {
-        OutRef(pc.y_ptr).v[row] = acc;
+        OutRef y0 = OutRef(pc.y_ptr);
+        y0.v[row] = acc.x;
+        const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+        if (pc.batch_m > 1u) OutRef(pc.y_ptr + ys).v[row] = acc.y;
+        if (pc.batch_m > 2u) OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+        if (pc.batch_m > 3u) OutRef(pc.y_ptr + 3ul * ys).v[row] = acc.w;
     }
 }

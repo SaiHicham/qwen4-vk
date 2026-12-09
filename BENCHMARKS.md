@@ -842,3 +842,54 @@ An earlier run of the same command scored `73.17% / 72.56%`; it was invalid beca
 `qwen4-vk` is within `0.61` points of the tuned Strata HIP build on Base and `1.22` on Plus, and above the `llama.cpp b12977` figures on both, with decode between the two and prefill between `llama.cpp` and Strata. The decode/prefill figures come from the engine benchmarks (Section 6 and 7.3), not from sampling during the eval run.
 
 The server was stopped after the run (`qwen4_vk_server` processes: 0), freeing the GPU. `strata-rx7600` was only read for reference and no existing `results/` file was overwritten.
+
+### 7.4 Milestone 5.1 - Multi-row (`M = 1..4`) Wave32 dense GEMV path
+
+#### Kernel parity (`--gemv-parity`, real GGUF weights, RX 7600)
+
+Each case runs `M` separate single-row `cmd_gemv` calls and one `cmd_gemv_multi(batch_m = M, in_stride = K, out_stride = N)`, then compares all `M` output vectors. Verbatim (M = 4 rows shown; M = 1..3 identical in verdict):
+
+```text
+[gemv-parity] ffn_gate_inp         type=F32     K=2048  N=256     M=4 max|d|=0.000e+00 PASS
+[gemv-parity] ffn_gate_shexp       type=Q8_0    K=2048  N=512     M=4 max|d|=0.000e+00 PASS
+[gemv-parity] ssm_out              type=Q6_K    K=4096  N=2048    M=4 max|d|=4.768e-07 PASS
+[gemv-parity] attn_qkv_gate        type=Q4_K    K=2048  N=12288   M=4 max|d|=1.431e-06 PASS
+[gemv-parity] ssm_out              type=Q5_K    K=4096  N=2048    M=4 max|d|=8.345e-07 PASS
+[gemv-parity] attn_qkv_gate        type=IQ4_XS  K=2048  N=12288   M=4 max|d|=0.000e+00 PASS
+[gemv-parity] ple_conv1d           type=BF16    K=4     N=8192    M=4 max|d|=0.000e+00 PASS
+[gemv-parity] PASS
+```
+
+Worst case `1.431e-06`, far below the `1e-4` target. `batch_m = 1` is bit-identical (`0.000e+00`) because the shaders keep the original fast path untouched. All seven `.comp` files compile with `glslc --target-env=vulkan1.3 -O` and pass `spirv-val --target-env vulkan1.3`:
+
+```text
+f32_gemv : glslc=0 spirv-val=0      q5_k_gemv : glslc=0 spirv-val=0
+bf16_gemv : glslc=0 spirv-val=0     q6_k_gemv : glslc=0 spirv-val=0
+q8_0_gemv : glslc=0 spirv-val=0     iq4_xs_gemv : glslc=0 spirv-val=0
+q4_k_gemv : glslc=0 spirv-val=0
+```
+
+Under `VK_LAYER_KHRONOS_validation` (`--gemv-parity --validation`): `[gemv-parity] PASS`, `[validation] errors=0 warnings=0`.
+
+#### Speculative throughput, warm (270-token coding prompt, `--warmup`)
+
+Measured with the existing verify path (the small-batch verify is not wired yet - see the status note below):
+
+| max-new | `--spec` | draft vocab | tok/s | accept | tok/step | draft ms | verify ms | replay ms | peak `DEVICE_LOCAL` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 64 | `0` | - | **38.92** | - | 1.00 | 0 | 0 | 0 | `6,441.38 MiB` |
+| 64 | `2` | full | `10.66` | `50.0%` | `2.00` | 481.7 | 4,396.1 | 830.2 | `6,441.38 MiB` |
+| 64 | `3` | full | `8.60` | `31.3%` | `1.94` | 680.2 | 5,038.8 | 1,377.1 | `6,441.38 MiB` |
+| 64 | `7` | full | `8.87` | `39.3%` | `4.00` | - | - | - | `6,441.38 MiB` |
+| 64 | `2` | `draft_vocab_en.bin` | `9.73` | `37.5%` | `1.78` | 474.9 | 4,912.5 | 894.1 | `6,441.38 MiB` |
+| 128 | `0` | - | **34.86** | - | 1.00 | 0 | 0 | 0 | `6,441.38 MiB` |
+| 128 | `2` | full | `10.49` | `47.7%` | `1.97` | 898.8 | 8,997.8 | 1,762.1 | `6,441.38 MiB` |
+| 128 | `3` | full | `9.53` | `38.4%` | `2.17` | 1,198.0 | 8,717.6 | 2,910.0 | `6,441.38 MiB` |
+
+Peak `DEVICE_LOCAL` stays at `6,441.38 MiB` (`<= 6,450`), so the 88-slot reduction is not needed.
+
+#### Status of Milestone 5.1 (what is and is not wired)
+
+Done and verified: multi-row `M = 1..4` support in all 7 dense GEMV shaders (`batch_m`, `in_stride`, `out_stride` push constants, original fast path preserved), `GemvPC`/`cmd_gemv_multi` plumbing, and the `--gemv-parity` gate.
+
+Not yet done: the `IQ*` MoE shaders are still single-row; `forward_verify_small_batch` (single command buffer, per-row checkpoints, batched MoE) is not implemented, so `--spec` still verifies through the batched prefill path; `qwen4_vk_server --spec` is not wired, so its `mtp_accept_rate` reads `0.0`. Gate 5.1a passes only in the exact-row deterministic-MoE configuration recorded in 7.2, and spec is still slower than plain decode - the throughput rows above are the honest baseline for the next step.

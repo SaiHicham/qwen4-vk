@@ -867,6 +867,7 @@ int main(int argc, char** argv) {
         bool warmup = false;
         bool verify_parity = false;
         bool exact_rows = false;
+        bool gemv_parity = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -930,6 +931,8 @@ int main(int argc, char** argv) {
                 verify_parity = true;
             } else if (arg == "--exact-rows") {
                 exact_rows = true;
+            } else if (arg == "--gemv-parity") {
+                gemv_parity = true;
             } else if (arg == "-h" || arg == "--help") {
                 print_usage(argv[0]);
                 return 0;
@@ -989,6 +992,17 @@ int main(int argc, char** argv) {
                   << " slots of 10240, " << std::setprecision(1)
                   << (100.0 * cs.total_slots / 10240.0) << "%)\n";
         print_budget("VRAM Budget (WDDM Guardrail < 6.60 GiB)", snap);
+
+        if (gemv_parity) {
+            const bool ok = vk_model.verify_multrow_gemv(true);
+            std::printf("[gemv-parity] %s\n", ok ? "PASS" : "FAIL");
+            if (validation) {
+                std::printf("[validation] errors=%llu warnings=%llu\n",
+                            (unsigned long long) ctx.validation_errors(),
+                            (unsigned long long) ctx.validation_warnings());
+            }
+            return ok ? 0 : 1;
+        }
 
         if (verify_parity) {
             const auto ids = tok.encode(default_coding_prompt(), true);

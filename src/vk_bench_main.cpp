@@ -1,4 +1,4 @@
-#include "qwen4/cpu_moe_pool.hpp"
+﻿#include "qwen4/cpu_moe_pool.hpp"
 #include "qwen4/gguf.hpp"
 #include "qwen4/quant.hpp"
 #include "qwen4/vk_alloc.hpp"
@@ -38,9 +38,11 @@ struct GemvPushConstants {
     uint32_t K = 0;
     uint32_t N = 0;
     uint32_t flags = 0;
-    uint32_t pad = 0;
+    uint32_t batch_m = 1;
+    uint32_t in_stride = 0;
+    uint32_t out_stride = 0;
 };
-static_assert(sizeof(GemvPushConstants) == 40, "PushConstant struct size mismatch");
+static_assert(sizeof(GemvPushConstants) == 48, "PushConstant struct size mismatch");
 
 struct IqMoePushConstants {
     uint64_t a_ptr = 0;
