@@ -144,3 +144,18 @@ target_compile_definitions(qwen4_vk_ref PRIVATE
 if(MSVC)
     target_compile_options(qwen4_vk_ref PRIVATE /W4 /EHsc /utf-8 /fp:precise $<$<CONFIG:Release>:/O2;/arch:AVX2>)
 endif()
+
+add_executable(qwen4_vk_server
+    src/server_main.cpp
+)
+add_dependencies(qwen4_vk_server qwen4_shaders)
+target_include_directories(qwen4_vk_server PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(qwen4_vk_server PRIVATE qwen4_core Vulkan::Vulkan ws2_32)
+target_compile_definitions(qwen4_vk_server PRIVATE
+    QWEN4_DEFAULT_SHADER_DIR="${QWEN4_SHADER_OUTPUT_DIR}"
+)
+if(MSVC)
+    target_compile_options(qwen4_vk_server PRIVATE /W4 /EHsc /utf-8 /fp:precise $<$<CONFIG:Release>:/O2;/arch:AVX2>)
+endif()

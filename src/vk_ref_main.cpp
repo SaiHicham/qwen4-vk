@@ -578,6 +578,259 @@ void print_batched_bench_pass(const char* title, const BatchedBenchPass& bp, con
               << "    Greedy Sample: \"" << escape_printable(bp.generated_text) << "\"\n";
 }
 
+struct SpecMetrics {
+    std::vector<int32_t> tokens;
+    uint64_t drafts = 0;
+    uint64_t accepted = 0;
+    uint64_t steps = 0;
+    uint64_t verify_tokens = 0;
+    uint64_t replay_tokens = 0;
+    double total_ms = 0.0;
+    double draft_ms = 0.0;
+    double verify_ms = 0.0;
+    double replay_ms = 0.0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    double prefill_ms = 0.0;
+    double verify_cpu_moe_ms = 0.0;
+    double verify_gpu_moe_ms = 0.0;
+    double verify_gpu_dense_ms = 0.0;
+    double draft_head_ms = 0.0;
+};
+
+int32_t argmax_restricted(const std::vector<float>& logits, const std::vector<int32_t>* vocab) {
+    int32_t best = -1;
+    float bv = -std::numeric_limits<float>::infinity();
+    if (vocab == nullptr) {
+        for (size_t i = 0; i < logits.size(); ++i) {
+            if (logits[i] > bv) { bv = logits[i]; best = static_cast<int32_t>(i); }
+        }
+        return best;
+    }
+    for (int32_t id : *vocab) {
+        if (id < 0 || static_cast<size_t>(id) >= logits.size()) continue;
+        if (logits[id] > bv) { bv = logits[id]; best = id; }
+    }
+    return best;
+}
+
+SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
+                          const std::vector<int32_t>& ids, int spec, uint32_t max_new,
+                          const std::vector<int32_t>* draft_vocab, uint32_t window,
+                          bool exact_rows = false) {
+    using clk = std::chrono::steady_clock;
+    vk_model.reset_state();
+    vk_model.reset_expert_cache_stats();
+
+    SpecMetrics sm;
+    const uint32_t chunk = VkQwen4Model::kPrefillChunk;
+    const auto t0 = clk::now();
+
+    std::vector<float> logits;
+    VkPrefillTimings pft{};
+    vk_model.forward_prefill(ids, true, &logits, &pft);
+    sm.prefill_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    const uint32_t p = static_cast<uint32_t>(ids.size());
+
+    const bool spec_on = (spec > 0) && vk_model.mtp_available();
+    if (spec_on) {
+        // Bring the MTP up to the end of the prompt over the last `window` positions.
+        // All needed R rows live in the last prefill chunk.
+        const uint32_t chunk_start = ((p - 1) / chunk) * chunk;
+        uint32_t j0 = (p > window) ? (p - window) : 1;
+        j0 = std::max(1u, (j0 / 4) * 4);
+        if (j0 <= chunk_start) j0 = std::min(p - 1, chunk_start + 4);
+        for (uint32_t j = j0; j < p; ++j) {
+            vk_model.forward_mtp_token(ids[j], vk_model.prefill_row_addr(j - 1 - chunk_start), false, nullptr);
+        }
+    }
+
+    int32_t x = argmax_restricted(logits, nullptr);
+    while (sm.tokens.size() < max_new) {
+        sm.tokens.push_back(x);
+        if (sm.tokens.size() >= max_new) break;
+
+        if (!spec_on) {
+            VkForwardTimings t{};
+            vk_model.forward_token(x, true, &logits, &t);
+            sm.total_ms += t.total_ms;
+            sm.hits += t.moe_hits;
+            sm.misses += t.moe_misses;
+            x = argmax_restricted(logits, nullptr);
+            continue;
+        }
+
+        const uint32_t pos = vk_model.pos();
+        const uint32_t seed_row = vk_model.prefill_last_rows() - 1;
+        VkDeviceAddress seed = vk_model.prefill_row_addr(seed_row);
+        if (exact_rows) {
+            vk_model.copy_current_R_to_seed();
+            seed = vk_model.mtp_seed_addr();
+        } else {
+            vk_model.copy_prefill_row_to_seed(seed_row);
+        }
+        vk_model.snapshot_state();
+
+        std::vector<int32_t> drafts;
+        int32_t cur = x;
+        for (int k = 0; k < spec; ++k) {
+            VkForwardTimings t{};
+            std::vector<float> mtp_logits;
+            vk_model.forward_mtp_token(cur, seed, true, &mtp_logits, &t);
+            sm.draft_ms += t.total_ms;
+            ++sm.drafts;
+            const int32_t d = argmax_restricted(mtp_logits, draft_vocab);
+            drafts.push_back(d);
+            if (exact_rows) {
+                vk_model.copy_current_R_to_seed();
+                seed = vk_model.mtp_seed_addr();
+            } else {
+                seed = vk_model.scratch_R_addr();
+            }
+            cur = d;
+        }
+
+        std::vector<int32_t> verify;
+        verify.push_back(x);
+        for (int32_t d : drafts) verify.push_back(d);
+
+        std::vector<std::vector<float>> row_logits;
+        std::vector<float> last_logits;
+        VkPrefillTimings vt{};
+        const auto tv0 = clk::now();
+        if (exact_rows) {
+            row_logits.resize(verify.size());
+            for (size_t k = 0; k < verify.size(); ++k) {
+                VkForwardTimings t{};
+                vk_model.forward_token(verify[k], true, &row_logits[k], &t);
+                sm.verify_gpu_dense_ms += t.total_ms;
+            }
+            last_logits = row_logits.back();
+        } else {
+            vk_model.forward_prefill_rows(verify, &row_logits, &last_logits, &vt);
+            sm.verify_cpu_moe_ms += vt.cpu_moe_ms;
+            sm.verify_gpu_moe_ms += vt.gpu_moe_ms;
+            sm.verify_gpu_dense_ms += vt.gpu_dense_ms;
+        }
+        sm.verify_ms += std::chrono::duration<double, std::milli>(clk::now() - tv0).count();
+        sm.verify_tokens += verify.size();
+
+        int r = 0;
+        for (int k = 0; k < spec; ++k) {
+            if (drafts[k] == argmax_restricted(row_logits[k], nullptr)) ++r;
+            else break;
+        }
+        sm.accepted += r;
+        ++sm.steps;
+
+        bool done = false;
+        for (int k = 0; k < r; ++k) {
+            sm.tokens.push_back(drafts[k]);
+            if (sm.tokens.size() >= max_new) { done = true; break; }
+        }
+        if (done) break;
+        const int32_t bonus = argmax_restricted(row_logits[r], nullptr);
+
+        if (r == spec) {
+            logits = row_logits.back();
+            // the MTP is one position behind: catch it up on the last verified token
+            const VkDeviceAddress cu_seed = exact_rows
+                ? vk_model.mtp_seed_addr()
+                : vk_model.prefill_row_addr(verify.size() - 2);
+            vk_model.forward_mtp_token(verify.back(), cu_seed, false, nullptr);
+            if (exact_rows) vk_model.copy_current_R_to_seed();
+        } else {
+            vk_model.restore_state();
+            std::vector<int32_t> replay(verify.begin(), verify.begin() + r + 1);
+            std::vector<std::vector<float>> rr;
+            std::vector<float> rl;
+            VkPrefillTimings rt{};
+            const auto tr0 = clk::now();
+            if (exact_rows) {
+                for (size_t k = 0; k < replay.size(); ++k) {
+                    vk_model.forward_token(replay[k], k + 1 == replay.size(), &rl, nullptr);
+                }
+            } else {
+                vk_model.forward_prefill_rows(replay, &rr, &rl, &rt);
+            }
+            sm.replay_ms += std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+            sm.replay_tokens += replay.size();
+            logits = rl;
+            VkDeviceAddress rs = vk_model.mtp_seed_addr();
+            for (size_t k = 0; k < replay.size(); ++k) {
+                vk_model.forward_mtp_token(replay[k], rs, false, nullptr);
+                if (exact_rows) {
+                    vk_model.copy_current_R_to_seed();
+                    rs = vk_model.mtp_seed_addr();
+                } else {
+                    rs = vk_model.scratch_R_addr();
+                }
+            }
+        }
+        x = bonus;
+    }
+    const auto t1 = clk::now();
+    sm.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const auto ecs = vk_model.expert_cache_stats();
+    sm.hits = ecs.hits;
+    sm.misses = ecs.misses;
+    return sm;
+}
+
+bool verify_batch_parity(VkQwen4Model& vk_model, const std::vector<int32_t>& ids, int n) {
+    vk_model.reset_state();
+    std::vector<float> logits;
+    vk_model.forward_prefill(ids, true, &logits, nullptr);
+
+    std::vector<int32_t> toks;
+    std::vector<std::vector<float>> seq_logits;  // seq_logits[i] predicts toks[i]
+    for (int i = 0; i < n; ++i) {
+        const int32_t t = argmax_restricted(logits, nullptr);
+        toks.push_back(t);
+        seq_logits.push_back(logits);
+        vk_model.forward_token(t, true, &logits);
+    }
+
+    vk_model.reset_state();
+    std::vector<float> l2;
+    vk_model.forward_prefill(ids, true, &l2, nullptr);
+    std::vector<std::vector<float>> batch_logits;  // batch_logits[i] = after toks[i]
+    std::vector<float> last;
+    vk_model.forward_prefill_rows(toks, &batch_logits, &last);
+
+    int mismatches = 0;
+    for (int i = 0; i + 1 < n; ++i) {
+        const auto& b = batch_logits[static_cast<size_t>(i)];
+        const auto& q = seq_logits[static_cast<size_t>(i + 1)];
+        const int32_t ab = argmax_restricted(b, nullptr);
+        const int32_t aq = argmax_restricted(q, nullptr);
+        float maxdiff = 0.0f;
+        for (size_t j = 0; j < b.size(); ++j) maxdiff = std::max(maxdiff, std::fabs(b[j] - q[j]));
+        // margin of the sequential winner
+        float second = -std::numeric_limits<float>::infinity();
+        for (size_t j = 0; j < q.size(); ++j) {
+            if (static_cast<int32_t>(j) != aq) second = std::max(second, q[j]);
+        }
+        const bool same = (ab == aq);
+        if (!same) ++mismatches;
+        std::printf("[verify-parity] row=%d batched=%d sequential=%d %s margin=%.4f max|dlogit|=%.4f\n",
+                    i, ab, aq, same ? "MATCH" : "DIFF", q[aq] - second, maxdiff);
+    }
+    std::printf("[verify-parity] %d/%d rows match\n", n - 1 - mismatches, n - 1);
+    return mismatches == 0;
+}
+
+std::vector<int32_t> load_draft_vocab_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open draft vocab: " + path);
+    f.seekg(0, std::ios::end);
+    const std::streamoff bytes = f.tellg();
+    f.seekg(0);
+    std::vector<int32_t> ids(static_cast<size_t>(bytes) / sizeof(int32_t));
+    f.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(ids.size() * sizeof(int32_t)));
+    return ids;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -605,6 +858,15 @@ int main(int argc, char** argv) {
         bool validation = false;
         bool trace = false;
         bool cpu_compare = true;
+        bool spec_mode = false;
+        int spec = 0;
+        uint32_t max_new = 64;
+        uint32_t mtp_window = 128;
+        std::string draft_vocab_path;
+        bool mtp_check = false;
+        bool warmup = false;
+        bool verify_parity = false;
+        bool exact_rows = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -651,6 +913,23 @@ int main(int argc, char** argv) {
                 trace = true;
             } else if (arg == "--no-cpu-compare") {
                 cpu_compare = false;
+            } else if (arg == "--spec" && i + 1 < argc) {
+                spec = std::stoi(argv[++i]);
+                spec_mode = true;
+            } else if (arg == "--max-new" && i + 1 < argc) {
+                max_new = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--mtp-window" && i + 1 < argc) {
+                mtp_window = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--draft-vocab" && i + 1 < argc) {
+                draft_vocab_path = argv[++i];
+            } else if (arg == "--mtp-check") {
+                mtp_check = true;
+            } else if (arg == "--warmup") {
+                warmup = true;
+            } else if (arg == "--verify-parity") {
+                verify_parity = true;
+            } else if (arg == "--exact-rows") {
+                exact_rows = true;
             } else if (arg == "-h" || arg == "--help") {
                 print_usage(argv[0]);
                 return 0;
@@ -710,6 +989,98 @@ int main(int argc, char** argv) {
                   << " slots of 10240, " << std::setprecision(1)
                   << (100.0 * cs.total_slots / 10240.0) << "%)\n";
         print_budget("VRAM Budget (WDDM Guardrail < 6.60 GiB)", snap);
+
+        if (verify_parity) {
+            const auto ids = tok.encode(default_coding_prompt(), true);
+            const bool ok = verify_batch_parity(vk_model, ids, 8);
+            return ok ? 0 : 1;
+        }
+
+        if (spec_mode || mtp_check) {
+            if (!vk_model.mtp_available()) {
+                std::cerr << "MTP head not available in this GGUF\n";
+                return 1;
+            }
+            std::vector<int32_t> vocab;
+            if (!draft_vocab_path.empty()) vocab = load_draft_vocab_file(draft_vocab_path);
+            const std::vector<int32_t>* vocab_p = vocab.empty() ? nullptr : &vocab;
+
+            auto dev_local_mib = [&]() {
+                const auto s = vk_model.memory_budget();
+                uint64_t dev = 0;
+                for (const auto& hh : s.heaps) {
+                    if ((hh.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) dev += hh.usage_bytes;
+                }
+                return static_cast<double>(dev) / (1024.0 * 1024.0);
+            };
+
+            auto run_one = [&](const std::string& pr, int sp) {
+                const auto ids = tok.encode(pr, true);
+                return run_spec_pass(vk_model, tok, ids, sp, max_new, vocab_p, mtp_window, exact_rows);
+            };
+            auto report = [&](int sp, const SpecMetrics& r) {
+                const double acc = r.drafts ? 100.0 * static_cast<double>(r.accepted) / static_cast<double>(r.drafts) : 0.0;
+                const double dec_ms = std::max(0.0, r.total_ms - r.prefill_ms);
+                const double tps = dec_ms > 0 ? 1000.0 * static_cast<double>(r.tokens.size()) / dec_ms : 0.0;
+                const double hit = (r.hits + r.misses) ? 100.0 * static_cast<double>(r.hits) / static_cast<double>(r.hits + r.misses) : 0.0;
+                std::printf("[spec=%d] tokens=%zu drafts=%llu accepted=%llu (%.1f%%) tok/step=%.2f "
+                            "decode_tok_s=%.2f prefill=%.1f ms decode=%.1f ms "
+                            "(draft=%.1f verify=%.1f replay=%.1f) verify_tok=%llu replay_tok=%llu "
+                            "cache_hit=%.1f%% DEVICE_LOCAL=%.2f MiB\n",
+                            sp, r.tokens.size(),
+                            static_cast<unsigned long long>(r.drafts),
+                            static_cast<unsigned long long>(r.accepted), acc,
+                            r.steps ? static_cast<double>(r.tokens.size()) / static_cast<double>(r.steps) : 0.0,
+                            tps, r.prefill_ms, dec_ms, r.draft_ms, r.verify_ms, r.replay_ms,
+                            static_cast<unsigned long long>(r.verify_tokens),
+                            static_cast<unsigned long long>(r.replay_tokens),
+                            hit, dev_local_mib());
+                std::printf("         verify breakdown: gpu_dense=%.1f ms gpu_moe=%.1f ms cpu_moe=%.1f ms\n",
+                            r.verify_gpu_dense_ms, r.verify_gpu_moe_ms, r.verify_cpu_moe_ms);
+                std::fflush(stdout);
+            };
+
+            bool ok = true;
+            if (mtp_check) {
+                const std::vector<std::pair<std::string, std::string>> prompts = {
+                    {"short", "The capital of France is"},
+                    {"coding", default_coding_prompt()},
+                };
+                for (const auto& [name, pr] : prompts) {
+                    const auto base = run_one(pr, 0);
+                    std::printf("[mtp-check] prompt=%s spec=0 baseline: ", name.c_str());
+                    for (int32_t t : base.tokens) std::printf("%d ", t);
+                    std::printf("\n");
+                    for (int k : {2, 3}) {
+                        const auto cand = run_one(pr, k);
+                        const bool same = (cand.tokens == base.tokens);
+                        ok = ok && same;
+                        std::printf("[mtp-check] prompt=%s spec=%d identical=%s\n", name.c_str(), k,
+                                    same ? "YES" : "NO");
+                        if (!same) {
+                            std::printf("  spec tokens: ");
+                            for (int32_t t : cand.tokens) std::printf("%d ", t);
+                            std::printf("\n");
+                        }
+                        report(k, cand);
+                    }
+                }
+                std::printf("[mtp-check] %s\n", ok ? "PASS (token-for-token identical)" : "FAIL");
+            } else {
+                if (warmup) (void) run_one(default_coding_prompt(), spec);
+                const auto r = run_one(default_coding_prompt(), spec);
+                report(spec, r);
+            }
+            if (validation) {
+                const uint64_t verr = ctx.validation_errors();
+                const uint64_t vwarn = ctx.validation_warnings();
+                std::printf("[validation] errors=%llu warnings=%llu\n",
+                            static_cast<unsigned long long>(verr),
+                            static_cast<unsigned long long>(vwarn));
+                ok = ok && verr == 0 && vwarn == 0;
+            }
+            return ok ? 0 : 1;
+        }
 
         bool all_passed = true;
 

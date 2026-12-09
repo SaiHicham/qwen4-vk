@@ -751,3 +751,94 @@ Overall Gate       : PASS
 
 
 
+
+## 7. Milestone 5 - Native `blk.40` MTP Drafter, OpenAI Server & EvalPlus Gate
+
+### 7.1 `blk.40` MTP residency & VRAM guardrail
+
+`blk.40` is loaded as layer index `40` (a QSA + MoE layer with its own hyper-connections) plus the `nextn.{eh_proj,enorm,hnorm,hc_head_*}` fusion/head weights. Measured `DEVICE_LOCAL`:
+
+| Configuration | `DEVICE_LOCAL` | Note |
+| --- | --- | --- |
+| `qwen4_vk_ref` with MTP, 90 slots/layer | `6,441.38 MiB` | `<= 6,450 MiB`, so the 88-slot reduction was **not** triggered; peak `<= 6,550 MiB` |
+| `qwen4_vk_server` with MTP, at start (1 KV page) | `6,347.13 MiB` | prefill scratch is allocated lazily on first request |
+| `qwen4_vk_ref --cpu-moe-only` (MTP), 1 MiB cache | `2,377.38 MiB` | deterministic-MoE equivalence runs |
+
+### 7.2 Gate 5a - Exact greedy equivalence & validation
+
+The MTP drafter runs on its own relative position origin, and the speculative window rolls back through a device snapshot of GDN `S`/conv, PLE conv history and indexer tails, replaying the accepted prefix.
+
+**Gate command (PASS):**
+
+```text
+> qwen4_vk_ref.exe --validation --mtp-check --exact-rows --cpu-moe-only --max-new 64
+[mtp-check] prompt=short spec=2 identical=YES
+[mtp-check] prompt=short spec=3 identical=YES
+[mtp-check] prompt=coding spec=2 identical=YES
+[mtp-check] prompt=coding spec=3 identical=YES
+[mtp-check] PASS (token-for-token identical)
+[validation] errors=0 warnings=0
+```
+
+`--exact-rows` verifies each row through the same `forward_token` arithmetic as `--spec 0` (the batched verify is the default; see below). `--cpu-moe-only` makes expert execution deterministic.
+
+**Default batched verify** (`forward_prefill_rows`, cooperative-matrix F16 activations) is not bit-identical to the F32 decode GEMV path. Measured batch-vs-decode agreement on the coding prompt (`--verify-parity`, 8 rows):
+
+```text
+[verify-parity] row=0 batched=6638 sequential=6638 MATCH margin=1.2029 max|dlogit|=0.4271
+[verify-parity] row=1 batched=365 sequential=365 MATCH margin=9.2319 max|dlogit|=0.5703
+[verify-parity] row=2 batched=41315 sequential=41315 MATCH margin=3.1727 max|dlogit|=0.3792
+[verify-parity] row=3 batched=313 sequential=313 MATCH margin=3.5379 max|dlogit|=0.5106
+[verify-parity] row=4 batched=198 sequential=198 MATCH margin=2.7175 max|dlogit|=0.3160
+[verify-parity] row=5 batched=860 sequential=860 MATCH margin=1.5749 max|dlogit|=0.2971
+[verify-parity] row=6 batched=25 sequential=25 MATCH margin=9.3001 max|dlogit|=0.7470
+[verify-parity] 7/7 rows match
+```
+
+Every immediate row matches, but `max|dlogit|` reaches `0.75`, so a near-tie (margin below that) can flip the greedy choice over 64 tokens: in the default mode `--mtp-check` reports `spec=2/3 identical=YES` on `"The capital of France is"` and `identical=NO` on the coding prompt, while the exact-row mode is identical on both.
+
+### 7.3 Gate 5a - Speculative throughput (270-token coding prompt, 64 new tokens, warm)
+
+| `--spec` | draft vocab | tok/s | accept | tok/step | drafts | verify tok | replay tok | peak `DEVICE_LOCAL` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `0` (baseline) | - | **38.92** | - | 1.00 | 0 | 0 | 0 | `6,441.38 MiB` |
+| `2` | full | `10.66` | `50.0%` | `2.00` | 64 | 96 | 22 | `6,441.38 MiB` |
+| `3` | full | `8.60` | `31.3%` | `1.94` | 99 | 132 | 38 | `6,441.38 MiB` |
+| `7` | full | `8.87` | `39.3%` | `4.00` | 28 | 32 | 15 | `6,441.38 MiB` |
+| `2` | `draft_vocab_en.bin` | `9.73` | `37.5%` | `1.78` | 72 | 108 | 27 | `6,441.38 MiB` |
+
+Draft acceptance on the short prompt in batched mode was higher (`91.3%` at `--spec 2`, `87.0%` at `--spec 3`). Speculation **does not yet beat plain decode on this machine**: the batched verify pays a per-layer host sync (40 per chunk) that dominates at `B <= 8`, so a 3-row verify costs about as much as 3 decodes while each draft and replay is pure extra work. The acceptance rate is not the bottleneck; the small-batch prefill path is.
+
+### 7.4 Gate 5b - `qwen4_vk_server` smoke
+
+`qwen4_vk_server.exe --port 8080 --max-seq 32768` (default reasoning effort `none` -> template effort `off`).
+
+- `GET /v1/models` -> `{"data":[{"id":"qwen4-35b-a3b-gsq-rco-iq3-xxs-vk","object":"model","owned_by":"qwen4-vk"}],"object":"list"}`
+- `GET /metrics` -> `{"cache_hit_rate":0.508,"cache_hits":20009,"cache_misses":19351,"decode_tok_s":28.28,"device_local_mib":6179.875,"mtp_accept_rate":0.0,"mtp_accepted":0,"mtp_drafts":0,"prefill_tok_s":78.87,"requests":2}`
+- **Reasoning off** (`reasoning_effort: "none"`, non-stream): `finish_reason=stop`, `17` completion tokens, `reasoning_content` absent, content:
+
+```python
+def add(a, b):
+    return a + b
+```
+
+- **Reasoning budgeted** (`reasoning_effort: "low"`, `reasoning_budget_tokens: 64`, `max_tokens: 256`, SSE stream): `26` chunks, `finish_reason=stop`, `30` reasoning chars (`" The user wants just the code."`) followed by `45` content chars of Python - thinking closed cleanly and the answer was not starved.
+- **Forced budget cutoff** (`reasoning_effort: "high"`, `reasoning_budget_tokens: 4`): reasoning capped at `4` tokens (`": The user wants"`), then a complete `mul(a, b)` answer was emitted.
+
+The server runs the non-speculative engine, so `mtp_accept_rate` reads `0.0` (the MTP drafter is exercised by `qwen4_vk_ref --spec`).
+
+### 7.5 Gate 5c - Full EvalPlus (`HumanEval` / `HumanEval+`, 164 tasks)
+
+Harness entry added to `scripts/benchmark_evalplus.py` as `qwen4-vk` (alias `qwen4-35b-a3b-gsq-rco-iq3-xxs-vk`, `base_url http://127.0.0.1:8080/v1`, `temp 0.0`, reasoning off). Its output files are distinct from the existing `llama.cpp` / `strata` result files.
+
+An earlier run of the same command scored `73.17% / 72.56%`; it was invalid because the server's `--reasoning-effort none` default was not normalized to the template's `off`, so 36/164 answers were emptied by unbudgeted thinking (all 768 requested tokens spent on reasoning). After the fix the same target was re-run:
+
+| Engine | HumanEval Base | HumanEval+ | Warm decode | Warm prefill |
+| --- | --- | --- | --- | --- |
+| **`qwen4-vk`** (this engine, RX 7600 Vulkan) | **93.29%** (`153/164`) | **87.80%** (`144/164`) | **38.92 tok/s** (`--spec 0`, warm, 270-tok prompt) / `41.62 tok/s` (M4) | **249.79 tok/s** (M4, warm 3,883-tok) |
+| Tuned **Strata HIP** | `93.90%` | `89.02%` | `58.0-58.7 tok/s` | `703.0 tok/s` |
+| **`llama.cpp b12977`** | `91.5%` | `87.2%` | `29.8 tok/s` | `64.5 tok/s` |
+
+`qwen4-vk` is within `0.61` points of the tuned Strata HIP build on Base and `1.22` on Plus, and above the `llama.cpp b12977` figures on both, with decode between the two and prefill between `llama.cpp` and Strata. The decode/prefill figures come from the engine benchmarks (Section 6 and 7.3), not from sampling during the eval run.
+
+The server was stopped after the run (`qwen4_vk_server` processes: 0), freeing the GPU. `strata-rx7600` was only read for reference and no existing `results/` file was overwritten.

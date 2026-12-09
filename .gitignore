@@ -23,3 +23,8 @@ cmake-build-*/
 *.suo
 *.sln
 *.vcxproj*
+
+# Local backups
+*.bak
+*.bak2
+

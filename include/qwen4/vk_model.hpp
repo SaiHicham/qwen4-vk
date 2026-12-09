@@ -109,13 +109,55 @@ public:
         VkForwardTimings* timings_out = nullptr,
         bool trace = false);
 
-    // Cooperative-matrix batched prefill (chunk_size = kPrefillChunk = 128)
+    // Cooperative-matrix batched prefill (chunk_size = kPrefillChunk = 256)
     void forward_prefill(
         const std::vector<int32_t>& token_ids,
         bool compute_last_logits,
         std::vector<float>* logits_out,
         VkPrefillTimings* timings_out = nullptr,
-        bool trace = false);
+        bool trace = false,
+        std::vector<std::vector<float>>* row_logits = nullptr);
+
+    // Speculative verify helper: same as forward_prefill, but with row_logits != nullptr
+    // every row's LM-head logits are returned (requires token_ids.size() <= kSpecMaxRows).
+    void forward_prefill_rows(
+        const std::vector<int32_t>& token_ids,
+        std::vector<std::vector<float>>* row_logits,
+        std::vector<float>* logits_out,
+        VkPrefillTimings* timings_out = nullptr);
+
+    // ---- MTP (NextN) drafter -------------------------------------------------
+    static constexpr uint32_t kSpecMaxRows = 8;
+    static constexpr uint32_t kNoMtpLayer = 0xffffffffu;
+
+    bool mtp_available() const { return mtp_layer_index_ != kNoMtpLayer; }
+    uint32_t mtp_layer_index() const { return mtp_layer_index_; }
+    uint32_t pos() const { return pos_; }
+    void set_pos(uint32_t p) { pos_ = p; }
+    int32_t prev_token(int i) const { return prev_tokens_[i]; }
+    void set_prev_tokens(int32_t a, int32_t b) { prev_tokens_[0] = a; prev_tokens_[1] = b; }
+    VkDeviceAddress prefill_row_addr(uint32_t row) const {
+        return pf_R_addr_ + static_cast<uint64_t>(row) * cfg_.hc_dim * sizeof(float);
+    }
+    VkDeviceAddress mtp_seed_addr() const { return rb_mtp_seed_.addr; }
+    void* mtp_seed_mapped() const { return rb_mtp_seed_.mapped; }
+    uint32_t prefill_last_rows() const { return pf_last_rows_; }
+    void copy_prefill_row_to_seed(uint32_t row);
+    void copy_current_R_to_seed();
+    VkDeviceAddress scratch_R_addr() const { return d_R_.addr; }
+
+    // Runs the blk.<n_trunk> NextN block for one token at the MTP's own relative position
+    // (mtp_pos(), advanced by 1 per call). The origin is set when the drafter starts being fed,
+    // so a long prompt only needs its last window in the MTP history.
+    // seed_addr points at the trunk's 4-stream residual [hc_dim] F32 for the previous token.
+    void forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr, bool compute_logits,
+                           std::vector<float>* logits_out, VkForwardTimings* timings_out = nullptr);
+    uint32_t mtp_pos() const { return mtp_pos_; }
+    void set_mtp_pos(uint32_t p) { mtp_pos_ = p; }
+
+    // Rollback snapshots (GDN S/conv, PLE history, QSA indexer tails) + host scalars.
+    void snapshot_state();
+    void restore_state();
 
     // Synthetic 8192-token sparse QSA parity & multi-step execution self-test (Gate 4b)
     bool verify_synthetic_8k_qsa(bool trace = false);
@@ -245,6 +287,9 @@ private:
     void cmd_f32_to_f16(VkCommandBuffer cmd, VkDeviceAddress src_f32, VkDeviceAddress dst_f16, uint32_t count) const;
     void cmd_coop_proj(VkCommandBuffer cmd, const GpuTensor& w, VkDeviceAddress a_f16,
                        uint32_t M, uint32_t K, uint32_t N, VkDeviceAddress c_f32) const;
+    void record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw, const VkLayerState& st, int64_t pos);
+    void prepare_mtp_scratch();
+    void rebuild_snap_regions();
     void cmd_hc_read_batch(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
                            const GpuTensor& w_norm, const GpuTensor& w_down, const GpuTensor& w_up,
                            bool has_inject, VkDeviceAddress mixed_out_f32, VkDeviceAddress mixed_out_f16) const;
@@ -339,6 +384,7 @@ private:
     GpuTensor hc_router_out_; // [1] RouterReadback (72 B)
     GpuTensor hc_mixed_;
     GpuTensor hc_logits_;
+    GpuTensor hc_row_logits_; // [kSpecMaxRows][vocab] verify readback
 
     // Lazy prefill scratch & batch sync buffers (allocated once on first forward_prefill())
     bool prefill_ready_ = false;
@@ -367,6 +413,7 @@ private:
     GpuTensor hc_pf_router_;
     GpuTensor hc_pf_mixed_;
     uint64_t  pf_half_compute_val_[2] = {};
+    uint32_t  pf_last_rows_ = 0;
 
     std::vector<float> h_emb_;
     std::vector<float> h_ple_emb_;
@@ -385,6 +432,36 @@ private:
 
     int32_t prev_tokens_[2] = {-1, -1};
     uint32_t pos_ = 0;
+
+    // ---- MTP (NextN) drafter -------------------------------------------------
+    uint32_t mtp_layer_index_ = kNoMtpLayer;
+
+    // blk.<n_trunk>.nextn.* weights
+    GpuTensor mtp_eh_proj_;
+    GpuTensor mtp_enorm_;
+    GpuTensor mtp_hnorm_;
+    GpuTensor mtp_hc_head_norm_;
+    GpuTensor mtp_hc_head_down_;
+    GpuTensor mtp_hc_head_up_;
+
+    // MTP scratch (DeviceLocal unless noted)
+    GpuTensor d_mtp_x_;     // [N]    embedding copy
+    GpuTensor d_mtp_en_;    // [N]    enorm(embedding)
+    GpuTensor d_mtp_cat_;   // [2N]   eh_proj input
+    GpuTensor rb_mtp_seed_; // [D]    ReBAR staging for external seeds
+
+    // Rollback snapshot
+    struct SnapRegion {
+        GpuTensor* src = nullptr;
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+    };
+    std::vector<SnapRegion> snap_regions_;
+    GpuTensor d_snap_;
+    uint32_t snap_pos_ = 0;
+    int32_t snap_prev_tokens_[2] = {-1, -1};
+    uint32_t mtp_pos_ = 0;
+    uint32_t snap_mtp_pos_ = 0;
 };
 
 } // namespace qwen4

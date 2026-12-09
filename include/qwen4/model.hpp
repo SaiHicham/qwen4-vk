@@ -129,6 +129,7 @@ struct Qwen4State {
 
     std::vector<GdnState> gdn;
     std::vector<QsaState> qsa;
+    QsaState mtp_qsa;            // the MTP block's own QSA state (blk.<n_trunk>)
     std::vector<float> ple_hist; // [hc_dim, ple_hist_rows]
     int32_t prev_tokens[2] = {-1, -1};
     int64_t pos = 0;
@@ -136,6 +137,28 @@ struct Qwen4State {
 
     void reset(const Qwen4Config& cfg);
 };
+
+// Rollback snapshot for speculative decoding.  The KV caches are append-only and
+// position-addressed, so only their sizes are saved; GDN S/conv and PLE history are
+// true mutable state and are copied.  Indexer tails are small and copied.
+struct Qwen4StateSnapshot {
+    struct QsaSnap {
+        std::vector<float> idx_tail;
+        std::vector<float> idx_dead;
+        size_t k_size = 0;
+        size_t v_size = 0;
+        size_t pooled_size = 0;
+    };
+    std::vector<Qwen4State::GdnState> gdn;
+    std::vector<QsaSnap> qsa;
+    QsaSnap mtp_qsa;
+    std::vector<float> ple_hist;
+    int32_t prev_tokens[2] = {-1, -1};
+    int64_t pos = 0;
+};
+
+void snapshot_state(const Qwen4State& state, Qwen4StateSnapshot& snap);
+void restore_state(Qwen4State& state, const Qwen4StateSnapshot& snap);
 
 struct LogitCandidate {
     int32_t id = -1;
@@ -151,15 +174,36 @@ public:
 
     const Qwen4Config& config() const { return cfg_; }
 
+    bool mtp_available() const { return mtp_layer_.attn_q != nullptr; }
+    void set_draft_vocab(std::vector<int32_t> ids) { draft_vocab_ = std::move(ids); }
+    const std::vector<int32_t>& draft_vocab() const { return draft_vocab_; }
+
     // Runs one token through all 40 trunk layers. If compute_logits is true, populates `logits_out`.
+    // `hc_residual_out` (optional) receives the final 4-stream residual R [hc_dim] before the head.
     void forward_token(int32_t token_id, Qwen4State& state, bool compute_logits,
-                       std::vector<float>* logits_out, bool trace = false) const;
+                       std::vector<float>* logits_out, bool trace = false,
+                       std::vector<float>* hc_residual_out = nullptr) const;
+
+    // Runs the NextN MTP block (blk.<n_trunk>) for one token at state.pos WITHOUT advancing pos.
+    // `seed_R` is the trunk's final 4-stream residual for the previous token.
+    // Fills `logits_out` (full vocab; -inf outside the draft vocab when one is configured) and,
+    // optionally, the MTP block's own 4-stream residual for chaining the next draft.
+    void forward_mtp(int32_t token_id, const std::vector<float>& seed_R, Qwen4State& state,
+                     int64_t pos, std::vector<float>* logits_out,
+                     std::vector<float>* mtp_R_out = nullptr, bool trace = false) const;
 
     std::vector<LogitCandidate> top_k_from_logits(const std::vector<float>& logits,
                                                   const Tokenizer& tok,
                                                   int top_k) const;
 
 private:
+    void qsa_attention_forward(const LayerWeights& lw, Qwen4State::QsaState& qst, int64_t pos,
+                               bool kv_int8_g8, const std::vector<float>& mixed,
+                               std::vector<float>& block_out, bool trace = false) const;
+    void moe_forward(const LayerWeights& lw, const std::vector<float>& mixed,
+                     std::vector<float>& block_out, uint32_t* top1_id = nullptr,
+                     float* top1_w = nullptr) const;
+
     Qwen4Config cfg_;
     const TensorView* token_embd_ = nullptr;
     const TensorView* ple_table_ = nullptr;
@@ -168,6 +212,16 @@ private:
     const TensorView* output_hc_up_ = nullptr;
     const TensorView* output_ = nullptr;
     std::vector<LayerWeights> layers_;
+
+    // NextN MTP head (blk.n_trunk)
+    LayerWeights mtp_layer_;
+    const TensorView* mtp_eh_proj_ = nullptr;
+    const TensorView* mtp_enorm_ = nullptr;
+    const TensorView* mtp_hnorm_ = nullptr;
+    const TensorView* mtp_hc_head_norm_ = nullptr;
+    const TensorView* mtp_hc_head_down_ = nullptr;
+    const TensorView* mtp_hc_head_up_ = nullptr;
+    std::vector<int32_t> draft_vocab_;
 };
 
 } // namespace qwen4

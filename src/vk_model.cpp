@@ -548,8 +548,9 @@ VkQwen4Model::VkQwen4Model(
         output_hc_up_   = upload_req("output_hc_up.weight");
         output_         = upload_req("output.weight");
 
-        layers_.resize(cfg_.n_trunk_layers);
-        states_.resize(cfg_.n_trunk_layers);
+        layers_.resize(cfg_.n_trunk_layers + cfg_.n_mtp_layers);
+        states_.resize(cfg_.n_trunk_layers + cfg_.n_mtp_layers);
+        if (cfg_.n_mtp_layers > 0) mtp_layer_index_ = cfg_.n_trunk_layers;
 
         const uint64_t gdn_S_bytes = static_cast<uint64_t>(cfg_.ssm_v_heads) *
                                      cfg_.ssm_state_size * cfg_.ssm_state_size * sizeof(float);
@@ -563,13 +564,15 @@ VkQwen4Model::VkQwen4Model(
         up_views.reserve(cfg_.n_trunk_layers);
         down_views.reserve(cfg_.n_trunk_layers);
 
-        for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+        for (uint32_t l = 0; l < cfg_.n_trunk_layers + cfg_.n_mtp_layers; ++l) {
             VkLayerWeights& lw = layers_[l];
             VkLayerState& st = states_[l];
             const std::string p = "blk." + std::to_string(l) + ".";
+            const bool is_mtp = (l >= cfg_.n_trunk_layers);
 
-            lw.is_recurrent = cfg_.recurrent_layers[l];
-            lw.has_ple = std::find(cfg_.ple_layers.begin(), cfg_.ple_layers.end(), l) != cfg_.ple_layers.end();
+            lw.is_recurrent = is_mtp ? false : cfg_.recurrent_layers[l];
+            lw.has_ple = !is_mtp &&
+                         std::find(cfg_.ple_layers.begin(), cfg_.ple_layers.end(), l) != cfg_.ple_layers.end();
 
             lw.hc_attn_norm        = upload_req(p + "hc_attn_norm.weight");
             require_type(lw.hc_attn_norm, GgmlType::F32, "hc_attn_norm");
@@ -648,9 +651,25 @@ VkQwen4Model::VkQwen4Model(
             if (lw.ffn_gate_exps->type != lw.ffn_up_exps->type) {
                 throw std::runtime_error("Mismatched gate/up expert quant type in layer " + std::to_string(l));
             }
-            gate_views.push_back(lw.ffn_gate_exps);
-            up_views.push_back(lw.ffn_up_exps);
-            down_views.push_back(lw.ffn_down_exps);
+            if (!is_mtp) {
+                gate_views.push_back(lw.ffn_gate_exps);
+                up_views.push_back(lw.ffn_up_exps);
+                down_views.push_back(lw.ffn_down_exps);
+            }
+        }
+
+        // NextN MTP head extras (blk.<n_trunk>.nextn.*)
+        if (mtp_layer_index_ != kNoMtpLayer) {
+            const std::string mp = "blk." + std::to_string(mtp_layer_index_) + ".";
+            mtp_eh_proj_      = upload_req(mp + "nextn.eh_proj.weight");
+            mtp_enorm_        = upload_req(mp + "nextn.enorm.weight");
+            require_type(mtp_enorm_, GgmlType::F32, "nextn.enorm");
+            mtp_hnorm_        = upload_req(mp + "nextn.hnorm.weight");
+            require_type(mtp_hnorm_, GgmlType::F32, "nextn.hnorm");
+            mtp_hc_head_norm_ = upload_req(mp + "nextn.hc_head_norm.weight");
+            require_type(mtp_hc_head_norm_, GgmlType::F32, "nextn.hc_head_norm");
+            mtp_hc_head_down_ = upload_req(mp + "nextn.hc_head_down.weight");
+            mtp_hc_head_up_   = upload_req(mp + "nextn.hc_head_up.weight");
         }
 
         const uint64_t ple_hist_bytes = static_cast<uint64_t>(cfg_.hc_dim) * cfg_.ple_hist_rows * sizeof(float);
@@ -740,6 +759,20 @@ VkQwen4Model::VkQwen4Model(
         hc_router_out_       = alloc_bytes_hc(sizeof(RouterReadback), GgmlType::I8);
         hc_mixed_            = alloc_bytes_hc(static_cast<uint64_t>(N) * sizeof(float));
         hc_logits_           = alloc_bytes_hc(static_cast<uint64_t>(cfg_.vocab_size) * sizeof(float));
+
+        if (mtp_layer_index_ != kNoMtpLayer) {
+            d_mtp_x_     = alloc_f32_dev(N);
+            d_mtp_en_    = alloc_f32_dev(N);
+            d_mtp_cat_   = alloc_f32_dev(static_cast<uint64_t>(2) * N);
+            rb_mtp_seed_ = alloc_bytes_rb(static_cast<uint64_t>(D) * sizeof(float));
+            hc_row_logits_ = alloc_bytes_hc(static_cast<uint64_t>(kSpecMaxRows) * cfg_.vocab_size * sizeof(float));
+
+            // Rollback snapshot: GDN S/conv, PLE history and indexer tails of every layer.
+            rebuild_snap_regions();
+            uint64_t snap_total = 0;
+            for (auto& r : snap_regions_) { r.offset = snap_total; snap_total += r.bytes; }
+            d_snap_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, snap_total, GgmlType::I8);
+        }
 
         h_emb_.resize(N);
         h_ple_emb_.resize(N);
@@ -883,11 +916,46 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       weight_upload_ms_(other.weight_upload_ms_),
       last_scratch_compute_val_(other.last_scratch_compute_val_),
       prev_tokens_{other.prev_tokens_[0], other.prev_tokens_[1]},
-      pos_(other.pos_) {
+      pos_(other.pos_),
+      mtp_layer_index_(other.mtp_layer_index_),
+      mtp_eh_proj_(other.mtp_eh_proj_),
+      mtp_enorm_(other.mtp_enorm_),
+      mtp_hnorm_(other.mtp_hnorm_),
+      mtp_hc_head_norm_(other.mtp_hc_head_norm_),
+      mtp_hc_head_down_(other.mtp_hc_head_down_),
+      mtp_hc_head_up_(other.mtp_hc_head_up_),
+      d_mtp_x_(other.d_mtp_x_),
+      d_mtp_en_(other.d_mtp_en_),
+      d_mtp_cat_(other.d_mtp_cat_),
+      rb_mtp_seed_(other.rb_mtp_seed_),
+      hc_row_logits_(other.hc_row_logits_),
+      snap_regions_(std::move(other.snap_regions_)),
+      d_snap_(other.d_snap_),
+      snap_pos_(other.snap_pos_),
+      snap_prev_tokens_{other.snap_prev_tokens_[0], other.snap_prev_tokens_[1]},
+      mtp_pos_(other.mtp_pos_),
+      snap_mtp_pos_(other.snap_mtp_pos_) {
     other.ctx_ = nullptr;
     other.pipes_ = {};
     other.prefill_ready_ = false;
     other.pf_R_buf_ = VK_NULL_HANDLE;
+    // snap_regions_ holds pointers into members that moved: rebuild them against this object.
+    rebuild_snap_regions();
+}
+
+void VkQwen4Model::rebuild_snap_regions() {
+    snap_regions_.clear();
+    auto add_region = [&](GpuTensor* t) {
+        if (t->buffer == VK_NULL_HANDLE) return;
+        snap_regions_.push_back(SnapRegion{t, 0, t->bytes});
+    };
+    for (auto& st : states_) {
+        add_region(&st.gdn_S);
+        add_region(&st.gdn_conv);
+        add_region(&st.qsa_idx_tail);
+        add_region(&st.qsa_idx_dead);
+    }
+    add_region(&d_ple_hist_);
 }
 
 VkQwen4Model::~VkQwen4Model() {
@@ -1080,7 +1148,7 @@ void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
     if (allocated_kv_pages_ >= needed_pages) return;
 
     uint32_t n_qsa = 0;
-    for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+    for (size_t l = 0; l < layers_.size(); ++l) {
         if (!layers_[l].is_recurrent) ++n_qsa;
     }
 
@@ -1101,7 +1169,7 @@ void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
         state_bytes_ += page_slab.bytes;
 
         uint64_t off = 0;
-        for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+        for (size_t l = 0; l < layers_.size(); ++l) {
             if (layers_[l].is_recurrent) continue;
             auto* pt = static_cast<KvPageTable*>(states_[l].rb_kv_page_table.mapped);
             pt->k_q[pg]   = page_slab.addr + off; off += kq_bytes;
@@ -1145,6 +1213,82 @@ void VkQwen4Model::reset_state() {
     prev_tokens_[0] = -1;
     prev_tokens_[1] = -1;
     pos_ = 0;
+    mtp_pos_ = 0;
+}
+
+void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw,
+                                    const VkLayerState& st, int64_t pos) {
+    const uint32_t N = cfg_.n_embd;
+        cmd_gemv(cmd, lw.attn_q, N, cfg_.n_head * 2u * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_q_full_.addr);
+        cmd_gemv(cmd, lw.attn_k, N, cfg_.n_head_kv * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_k_cur_.addr);
+        cmd_gemv(cmd, lw.attn_v, N, cfg_.n_head_kv * cfg_.v_head_dim, d_mixed_dev_.addr, d_qsa_v_cur_.addr);
+        cmd_gemv(cmd, lw.indexer_q_proj, N, cfg_.idx_n_head * cfg_.idx_dim, d_mixed_dev_.addr, d_idx_q_raw_.addr);
+        cmd_gemv(cmd, lw.indexer_k_proj, N, cfg_.idx_dim, d_mixed_dev_.addr, d_idx_k_raw_.addr);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+
+        QsaDecodePC qp{};
+        qp.q_full_ptr        = d_qsa_q_full_.addr;
+        qp.k_cur_ptr         = d_qsa_k_cur_.addr;
+        qp.v_cur_ptr         = d_qsa_v_cur_.addr;
+        qp.q_norm_ptr        = lw.attn_q_norm.addr;
+        qp.k_norm_ptr        = lw.attn_k_norm.addr;
+        qp.q_cur_ptr         = d_qsa_q_cur_.addr;
+        qp.page_table_ptr    = st.rb_kv_page_table.addr;
+        qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+        qp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
+        qp.attn_out_ptr      = d_qsa_attn_out_.addr;
+        qp.pos               = pos;
+        qp.mode              = 0u;
+        qp.eps               = cfg_.rms_eps;
+        qp.use_sparse        = 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
+        vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+        vkCmdDispatch(cmd, cfg_.n_head + cfg_.n_head_kv, 1, 1);
+
+        QsaIndexPC ip{};
+        ip.q_raw_ptr         = d_idx_q_raw_.addr;
+        ip.k_raw_ptr         = d_idx_k_raw_.addr;
+        ip.q_norm_ptr        = lw.indexer_q_norm.addr;
+        ip.k_norm_ptr        = lw.indexer_k_norm.addr;
+        ip.q_cur_ptr         = d_idx_q_cur_.addr;
+        ip.tail_ptr          = st.qsa_idx_tail.addr;
+        ip.dead_ptr          = st.qsa_idx_dead.addr;
+        ip.page_table_ptr    = st.rb_kv_page_table.addr;
+        ip.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+        ip.scores_ptr        = d_idx_scores_.addr;
+        ip.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
+        ip.pos               = pos;
+        ip.n_tok             = 1u;
+        ip.max_blocks        = static_cast<uint32_t>(d_idx_scores_.bytes / sizeof(float));
+        ip.mode              = 0u;
+        ip.eps               = cfg_.rms_eps;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_index.pipeline);
+        vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+        vkCmdDispatch(cmd, cfg_.idx_n_head + 1u, 1, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+
+        const uint32_t n_bid = (pos + 1u) >> 2u;
+        const bool use_sparse = (n_bid > kMaxSparseBlocks);
+        if (use_sparse) {
+            ip.mode = 1u;
+            vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+            vkCmdDispatch(cmd, div_ceil(n_bid, 4u), 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+
+            ip.mode = 2u;
+            vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+            vkCmdDispatch(cmd, 1, 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+
+        qp.mode = 1u;
+        qp.use_sparse = use_sparse ? 1u : 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
+        vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+        vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+
+        cmd_gemv(cmd, lw.attn_output, cfg_.n_head * cfg_.v_head_dim, N, d_qsa_attn_out_.addr, d_block_out_.addr);
 }
 
 void VkQwen4Model::forward_token(
@@ -1375,76 +1519,7 @@ void VkQwen4Model::forward_token(
 
             cmd_gemv(cmd_a, lw.ssm_out, cfg_.ssm_inner, N, d_gdn_y_.addr, d_block_out_.addr);
         } else {
-            cmd_gemv(cmd_a, lw.attn_q, N, cfg_.n_head * 2u * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_q_full_.addr);
-            cmd_gemv(cmd_a, lw.attn_k, N, cfg_.n_head_kv * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_k_cur_.addr);
-            cmd_gemv(cmd_a, lw.attn_v, N, cfg_.n_head_kv * cfg_.v_head_dim, d_mixed_dev_.addr, d_qsa_v_cur_.addr);
-            cmd_gemv(cmd_a, lw.indexer_q_proj, N, cfg_.idx_n_head * cfg_.idx_dim, d_mixed_dev_.addr, d_idx_q_raw_.addr);
-            cmd_gemv(cmd_a, lw.indexer_k_proj, N, cfg_.idx_dim, d_mixed_dev_.addr, d_idx_k_raw_.addr);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-            QsaDecodePC qp{};
-            qp.q_full_ptr        = d_qsa_q_full_.addr;
-            qp.k_cur_ptr         = d_qsa_k_cur_.addr;
-            qp.v_cur_ptr         = d_qsa_v_cur_.addr;
-            qp.q_norm_ptr        = lw.attn_q_norm.addr;
-            qp.k_norm_ptr        = lw.attn_k_norm.addr;
-            qp.q_cur_ptr         = d_qsa_q_cur_.addr;
-            qp.page_table_ptr    = st.rb_kv_page_table.addr;
-            qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
-            qp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
-            qp.attn_out_ptr      = d_qsa_attn_out_.addr;
-            qp.pos               = pos_;
-            qp.mode              = 0u;
-            qp.eps               = cfg_.rms_eps;
-            qp.use_sparse        = 0u;
-            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
-            vkCmdPushConstants(cmd_a, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-            vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, 1, 1);
-
-            QsaIndexPC ip{};
-            ip.q_raw_ptr         = d_idx_q_raw_.addr;
-            ip.k_raw_ptr         = d_idx_k_raw_.addr;
-            ip.q_norm_ptr        = lw.indexer_q_norm.addr;
-            ip.k_norm_ptr        = lw.indexer_k_norm.addr;
-            ip.q_cur_ptr         = d_idx_q_cur_.addr;
-            ip.tail_ptr          = st.qsa_idx_tail.addr;
-            ip.dead_ptr          = st.qsa_idx_dead.addr;
-            ip.page_table_ptr    = st.rb_kv_page_table.addr;
-            ip.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
-            ip.scores_ptr        = d_idx_scores_.addr;
-            ip.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
-            ip.pos               = pos_;
-            ip.n_tok             = 1u;
-            ip.max_blocks        = static_cast<uint32_t>(d_idx_scores_.bytes / sizeof(float));
-            ip.mode              = 0u;
-            ip.eps               = cfg_.rms_eps;
-            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_index.pipeline);
-            vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-            vkCmdDispatch(cmd_a, cfg_.idx_n_head + 1u, 1, 1);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-            const uint32_t n_bid = (pos_ + 1u) >> 2u;
-            const bool use_sparse = (n_bid > kMaxSparseBlocks);
-            if (use_sparse) {
-                ip.mode = 1u;
-                vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-                vkCmdDispatch(cmd_a, div_ceil(n_bid, 4u), 1, 1);
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-                ip.mode = 2u;
-                vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-                vkCmdDispatch(cmd_a, 1, 1, 1);
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
-            }
-
-            qp.mode = 1u;
-            qp.use_sparse = use_sparse ? 1u : 0u;
-            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
-            vkCmdPushConstants(cmd_a, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-            vkCmdDispatch(cmd_a, cfg_.n_head, 1, 1);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-            cmd_gemv(cmd_a, lw.attn_output, cfg_.n_head * cfg_.v_head_dim, N, d_qsa_attn_out_.addr, d_block_out_.addr);
+            record_qsa_block(cmd_a, lw, st, static_cast<int64_t>(pos_));
         }
 
         ctx_->cmd_barrier_compute_to_compute(cmd_a);
@@ -2341,7 +2416,8 @@ void VkQwen4Model::forward_prefill(
     bool compute_last_logits,
     std::vector<float>* logits_out,
     VkPrefillTimings* timings_out,
-    bool trace) {
+    bool trace,
+    std::vector<std::vector<float>>* row_logits) {
     if (timings_out != nullptr) *timings_out = VkPrefillTimings{};
     if (token_ids.empty()) return;
 
@@ -3262,7 +3338,38 @@ void VkQwen4Model::forward_prefill(
 
             cmd_hc_write_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr, LR + HC);
 
-            if (is_last_chunk && compute_last_logits && logits_out != nullptr) {
+            if (is_last_chunk && row_logits != nullptr) {
+                for (uint32_t rr = 0; rr < B; ++rr) {
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    const VkDeviceAddress row_r_addr = pf_R_addr_ + static_cast<uint64_t>(rr) * D * sizeof(float);
+                    cmd_hc_read(cmd_a, row_r_addr, output_hc_norm_, output_hc_down_, output_hc_up_,
+                                false, d_final_hidden_.addr);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    cmd_gemv(cmd_a, output_, N, cfg_.vocab_size, d_final_hidden_.addr, d_logits_.addr);
+                    {
+                        VkMemoryBarrier2 mb{};
+                        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        VkDependencyInfo dep{};
+                        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        dep.memoryBarrierCount = 1;
+                        dep.pMemoryBarriers = &mb;
+                        vkCmdPipelineBarrier2(cmd_a, &dep);
+                    }
+                    {
+                        VkBufferCopy copy_lg{};
+                        copy_lg.srcOffset = d_logits_.buffer_offset;
+                        copy_lg.dstOffset = hc_row_logits_.buffer_offset +
+                                            static_cast<uint64_t>(rr) * cfg_.vocab_size * sizeof(float);
+                        copy_lg.size = static_cast<uint64_t>(cfg_.vocab_size) * sizeof(float);
+                        vkCmdCopyBuffer(cmd_a, d_logits_.buffer, hc_row_logits_.buffer, 1, &copy_lg);
+                    }
+                }
+                ctx_->cmd_barrier_transfer_to_host(cmd_a);
+            } else if (is_last_chunk && compute_last_logits && logits_out != nullptr) {
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
                 const VkDeviceAddress last_r_addr = pf_R_addr_ + static_cast<uint64_t>(B - 1u) * D * sizeof(float);
                 cmd_hc_read(cmd_a, last_r_addr, output_hc_norm_, output_hc_down_, output_hc_up_,
@@ -3306,13 +3413,22 @@ void VkQwen4Model::forward_prefill(
             gpu_dense_ms += tpool.ticks_to_ms(fticks[1] - fticks[0]);
         }
 
-        if (is_last_chunk && compute_last_logits && logits_out != nullptr) {
+        if (is_last_chunk && row_logits != nullptr) {
+            row_logits->resize(B);
+            const float* base = static_cast<const float*>(hc_row_logits_.mapped);
+            for (uint32_t rr = 0; rr < B; ++rr) {
+                (*row_logits)[rr].assign(base + static_cast<size_t>(rr) * cfg_.vocab_size,
+                                         base + static_cast<size_t>(rr + 1) * cfg_.vocab_size);
+            }
+            if (compute_last_logits && logits_out != nullptr) *logits_out = row_logits->back();
+        } else if (is_last_chunk && compute_last_logits && logits_out != nullptr) {
             logits_out->resize(cfg_.vocab_size);
             std::memcpy(logits_out->data(), hc_logits_.mapped,
                         static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
         }
 
         pos_ += B;
+        pf_last_rows_ = B;
     }
 
     last_scratch_compute_val_ = std::max(last_scratch_compute_val_,
@@ -3336,6 +3452,313 @@ void VkQwen4Model::forward_prefill(
         timings_out->cpu_miss_experts   = total_cpu_miss;
         timings_out->moe_promotions     = total_promos;
     }
+}
+
+void VkQwen4Model::forward_prefill_rows(const std::vector<int32_t>& token_ids,
+                                        std::vector<std::vector<float>>* row_logits,
+                                        std::vector<float>* logits_out,
+                                        VkPrefillTimings* timings_out) {
+    if (token_ids.size() > kSpecMaxRows) {
+        throw std::runtime_error("forward_prefill_rows: at most " + std::to_string(kSpecMaxRows) + " rows");
+    }
+    forward_prefill(token_ids, true, logits_out, timings_out, false, row_logits);
+}
+
+void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr,
+                                    bool compute_logits, std::vector<float>* logits_out,
+                                    VkForwardTimings* timings_out) {
+    if (!mtp_available()) throw std::runtime_error("VkQwen4Model: MTP head is not loaded");
+    using clk = std::chrono::steady_clock;
+    const auto t_total0 = clk::now();
+
+    const uint32_t N = cfg_.n_embd;
+    const uint32_t HC = cfg_.hc;
+    const uint32_t D = cfg_.hc_dim;
+    const uint32_t LR = cfg_.hc_lr;
+    const VkLayerWeights& lw = layers_[mtp_layer_index_];
+    const VkLayerState& st = states_[mtp_layer_index_];
+    const int64_t pos = static_cast<int64_t>(mtp_pos_);
+    const VkDeviceAddress inject_addr = d_hc_down_out_.addr + static_cast<uint64_t>(LR) * sizeof(float);
+
+    dequantize_row(token_embd_->type, token_embd_->row_ptr(static_cast<uint64_t>(token_id)),
+                   h_emb_.data(), N);
+
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+
+    // ---- pass 1: fusion + MTP layer dense + router
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(mtp_a)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(mtp_a)");
+    }
+
+    std::memcpy(rb_init_R_.mapped, h_emb_.data(), N * sizeof(float));
+    {
+        VkBufferCopy c{};
+        c.srcOffset = rb_init_R_.buffer_offset;
+        c.dstOffset = d_mtp_x_.buffer_offset;
+        c.size = static_cast<uint64_t>(N) * sizeof(float);
+        vkCmdCopyBuffer(cmd, rb_init_R_.buffer, d_mtp_x_.buffer, 1, &c);
+        ctx_->cmd_barrier_transfer_to_compute(cmd);
+    }
+
+    cmd_rms_norm(cmd, d_mtp_x_.addr, mtp_enorm_.addr, d_mtp_en_.addr, N, 1u, false);
+    cmd_rms_norm(cmd, seed_addr, mtp_hnorm_.addr, d_xn_.addr, N, HC, false);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    for (uint32_t c = 0; c < HC; ++c) {
+        const uint64_t cat_off = static_cast<uint64_t>(c) * 2u * N * sizeof(float);
+        VkBufferCopy c0{};
+        c0.srcOffset = d_mtp_en_.buffer_offset;
+        c0.dstOffset = d_mtp_cat_.buffer_offset + cat_off;
+        c0.size = static_cast<uint64_t>(N) * sizeof(float);
+        vkCmdCopyBuffer(cmd, d_mtp_en_.buffer, d_mtp_cat_.buffer, 1, &c0);
+        VkBufferCopy c1{};
+        c1.srcOffset = d_xn_.buffer_offset + static_cast<uint64_t>(c) * N * sizeof(float);
+        c1.dstOffset = d_mtp_cat_.buffer_offset + cat_off + static_cast<uint64_t>(N) * sizeof(float);
+        c1.size = static_cast<uint64_t>(N) * sizeof(float);
+        vkCmdCopyBuffer(cmd, d_xn_.buffer, d_mtp_cat_.buffer, 1, &c1);
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    for (uint32_t c = 0; c < HC; ++c) {
+        cmd_gemv(cmd, mtp_eh_proj_, 2u * N, N,
+                 d_mtp_cat_.addr + static_cast<uint64_t>(c) * 2u * N * sizeof(float),
+                 d_R_.addr + static_cast<uint64_t>(c) * N * sizeof(float));
+    }
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    cmd_hc_read(cmd, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                true, d_mixed_dev_.addr);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    record_qsa_block(cmd, lw, st, pos);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    cmd_hc_write(cmd, d_R_.addr, d_block_out_.addr, inject_addr);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    cmd_hc_read(cmd, d_R_.addr, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                true, d_mixed_dev_.addr);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    cmd_gemv(cmd, lw.ffn_gate_inp, N, cfg_.n_expert, d_mixed_dev_.addr, d_router_logits_.addr);
+    cmd_gemv(cmd, lw.ffn_gate_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_gate_.addr);
+    cmd_gemv(cmd, lw.ffn_up_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_up_.addr);
+    cmd_gemv(cmd, lw.ffn_gate_inp_shexp, N, 1u, d_mixed_dev_.addr, d_sh_scalar_logit_.addr);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    SoftmaxTopK8PC stpc{};
+    stpc.logits_ptr     = d_router_logits_.addr;
+    stpc.router_out_ptr = hc_router_out_.addr;
+    stpc.cache_map_ptr  = 0;
+    stpc.layer_meta_ptr = 0;
+    stpc.moe_table_ptr  = 0;
+    stpc.mixed_hc_ptr   = hc_mixed_.addr;
+    stpc.mixed_dev_ptr  = d_mixed_dev_.addr;
+    stpc.n_expert      = cfg_.n_expert;
+    stpc.k_used        = cfg_.n_expert_used;
+    stpc.hidden_n      = N;
+    stpc.flags         = 2u;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.softmax_topk8.pipeline);
+    vkCmdPushConstants(cmd, pipes_.softmax_topk8.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stpc), &stpc);
+    vkCmdDispatch(cmd, 1, 1, 1);
+
+    {
+        SiluMulPC sm0{};
+        sm0.a_ptr   = d_sh_gate_.addr;
+        sm0.b_ptr   = d_sh_up_.addr;
+        sm0.c_ptr   = 0;
+        sm0.d_ptr   = 0;
+        sm0.out_ptr = d_sh_gate_.addr;
+        sm0.N       = cfg_.n_ff_shexp;
+        sm0.mode    = 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
+        vkCmdPushConstants(cmd, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
+        vkCmdDispatch(cmd, div_ceil(cfg_.n_ff_shexp, 128u), 1, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
+    cmd_gemv(cmd, lw.ffn_down_shexp, cfg_.n_ff_shexp, N, d_sh_gate_.addr, d_sh_out_.addr);
+    ctx_->cmd_barrier_compute_to_host(cmd);
+
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(mtp_a)");
+    {
+        const uint64_t done = ctx_->submit_compute_async(cmd);
+        ctx_->wait_compute(done);
+    }
+
+    // routed experts on the CPU pool (the MTP is one token)
+    RouterReadback rb{};
+    std::memcpy(&rb, hc_router_out_.mapped, sizeof(rb));
+    cpu_pool_->run_experts(*lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps,
+                           rb.top_ids, rb.top_weights, cfg_.n_expert_used,
+                           static_cast<const float*>(hc_mixed_.mapped), h_routed_sum_.data());
+    std::memcpy(rb_routed_sum_.mapped, h_routed_sum_.data(), N * sizeof(float));
+
+    // ---- pass 2: merge + hc_write + MTP head
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(mtp_b)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(mtp_b)");
+    }
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    cmd_split_moe_merge(cmd, false, true);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    cmd_hc_write(cmd, d_R_.addr, d_block_out_.addr, inject_addr);
+
+    if (compute_logits && logits_out != nullptr) {
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+        cmd_hc_read(cmd, d_R_.addr, mtp_hc_head_norm_, mtp_hc_head_down_, mtp_hc_head_up_,
+                    false, d_final_hidden_.addr);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+        cmd_gemv(cmd, output_, N, cfg_.vocab_size, d_final_hidden_.addr, d_logits_.addr);
+        {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        }
+        {
+            VkBufferCopy copy_lg{};
+            copy_lg.srcOffset = d_logits_.buffer_offset;
+            copy_lg.dstOffset = hc_logits_.buffer_offset;
+            copy_lg.size = static_cast<uint64_t>(cfg_.vocab_size) * sizeof(float);
+            vkCmdCopyBuffer(cmd, d_logits_.buffer, hc_logits_.buffer, 1, &copy_lg);
+        }
+        ctx_->cmd_barrier_transfer_to_host(cmd);
+    } else {
+        ctx_->cmd_barrier_compute_to_host(cmd);
+    }
+
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(mtp_b)");
+    {
+        const uint64_t done = ctx_->submit_compute_async(cmd);
+        ctx_->wait_compute(done);
+    }
+
+    if (compute_logits && logits_out != nullptr) {
+        logits_out->resize(cfg_.vocab_size);
+        std::memcpy(logits_out->data(), hc_logits_.mapped,
+                    static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    }
+
+    if (timings_out != nullptr) {
+        const auto t1 = clk::now();
+        *timings_out = VkForwardTimings{};
+        timings_out->total_ms = std::chrono::duration<double, std::milli>(t1 - t_total0).count();
+        timings_out->gpu_wall_ms = timings_out->total_ms;
+    }
+    ++mtp_pos_;
+}
+
+void VkQwen4Model::copy_prefill_row_to_seed(uint32_t row) {
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(seed_copy)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(seed_copy)");
+    }
+    VkBufferCopy c{};
+    c.srcOffset = pf_R_buf_off_ + static_cast<uint64_t>(row) * cfg_.hc_dim * sizeof(float);
+    c.dstOffset = rb_mtp_seed_.buffer_offset;
+    c.size = static_cast<uint64_t>(cfg_.hc_dim) * sizeof(float);
+    vkCmdCopyBuffer(cmd, pf_R_buf_, rb_mtp_seed_.buffer, 1, &c);
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(seed_copy)");
+    ctx_->submit_and_wait(cmd);
+}
+
+void VkQwen4Model::copy_current_R_to_seed() {
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(seed_copy2)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(seed_copy2)");
+    }
+    VkBufferCopy c{};
+    c.srcOffset = d_R_.buffer_offset;
+    c.dstOffset = rb_mtp_seed_.buffer_offset;
+    c.size = static_cast<uint64_t>(cfg_.hc_dim) * sizeof(float);
+    vkCmdCopyBuffer(cmd, d_R_.buffer, rb_mtp_seed_.buffer, 1, &c);
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(seed_copy2)");
+    ctx_->submit_and_wait(cmd);
+}
+
+void VkQwen4Model::snapshot_state() {
+    if (snap_regions_.empty()) return;
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(snapshot)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(snapshot)");
+    }
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    for (const auto& r : snap_regions_) {
+        VkBufferCopy c{};
+        c.srcOffset = r.src->buffer_offset;
+        c.dstOffset = d_snap_.buffer_offset + r.offset;
+        c.size = r.bytes;
+        vkCmdCopyBuffer(cmd, r.src->buffer, d_snap_.buffer, 1, &c);
+    }
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(snapshot)");
+    ctx_->submit_and_wait(cmd);
+    snap_pos_ = pos_;
+    snap_prev_tokens_[0] = prev_tokens_[0];
+    snap_prev_tokens_[1] = prev_tokens_[1];
+    snap_mtp_pos_ = mtp_pos_;
+}
+
+void VkQwen4Model::restore_state() {
+    if (snap_regions_.empty()) return;
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(restore)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(restore)");
+    }
+    for (const auto& r : snap_regions_) {
+        VkBufferCopy c{};
+        c.srcOffset = d_snap_.buffer_offset + r.offset;
+        c.dstOffset = r.src->buffer_offset;
+        c.size = r.bytes;
+        vkCmdCopyBuffer(cmd, d_snap_.buffer, r.src->buffer, 1, &c);
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore)");
+    ctx_->submit_and_wait(cmd);
+    pos_ = snap_pos_;
+    prev_tokens_[0] = snap_prev_tokens_[0];
+    prev_tokens_[1] = snap_prev_tokens_[1];
+    mtp_pos_ = snap_mtp_pos_;
 }
 
 } // namespace qwen4

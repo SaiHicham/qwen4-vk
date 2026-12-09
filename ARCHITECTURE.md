@@ -60,16 +60,21 @@ Applied **before** `blk.1.hc_attn`:
 
 ### 1.6 Output Head & `blk.40` MTP Head
 - **Final LM Head:** `output_hc_{norm,down,up}` (no inject) collapses `R` -> `output.weight [2048, 248320] Q6_K`.
-- **In-file MTP Head (`blk.40`):** `30` tensors (`Q4_K` / `BF16` / `F32`, `464.24 MiB`), combining `nextn.enorm`, `nextn.hnorm`, `nextn.eh_proj [4096, 2048]`, 1 QSA + MoE layer, and `nextn.hc_head_{norm,down,up}` for multi-token speculative drafting in Milestone 4.
+- **In-file MTP Head (`blk.40`):** `30` tensors (`Q4_K` / `BF16` / `F32`, `464.24 MiB`), combining `nextn.enorm`, `nextn.hnorm`, `nextn.eh_proj [4096, 2048]`, 1 QSA + MoE layer, and `nextn.hc_head_{norm,down,up}`.
+  - **Seed fusion:** `R[c] = E * enorm(emb) + H * hnorm(R_trunk[c])` for each of the 4 hyper-connection streams (`eh_proj = [E | H]`, column split).
+  - **Block:** one QSA + MoE layer with its own hyper-connections and its own paged INT8 KV / sparse indexer state.
+  - **Head:** `nextn.hc_head_*` collapses the MTP `R` to a hidden vector, scored against the shared `output.weight` (optionally restricted to the English/code draft vocabulary).
+  - **Positions:** the drafter runs on its own relative position origin, so only the last window of a long prompt has to be replayed through it (RoPE is shift-invariant and the window start is 4-aligned, keeping indexer blocks aligned).
+  - **Speculative loop:** draft `K` tokens with `blk.40`, verify `K + 1` in one batched `forward_prefill_rows`, accept the matching prefix and emit the bonus token. Rejected windows roll back via a device snapshot of GDN `S`/conv, PLE conv history and indexer tails, then replay the accepted prefix.
 
 ---
 
 ## 2. RX 7600 8 GB VRAM Residency & Hybrid Offload Strategy
 
 Live `VK_EXT_memory_budget` on the RX 7600 (`8,176 MiB` total, `7,365.50 MiB` budget, ReBAR `DEVICE_LOCAL | HOST_VISIBLE` active):
-1. **Always VRAM-resident (`1,825.37 MiB`):** `output` + `output_hc`, 40× `hc_*`, 30× GDN, 10× QSA + indexer, layer-1 PLE weights, 40× router + shared experts.
-2. **Fixed VRAM state (`63.09 MiB`) + Scratch (`512.00 MiB`):** 30× GDN `S` + conv state and layer-1 PLE conv history.
-3. **VRAM QSA KV + Indexer (`~185 MiB` at 16K ctx, `~370 MiB` at 32K ctx, INT8 KV).**
+1. **Always VRAM-resident (`1,825.37 MiB`, M3 figure):** `output` + `output_hc`, 40× `hc_*`, 30× GDN, 10× QSA + indexer, layer-1 PLE weights, 40× router + shared experts. M5 adds the `blk.40` MTP block (`464.24 MiB`: its QSA + MoE + hyper-connections, `nextn.eh_proj`/`enorm`/`hnorm` and `hc_head_*`).
+2. **Fixed VRAM state (`63.09 MiB`) + Scratch (`512.00 MiB`):** 30× GDN `S` + conv state and layer-1 PLE conv history; the MTP reuses a `KvPageTable` slot for its own paged KV and indexer state.
+3. **VRAM QSA KV + Indexer (`~185 MiB` at 16K ctx, `~370 MiB` at 32K ctx, INT8 KV):** 11 QSA layers (10 trunk + the MTP block).
 4. **Hot Routed Expert VRAM LRU Cache (`~4,595 MiB` at 32K ctx):** holds ~4,074 / 10,240 experts (`~39.8%`) directly in VRAM; cold experts stream/compute on Ryzen 5 5600X AVX2 overlapping with GPU shared-expert/GDN work.
 5. **Zero-copy Host mmap / SSD Direct:** `token_embd.weight` (`970 MiB` RAM) and `per_layer_token_embd.weight` (`20.27 GiB` mmap / async `ReadFile` I/O).
 
@@ -82,5 +87,5 @@ Live `VK_EXT_memory_budget` on the RX 7600 (`8,176 MiB` total, `7,365.50 MiB` bu
 | **M1 (Current)** | Toolchain/Vulkan probe, standalone CMake/Ninja C++20 scaffold, zero-copy multi-shard GGUF v3 mmap loader, all 13 dequantizers, BPE tokenizer, scalar CPU forward pass | `qwen4_inspect` (`TENSORS.md`) + `qwen4_ref` matching `llama.cpp b12977` top-5 next tokens on `"The capital of France is"` (`BENCHMARKS.md`) |
 | **M2** | Vulkan Compute foundation (`VK_KHR_cooperative_matrix` + explicit Wave32 `subgroupSizeControl`), SPIR-V / GLSL / shaderc pipeline, quantized GEMV/GEMM kernels for all 13 GGUF types, GPU dense trunk (HC + GDN + QSA + shared expert + LM head) | GPU trunk parity vs `qwen4_ref` (`max |Δlogit| < 1e-2`), microbench GB/s & Wave32 occupancy |
 | **M3** | Hybrid MoE execution: ReBAR VRAM LRU expert cache (~4,074 hot experts @ 32K ctx) + Zen 3 AVX2 cold-expert threadpool (`dot_q8_k` / `IQ*` LUTs) overlapped via Vulkan timeline semaphores | End-to-end token decode & prompt prefill throughput benchmarks |
-| **M4** | Long-context & speculation: INT8 paged KV cache, QSA sparse block indexer (`qsa_index` + top-2048 radix select), async PLE table reader, and `blk.40` MTP speculative drafting | 32K–128K needle-in-a-haystack verification + MTP acceptance rate & effective tok/s |
-| **M5** | Production runtime: OpenAI-compatible HTTP `/v1/chat/completions` & `/v1/completions` server, Qwen4 Jinja/tool-call parser, continuous batching slots, end-to-end Aider / EvalPlus validation | Sustained multi-turn agent throughput and correctness parity |
+| **M4 (done)** | Long-context & speculation: INT8 paged KV cache, QSA sparse block indexer (`qsa_index` + top-2048 radix select), async PLE table reader, and cooperative-matrix prefill | 41.62 tok/s warm decode, 249.79 tok/s warm 3,883-tok prefill, 32K `int8-g8` KV, peak `DEVICE_LOCAL` 6,179.88 MiB |
+| **M5 (current)** | Native `blk.40` NextN MTP speculative drafter (`--spec 2/3`, exact greedy equivalence, snapshot/rollback of GDN `S`/conv, PLE history and indexer tails), draft-vocab filtered head, OpenAI-compatible `qwen4_vk_server` (`/v1/models`, `/v1/chat/completions` with reasoning budget + SSE, `/metrics`) and EvalPlus gate | `--mtp-check` token-for-token identical to `--spec 0`; server smoke with reasoning off/budgeted; full HumanEval/HumanEval+ pass@1 |
