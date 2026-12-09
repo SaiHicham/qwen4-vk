@@ -1,0 +1,81 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2Ref {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Ref {
+    uint16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint K;
+    uint N;
+    uint flags;
+    uint _pad;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(pc.K) * 2ul;
+    float acc = 0.0;
+
+    if ((pc.K & 1u) == 0u) {
+        Uvec2Ref a_u2 = Uvec2Ref(row_ptr);
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+        uint k4 = pc.K >> 2u;
+        for (uint i = lane; i < k4; i += 32u) {
+            uvec2 r = a_u2.v[i];
+            vec4 wv = vec4(
+                uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(r.x & 0xFFFF0000u),
+                uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(r.y & 0xFFFF0000u));
+            acc += dot(wv, x4.v[i]);
+        }
+
+        uint tail_base = k4 << 2u;
+        if (tail_base < pc.K) {
+            uint idx = tail_base + lane;
+            if (idx < pc.K) {
+                float w = uintBitsToFloat(uint(U16Ref(row_ptr).v[idx]) << 16u);
+                acc += w * F32Ref(pc.x_ptr).v[idx];
+            }
+        }
+    } else {
+        U16Ref a_u16 = U16Ref(row_ptr);
+        F32Ref x_f32 = F32Ref(pc.x_ptr);
+        for (uint i = lane; i < pc.K; i += 32u) {
+            float w = uintBitsToFloat(uint(a_u16.v[i]) << 16u);
+            acc += w * x_f32.v[i];
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        OutRef(pc.y_ptr).v[row] = acc;
+    }
+}

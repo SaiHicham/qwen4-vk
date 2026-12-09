@@ -1,0 +1,90 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q6KBlockRef {
+    uint16_t ql16[64];
+    uint16_t qh16[32];
+    int8_t scales[16];
+    float16_t d;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec2Ref {
+    vec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint K;
+    uint N;
+    uint flags;
+    uint _pad;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint n_blocks = pc.K >> 8u;
+    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 210ul;
+    F32Vec2Ref x2 = F32Vec2Ref(pc.x_ptr);
+
+    uint h = lane >> 4u;        // 0..1 (128-element half)
+    uint t = lane & 15u;        // 0..15 pair index -> l = 2*t, 2*t+1
+    uint is = t >> 3u;          // 0..1 (l/16)
+    uint sc_base = 8u * h + is;
+
+    float acc = 0.0;
+    for (uint b = 0u; b < n_blocks; ++b) {
+        Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
+
+        uint ql_a = uint(blk.ql16[h * 32u + t]);
+        uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
+        uint qh_p = uint(blk.qh16[h * 16u + t]);
+
+        vec2 q1 = vec2(
+            float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+            float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+        vec2 q2 = vec2(
+            float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+            float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+        vec2 q3 = vec2(
+            float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+            float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+        vec2 q4 = vec2(
+            float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+            float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+
+        float s0 = float(blk.scales[sc_base + 0u]);
+        float s2 = float(blk.scales[sc_base + 2u]);
+        float s4 = float(blk.scales[sc_base + 4u]);
+        float s6 = float(blk.scales[sc_base + 6u]);
+
+        uint x_base2 = (b << 7u) + (h << 6u) + t;
+        float block_dot =
+            s0 * dot(q1, x2.v[x_base2 +  0u]) +
+            s2 * dot(q2, x2.v[x_base2 + 16u]) +
+            s4 * dot(q3, x2.v[x_base2 + 32u]) +
+            s6 * dot(q4, x2.v[x_base2 + 48u]);
+
+        acc += float(blk.d) * block_dot;
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        OutRef(pc.y_ptr).v[row] = acc;
+    }
+}

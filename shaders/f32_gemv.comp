@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint K;
+    uint N;
+    uint flags;
+    uint _pad;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(pc.K) * 4ul;
+    F32Vec4Ref a4 = F32Vec4Ref(row_ptr);
+    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+    float acc = 0.0;
+    uint k4 = pc.K >> 2u;
+    for (uint i = lane; i < k4; i += 32u) {
+        acc += dot(a4.v[i], x4.v[i]);
+    }
+
+    uint tail_base = k4 << 2u;
+    if (tail_base < pc.K) {
+        uint idx = tail_base + lane;
+        if (idx < pc.K) {
+            acc += F32Ref(row_ptr).v[idx] * F32Ref(pc.x_ptr).v[idx];
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        OutRef(pc.y_ptr).v[row] = acc;
+    }
+}

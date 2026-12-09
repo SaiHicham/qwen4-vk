@@ -1,0 +1,309 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2Ref {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Ref {
+    uint16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8BlockRef {
+    float16_t d;
+    uint16_t qs16[16];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q4KBlockRef {
+    float16_t d;
+    float16_t dmin;
+    uint scales32[3];
+    uint qs32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q5KBlockRef {
+    float16_t d;
+    float16_t dmin;
+    uint scales32[3];
+    uint qh32[8];
+    uint ql32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q6KBlockRef {
+    uint16_t ql16[64];
+    uint16_t qh16[32];
+    int8_t scales[16];
+    float16_t d;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer IQ4XSBlockRef {
+    float16_t d;
+    uint16_t scales_h;
+    uint scales_l;
+    uint qs32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Uvec2OutRef {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32OutRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef {
+    float16_t v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t src_ptr;
+    uint64_t dst_f16_ptr;
+    uint     K;
+    uint     N_tile;
+    uint     row_start;
+    uint     qtype; // 0=F32, 30=BF16, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K, 23=IQ4_XS
+} pc;
+
+const float kIq4nl[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+uvec2 pack4f16(vec4 v) {
+    vec4 vc = clamp(v, -65504.0, 65504.0);
+    return uvec2(packHalf2x16(vc.xy), packHalf2x16(vc.zw));
+}
+
+uint pack2f16(vec2 v) {
+    return packHalf2x16(clamp(v, -65504.0, 65504.0));
+}
+
+uint get_q4k_scale_byte(Q4KBlockRef b, uint idx) {
+    return (b.scales32[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+void get_q4k_sm(Q4KBlockRef b, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = get_q4k_scale_byte(b, j) & 63u;
+        m  = get_q4k_scale_byte(b, j + 4u) & 63u;
+    } else {
+        uint s_hi = get_q4k_scale_byte(b, j + 4u);
+        sc = (s_hi & 0xFu) | ((get_q4k_scale_byte(b, j - 4u) >> 6u) << 4u);
+        m  = (s_hi >> 4u)  | ((get_q4k_scale_byte(b, j) >> 6u) << 4u);
+    }
+}
+
+uint get_q5k_scale_byte(Q5KBlockRef b, uint idx) {
+    return (b.scales32[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+void get_q5k_sm(Q5KBlockRef b, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = get_q5k_scale_byte(b, j) & 63u;
+        m  = get_q5k_scale_byte(b, j + 4u) & 63u;
+    } else {
+        uint s_hi = get_q5k_scale_byte(b, j + 4u);
+        sc = (s_hi & 0xFu) | ((get_q5k_scale_byte(b, j - 4u) >> 6u) << 4u);
+        m  = (s_hi >> 4u)  | ((get_q5k_scale_byte(b, j) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint local_row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (local_row >= pc.N_tile) return;
+
+    uint row = pc.row_start + local_row;
+    uint64_t dst_row = pc.dst_f16_ptr + uint64_t(local_row) * uint64_t(pc.K) * 2ul;
+    Uvec2OutRef dst_u2 = Uvec2OutRef(dst_row);
+
+    if (pc.qtype == 0u) {
+        // F32
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(pc.K) * 4ul;
+        uint k4 = pc.K >> 2u;
+        F32Vec4Ref src4 = F32Vec4Ref(row_ptr);
+        for (uint i = lane; i < k4; i += 32u) {
+            dst_u2.v[i] = pack4f16(src4.v[i]);
+        }
+        uint tail = k4 << 2u;
+        if (tail < pc.K && tail + lane < pc.K) {
+            F16OutRef(dst_row).v[tail + lane] = float16_t(clamp(F32Ref(row_ptr).v[tail + lane], -65504.0, 65504.0));
+        }
+    } else if (pc.qtype == 30u) {
+        // BF16
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(pc.K) * 2ul;
+        uint k4 = pc.K >> 2u;
+        Uvec2Ref src_u2 = Uvec2Ref(row_ptr);
+        for (uint i = lane; i < k4; i += 32u) {
+            uvec2 r = src_u2.v[i];
+            vec4 wv = vec4(
+                uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(r.x & 0xFFFF0000u),
+                uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(r.y & 0xFFFF0000u));
+            dst_u2.v[i] = pack4f16(wv);
+        }
+        uint tail = k4 << 2u;
+        if (tail < pc.K && tail + lane < pc.K) {
+            float w = uintBitsToFloat(uint(U16Ref(row_ptr).v[tail + lane]) << 16u);
+            F16OutRef(dst_row).v[tail + lane] = float16_t(clamp(w, -65504.0, 65504.0));
+        }
+    } else if (pc.qtype == 8u) {
+        // Q8_0
+        uint n_blocks = pc.K >> 5u;
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(n_blocks) * 34ul;
+        uint blk_lane = lane >> 3u;
+        uint grp = lane & 7u;
+        for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+            uint b = b0 + blk_lane;
+            if (b < n_blocks) {
+                Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                uint lo = uint(blk.qs16[grp * 2u]);
+                uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                int pw = int(lo | (hi << 16u));
+                vec4 wv = vec4(
+                    float(bitfieldExtract(pw,  0, 8)),
+                    float(bitfieldExtract(pw,  8, 8)),
+                    float(bitfieldExtract(pw, 16, 8)),
+                    float(bitfieldExtract(pw, 24, 8)));
+                dst_u2.v[b * 8u + grp] = pack4f16(float(blk.d) * wv);
+            }
+        }
+    } else if (pc.qtype == 12u) {
+        // Q4_K
+        uint n_blocks = pc.K >> 8u;
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(n_blocks) * 144ul;
+        uint c = lane >> 3u;
+        uint g = lane & 7u;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q4KBlockRef blk = Q4KBlockRef(row_ptr + uint64_t(b) * 144ul);
+            uint sc0, m0, sc1, m1;
+            get_q4k_sm(blk, 2u * c + 0u, sc0, m0);
+            get_q4k_sm(blk, 2u * c + 1u, sc1, m1);
+            float d_f = float(blk.d);
+            float dmin_f = float(blk.dmin);
+            float d1 = d_f * float(sc0);
+            float m1_f = dmin_f * float(m0);
+            float d2 = d_f * float(sc1);
+            float m2_f = dmin_f * float(m1);
+
+            uint qw = blk.qs32[lane];
+            vec4 q_lo = vec4(
+                float((qw >>  0u) & 0xFu),
+                float((qw >>  8u) & 0xFu),
+                float((qw >> 16u) & 0xFu),
+                float((qw >> 24u) & 0xFu));
+            vec4 q_hi = vec4(
+                float((qw >>  4u) & 0xFu),
+                float((qw >> 12u) & 0xFu),
+                float((qw >> 20u) & 0xFu),
+                float((qw >> 28u) & 0xFu));
+
+            uint base4 = (b << 6u) + (c << 4u) + g;
+            dst_u2.v[base4]      = pack4f16(d1 * q_lo - vec4(m1_f));
+            dst_u2.v[base4 + 8u] = pack4f16(d2 * q_hi - vec4(m2_f));
+        }
+    } else if (pc.qtype == 13u) {
+        // Q5_K
+        uint n_blocks = pc.K >> 8u;
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(n_blocks) * 176ul;
+        uint c = lane >> 3u;
+        uint g = lane & 7u;
+        uint sh0 = 2u * c;
+        uint sh1 = sh0 + 1u;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
+            uint sc0, m0, sc1, m1;
+            get_q5k_sm(blk, 2u * c + 0u, sc0, m0);
+            get_q5k_sm(blk, 2u * c + 1u, sc1, m1);
+            float d_f = float(blk.d);
+            float dmin_f = float(blk.dmin);
+            float d1 = d_f * float(sc0);
+            float m1_f = dmin_f * float(m0);
+            float d2 = d_f * float(sc1);
+            float m2_f = dmin_f * float(m1);
+
+            uint qw = blk.ql32[lane];
+            uint qhw = blk.qh32[g];
+            vec4 q_lo = vec4(
+                float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
+                float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
+                float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
+                float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+            vec4 q_hi = vec4(
+                float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
+                float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
+                float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
+                float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
+
+            uint base4 = (b << 6u) + (c << 4u) + g;
+            dst_u2.v[base4]      = pack4f16(d1 * q_lo - vec4(m1_f));
+            dst_u2.v[base4 + 8u] = pack4f16(d2 * q_hi - vec4(m2_f));
+        }
+    } else if (pc.qtype == 14u) {
+        // Q6_K
+        uint n_blocks = pc.K >> 8u;
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(n_blocks) * 210ul;
+        uint h = lane >> 4u;
+        uint t = lane & 15u;
+        uint is = t >> 3u;
+        uint sc_base = 8u * h + is;
+        U32OutRef dst_u32 = U32OutRef(dst_row);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
+            uint ql_a = uint(blk.ql16[h * 32u + t]);
+            uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
+            uint qh_p = uint(blk.qh16[h * 16u + t]);
+
+            vec2 q1 = vec2(
+                float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+                float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+            vec2 q2 = vec2(
+                float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+                float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+            vec2 q3 = vec2(
+                float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+                float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+            vec2 q4 = vec2(
+                float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+                float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+
+            float d = float(blk.d);
+            uint base2 = (b << 7u) + (h << 6u) + t;
+            dst_u32.v[base2 +  0u] = pack2f16(d * float(blk.scales[sc_base + 0u]) * q1);
+            dst_u32.v[base2 + 16u] = pack2f16(d * float(blk.scales[sc_base + 2u]) * q2);
+            dst_u32.v[base2 + 32u] = pack2f16(d * float(blk.scales[sc_base + 4u]) * q3);
+            dst_u32.v[base2 + 48u] = pack2f16(d * float(blk.scales[sc_base + 6u]) * q4);
+        }
+    } else if (pc.qtype == 23u) {
+        // IQ4_XS
+        uint n_blocks = pc.K >> 8u;
+        uint64_t row_ptr = pc.src_ptr + uint64_t(row) * uint64_t(n_blocks) * 136ul;
+        uint ib = lane >> 2u;
+        uint g  = lane & 3u;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            IQ4XSBlockRef blk = IQ4XSBlockRef(row_ptr + uint64_t(b) * 136ul);
+            uint ls = ((blk.scales_l >> (4u * ib)) & 0xFu) | (((uint(blk.scales_h) >> (2u * ib)) & 3u) << 4u);
+            float dl = float(blk.d) * float(int(ls) - 32);
+
+            uint qw = blk.qs32[lane];
+            vec4 w_lo = vec4(
+                kIq4nl[(qw >>  0u) & 0xFu],
+                kIq4nl[(qw >>  8u) & 0xFu],
+                kIq4nl[(qw >> 16u) & 0xFu],
+                kIq4nl[(qw >> 24u) & 0xFu]);
+            vec4 w_hi = vec4(
+                kIq4nl[(qw >>  4u) & 0xFu],
+                kIq4nl[(qw >> 12u) & 0xFu],
+                kIq4nl[(qw >> 20u) & 0xFu],
+                kIq4nl[(qw >> 28u) & 0xFu]);
+
+            uint base4 = (b << 6u) + (ib << 3u) + g;
+            dst_u2.v[base4]      = pack4f16(dl * w_lo);
+            dst_u2.v[base4 + 4u] = pack4f16(dl * w_hi);
+        }
+    }
+}

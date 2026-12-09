@@ -1,0 +1,234 @@
+#pragma once
+
+#include "qwen4/gguf.hpp"
+#include "qwen4/vk_alloc.hpp"
+#include "qwen4/vk_ctx.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace qwen4 {
+
+struct alignas(8) LayerCacheMeta {
+    uint64_t base_addr = 0;
+    uint64_t gate_stride = 0;
+    uint64_t up_stride = 0;
+    uint64_t slot_stride = 0;
+};
+static_assert(sizeof(LayerCacheMeta) == 32, "LayerCacheMeta size must match GLSL LayerCacheMetaRef");
+
+struct CachedExpertSlot {
+    uint32_t expert_id = 0;
+    float weight = 0.0f;
+    VkDeviceAddress gate_addr = 0;
+    VkDeviceAddress up_addr = 0;
+    VkDeviceAddress down_addr = 0;
+    uint64_t ready_transfer_val = 0;
+    uint32_t cache_slot = 0;
+};
+
+struct MissedExpertItem {
+    uint32_t expert_id = 0;
+    float weight = 0.0f;
+    int32_t promo_slot = -1; // >= 0 if selected for background SDMA promotion
+};
+
+struct ExpertLookupPlan {
+    uint32_t hit_count = 0;
+    CachedExpertSlot hits[8];
+    uint64_t max_ready_transfer_val = 0;
+
+    uint32_t miss_count = 0;
+    MissedExpertItem misses[8];
+};
+
+struct PrefillHitExpert {
+    uint32_t expert_id = 0;
+    uint32_t cache_slot = 0;
+    uint32_t token_count = 0;
+    VkDeviceAddress gate_addr = 0;
+    VkDeviceAddress up_addr = 0;
+    VkDeviceAddress down_addr = 0;
+    uint64_t ready_transfer_val = 0;
+};
+
+struct PrefillMissExpert {
+    uint32_t expert_id = 0;
+    uint32_t token_count = 0;
+};
+
+struct PrefillExpertPlan {
+    std::vector<PrefillHitExpert> hits;
+    std::vector<PrefillMissExpert> misses;
+    uint64_t max_hit_ready_transfer_val = 0;
+};
+
+struct ExpertCacheStats {
+    uint64_t cache_bytes_reserved = 0;
+    uint32_t slots_per_layer = 0;
+    uint32_t total_slots = 0;
+    uint32_t resident_slots = 0;
+
+    uint64_t lookups = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t promotions = 0;
+    uint64_t evictions = 0;
+
+    double hit_rate_pct() const {
+        return lookups ? (100.0 * static_cast<double>(hits) / static_cast<double>(lookups)) : 0.0;
+    }
+};
+
+class VkExpertCache {
+public:
+    static VkExpertCache create(
+        VkContext& ctx,
+        VkAllocator& alloc,
+        const std::vector<const TensorView*>& gate_exps,
+        const std::vector<const TensorView*>& up_exps,
+        const std::vector<const TensorView*>& down_exps,
+        uint64_t requested_cache_mib = 0);
+
+    ~VkExpertCache();
+
+    VkExpertCache(const VkExpertCache&) = delete;
+    VkExpertCache& operator=(const VkExpertCache&) = delete;
+    VkExpertCache(VkExpertCache&& other) noexcept;
+    VkExpertCache& operator=(VkExpertCache&&) = delete;
+
+    // Split active 8 experts into VRAM hits vs CPU misses and choose LFU+2Q promotions.
+    ExpertLookupPlan lookup_and_plan(
+        uint32_t layer,
+        const uint32_t top_ids[8],
+        const float top_weights[8],
+        bool allow_promotions = true);
+
+    // Queue background SDMA copy on dedicated transfer queue for planned promotions.
+    void promote_planned_async(
+        uint32_t layer,
+        const ExpertLookupPlan& plan,
+        const TensorView& w_gate,
+        const TensorView& w_up,
+        const TensorView& w_down);
+
+    // Notify cache which compute timeline value last read a layer's active hit slots.
+    void mark_hits_compute_fence(uint32_t layer, const ExpertLookupPlan& plan, uint64_t compute_val);
+
+    // For ForceGpuStream mode: copies all 8 experts into 12 MiB VRAM scratch half via SDMA
+    // and returns a full-hit ExpertLookupPlan (blocking on transfer_val via timeline wait on compute).
+    ExpertLookupPlan stream_all_to_scratch_async(
+        uint32_t layer,
+        const TensorView& w_gate,
+        const TensorView& w_up,
+        const TensorView& w_down,
+        const uint32_t top_ids[8],
+        const float top_weights[8],
+        uint64_t last_scratch_compute_val);
+
+    // Prefill batched planning: updates LFU+2Q stats for active experts and classifies cached hits vs misses.
+    PrefillExpertPlan plan_prefill_access(uint32_t layer, const uint32_t counts[256]);
+
+    // Mark arbitrary array of cache slots as last read by `compute_val`.
+    void mark_slots_compute_fence(uint32_t layer, const uint32_t* slots, uint32_t count, uint64_t compute_val);
+
+    // Stream <= 8 experts into ping-pong scratch half (0 or 1, 12 MiB each) via SDMA.
+    uint64_t stream_experts_to_scratch_half(
+        uint32_t layer,
+        const TensorView& w_gate,
+        const TensorView& w_up,
+        const TensorView& w_down,
+        const uint32_t* expert_ids,
+        uint32_t count,
+        uint32_t half_idx,
+        uint64_t wait_compute_val,
+        VkDeviceAddress* gate_addrs_out,
+        VkDeviceAddress* up_addrs_out,
+        VkDeviceAddress* down_addrs_out);
+
+    // Admit hottest missed experts from prefill chunk into free/LFU slots via background SDMA.
+    uint32_t promote_prefill_misses_async(
+        uint32_t layer,
+        const PrefillExpertPlan& plan,
+        const TensorView& w_gate,
+        const TensorView& w_up,
+        const TensorView& w_down);
+
+    void reset_stats();
+    void reset_cache();
+
+    // Optional GPU-visible [n_layers * 256] cache map mirror stored in ReBAR (-1 = miss, >= 0 = slot)
+    void attach_gpu_map(int32_t* mapped_cache_map);
+    LayerCacheMeta layer_meta(uint32_t layer) const;
+
+    ExpertCacheStats stats() const;
+    uint32_t slots_per_layer() const { return slots_per_layer_; }
+    uint64_t reserved_bytes() const { return reserved_bytes_; }
+
+private:
+    struct Slab {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceAddress base_addr = 0;
+        uint64_t capacity = 0;
+    };
+
+    struct LayerPool {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceAddress base_addr = 0;
+        uint64_t buffer_offset = 0;
+
+        uint64_t gate_bytes = 0;
+        uint64_t up_bytes = 0;
+        uint64_t down_bytes = 0;
+        uint64_t gate_stride = 0; // aligned 256
+        uint64_t up_stride = 0;   // aligned 256
+        uint64_t down_stride = 0; // aligned 256
+        uint64_t slot_stride = 0;
+
+        int32_t expert_to_slot[256] = {};
+        uint32_t freq[256] = {};
+        uint32_t access_counter = 0;
+
+        std::vector<int32_t> slot_expert;
+        std::vector<uint64_t> slot_last_tick;
+        std::vector<uint64_t> slot_ready_val;
+        std::vector<uint64_t> slot_compute_val;
+    };
+
+    VkExpertCache() = default;
+    void cleanup();
+    Slab allocate_concurrent_vram_slab(uint64_t size_bytes, uint32_t mem_type_idx) const;
+
+    static constexpr uint32_t kRingSlots = 4;
+    static constexpr uint64_t kRingSlotBytes = 16ull * 1024ull * 1024ull; // 16 MiB * 4 = 64 MiB HOST RAM
+
+    VkContext* ctx_ = nullptr;
+    uint32_t slots_per_layer_ = 0;
+    uint64_t reserved_bytes_ = 0;
+    uint64_t global_tick_ = 0;
+    int32_t* gpu_cache_map_ = nullptr;
+
+    std::vector<Slab> cache_slabs_;
+    std::vector<LayerPool> layers_;
+
+    // ForceGpuStream scratch (12 MiB DeviceLocal, concurrent)
+    Slab scratch_slab_;
+    uint64_t scratch_gate_stride_ = 0;
+
+    // Async SDMA staging ring (48 MiB HOST_VISIBLE)
+    VkBuffer staging_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory staging_mem_ = VK_NULL_HANDLE;
+    uint8_t* staging_mapped_ = nullptr;
+    VkCommandBuffer transfer_cmds_[kRingSlots] = {};
+    uint64_t ring_done_vals_[kRingSlots] = {};
+    uint32_t ring_idx_ = 0;
+
+    uint64_t lookups_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t promotions_ = 0;
+    uint64_t evictions_ = 0;
+};
+
+} // namespace qwen4

@@ -1,0 +1,266 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer I8RWRef {
+    int8_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer F16RWRef {
+    float16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
+    uint64_t k_q[8];
+    uint64_t v_q[8];
+    uint64_t k_s[8];
+    uint64_t v_s[8];
+    uint64_t idx_p[8];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t q_full_ptr;        // [16 * 512] F32: [q(256) | q_gate(256)] per head
+    uint64_t k_cur_ptr;         // [2 * 256] F32
+    uint64_t v_cur_ptr;         // [2 * 256] F32
+    uint64_t q_norm_ptr;        // [256] F32
+    uint64_t k_norm_ptr;        // [256] F32
+    uint64_t q_cur_ptr;         // [16 * 256] F32
+    uint64_t page_table_ptr;    // KvPageTable (paged int8 K/V + FP16 group-8 amax scales)
+    uint64_t rope_inv_freq_ptr; // [32] F32
+    uint64_t sel_blocks_ptr;    // [512] uint32 sorted block indices when use_sparse != 0
+    uint64_t attn_out_ptr;      // [16 * 256] F32
+    uint     pos;
+    uint     mode;              // 0 = norm + RoPE + int8 KV append; 1 = causal GQA 8:1
+    float    eps;
+    uint     use_sparse;        // 0 = dense [0..pos]; 1 = 512 blocks + tail
+} pc;
+
+shared float s_sg[4];
+shared float s_vec[256];
+
+void quantize_write_kv_8(float x0, float x1, uint64_t q_addr, uint64_t s_addr, uint tid, uint lane) {
+    float a = max(abs(x0), abs(x1));
+    a = max(a, subgroupShuffleXor(a, 1u));
+    a = max(a, subgroupShuffleXor(a, 2u));
+    float16_t amax16 = float16_t(min(a, 65504.0));
+    float sf = float(amax16) * (1.0 / 127.0);
+    int q0 = 0;
+    int q1 = 0;
+    if (sf > 0.0) {
+        q0 = clamp(int(roundEven(x0 / sf)), -127, 127);
+        q1 = clamp(int(roundEven(x1 / sf)), -127, 127);
+    }
+    uint e0 = tid * 2u;
+    I8RWRef q_dst = I8RWRef(q_addr);
+    q_dst.v[e0]      = int8_t(q0);
+    q_dst.v[e0 + 1u] = int8_t(q1);
+    if ((lane & 3u) == 0u) {
+        F16RWRef(s_addr).v[tid >> 2u] = amax16;
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint e0 = tid * 2u;
+    uint e1 = e0 + 1u;
+    uint g  = tid >> 2u;
+    uint wg = gl_WorkGroupID.x;
+
+    KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+
+    if (pc.mode == 0u) {
+        // Dispatch(18, 1, 1): wg 0..15 = Q heads, wg 16..17 = KV heads
+        bool is_k = (wg >= 16u);
+        uint h = is_k ? (wg - 16u) : wg;
+
+        F32Ref src = is_k
+            ? F32Ref(pc.k_cur_ptr + uint64_t(h) * 1024ul)
+            : F32Ref(pc.q_full_ptr + uint64_t(h) * 2048ul);
+        F32Ref nw = F32Ref(is_k ? pc.k_norm_ptr : pc.q_norm_ptr);
+
+        float x0 = src.v[tid];
+        float x1 = src.v[tid + 128u];
+        float sg_sq = subgroupAdd(x0 * x0 + x1 * x1);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / 256.0 + pc.eps);
+
+        s_vec[tid]        = x0 * inv_rms * nw.v[tid];
+        s_vec[tid + 128u] = x1 * inv_rms * nw.v[tid + 128u];
+        barrier();
+
+        if (tid < 32u) {
+            float angle = float(pc.pos) * F32Ref(pc.rope_inv_freq_ptr).v[tid];
+            float c = cos(angle);
+            float s = sin(angle);
+            float a = s_vec[tid];
+            float b = s_vec[tid + 32u];
+            s_vec[tid]       = a * c - b * s;
+            s_vec[tid + 32u] = a * s + b * c;
+        }
+        barrier();
+
+        if (!is_k) {
+            F32RWRef q_out = F32RWRef(pc.q_cur_ptr + uint64_t(h) * 1024ul);
+            q_out.v[e0] = s_vec[e0];
+            q_out.v[e1] = s_vec[e1];
+        } else {
+            uint pg = pc.pos >> 12u; // 4096 tokens per page
+            uint pi = pc.pos & 4095u;
+            uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(h)) * 256ul;
+            uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(h)) * 64ul; // 32 * 2 B
+
+            quantize_write_kv_8(s_vec[e0], s_vec[e1],
+                                pt.k_q[pg] + q_off, pt.k_s[pg] + s_off, tid, lane);
+
+            F32Ref v_src = F32Ref(pc.v_cur_ptr + uint64_t(h) * 1024ul);
+            quantize_write_kv_8(v_src.v[e0], v_src.v[e1],
+                                pt.v_q[pg] + q_off, pt.v_s[pg] + s_off, tid, lane);
+        }
+    } else {
+        // Dispatch(16, 1, 1): 1 workgroup per Q head qh (GQA 8:1 -> kh = qh >> 3)
+        uint qh = wg;
+        uint kh = qh >> 3u;
+        const float attn_scale = 0.0625; // 1.0 / sqrt(256.0)
+
+        F32Ref q_in = F32Ref(pc.q_cur_ptr + uint64_t(qh) * 1024ul);
+        float q0 = q_in.v[e0];
+        float q1 = q_in.v[e1];
+
+        float m_i = -3.402823466e38;
+        float l_i = 0.0;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        bool is_first = true;
+
+        if (pc.use_sparse == 0u) {
+            for (uint t = 0u; t <= pc.pos; ++t) {
+                uint pg = t >> 12u;
+                uint pi = t & 4095u;
+                uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
+                uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
+
+                I8RWRef kq = I8RWRef(pt.k_q[pg] + q_off);
+                float ks = float(F16RWRef(pt.k_s[pg] + s_off).v[g]) * (1.0 / 127.0);
+                float k0 = float(kq.v[e0]) * ks;
+                float k1 = float(kq.v[e1]) * ks;
+
+                float ldot = q0 * k0 + q1 * k1;
+                float sg_d = subgroupAdd(ldot);
+                if (lane == 0u) s_sg[sg_id] = sg_d;
+                barrier();
+
+                float score = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) * attn_scale;
+                barrier();
+
+                float new_m = max(m_i, score);
+                float alpha = is_first ? 0.0 : exp(m_i - new_m);
+                float p = exp(score - new_m);
+
+                I8RWRef vq = I8RWRef(pt.v_q[pg] + q_off);
+                float vs = float(F16RWRef(pt.v_s[pg] + s_off).v[g]) * (1.0 / 127.0);
+                float v0 = float(vq.v[e0]) * vs;
+                float v1 = float(vq.v[e1]) * vs;
+
+                l_i = l_i * alpha + p;
+                acc0 = acc0 * alpha + p * v0;
+                acc1 = acc1 * alpha + p * v1;
+                m_i = new_m;
+                is_first = false;
+            }
+        } else {
+            U32Ref sel = U32Ref(pc.sel_blocks_ptr);
+            for (uint bi = 0u; bi < 512u; ++bi) {
+                uint b_id = sel.v[bi];
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    uint t = b_id * 4u + sub;
+                    uint pg = t >> 12u;
+                    uint pi = t & 4095u;
+                    uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
+                    uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
+
+                    I8RWRef kq = I8RWRef(pt.k_q[pg] + q_off);
+                    float ks = float(F16RWRef(pt.k_s[pg] + s_off).v[g]) * (1.0 / 127.0);
+                    float ldot = q0 * (float(kq.v[e0]) * ks) + q1 * (float(kq.v[e1]) * ks);
+                    float sg_d = subgroupAdd(ldot);
+                    if (lane == 0u) s_sg[sg_id] = sg_d;
+                    barrier();
+
+                    float score = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) * attn_scale;
+                    barrier();
+
+                    float new_m = max(m_i, score);
+                    float alpha = is_first ? 0.0 : exp(m_i - new_m);
+                    float p = exp(score - new_m);
+
+                    I8RWRef vq = I8RWRef(pt.v_q[pg] + q_off);
+                    float vs = float(F16RWRef(pt.v_s[pg] + s_off).v[g]) * (1.0 / 127.0);
+
+                    l_i = l_i * alpha + p;
+                    acc0 = acc0 * alpha + p * (float(vq.v[e0]) * vs);
+                    acc1 = acc1 * alpha + p * (float(vq.v[e1]) * vs);
+                    m_i = new_m;
+                    is_first = false;
+                }
+            }
+
+            uint tail_start = ((pc.pos + 1u) >> 2u) * 4u;
+            for (uint t = tail_start; t <= pc.pos; ++t) {
+                uint pg = t >> 12u;
+                uint pi = t & 4095u;
+                uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
+                uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
+
+                I8RWRef kq = I8RWRef(pt.k_q[pg] + q_off);
+                float ks = float(F16RWRef(pt.k_s[pg] + s_off).v[g]) * (1.0 / 127.0);
+                float ldot = q0 * (float(kq.v[e0]) * ks) + q1 * (float(kq.v[e1]) * ks);
+                float sg_d = subgroupAdd(ldot);
+                if (lane == 0u) s_sg[sg_id] = sg_d;
+                barrier();
+
+                float score = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) * attn_scale;
+                barrier();
+
+                float new_m = max(m_i, score);
+                float alpha = exp(m_i - new_m);
+                float p = exp(score - new_m);
+
+                I8RWRef vq = I8RWRef(pt.v_q[pg] + q_off);
+                float vs = float(F16RWRef(pt.v_s[pg] + s_off).v[g]) * (1.0 / 127.0);
+
+                l_i = l_i * alpha + p;
+                acc0 = acc0 * alpha + p * (float(vq.v[e0]) * vs);
+                acc1 = acc1 * alpha + p * (float(vq.v[e1]) * vs);
+                m_i = new_m;
+            }
+        }
+
+        float inv_l = 1.0 / l_i;
+        F32Ref gate_in = F32Ref(pc.q_full_ptr + uint64_t(qh) * 2048ul + 1024ul);
+        float g0 = 1.0 / (1.0 + exp(-gate_in.v[e0]));
+        float g1 = 1.0 / (1.0 + exp(-gate_in.v[e1]));
+
+        F32RWRef out_h = F32RWRef(pc.attn_out_ptr + uint64_t(qh) * 1024ul);
+        out_h.v[e0] = (acc0 * inv_l) * g0;
+        out_h.v[e1] = (acc1 * inv_l) * g1;
+    }
+}

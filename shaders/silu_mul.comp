@@ -1,0 +1,54 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t b_ptr;
+    uint64_t c_ptr;
+    uint64_t d_ptr;
+    uint64_t out_ptr;
+    uint N;
+    uint mode; // bits 0..3: 0=silu(a)*b, 1=a+b*sigmoid(c[tok]), 2=split_moe((has_gpu?a:0)+(has_cpu?b:0)+c*sigmoid(d[tok]))
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    uint idx = gl_WorkGroupID.x * 128u + tid;
+    if (idx >= pc.N) return;
+
+    uint tok = gl_WorkGroupID.y;
+    uint64_t tok_off_b = uint64_t(tok) * uint64_t(pc.N) * 4ul;
+
+    uint op = pc.mode & 0xFu;
+    if (op == 0u) {
+        float va = F32Ref(pc.a_ptr + tok_off_b).v[idx];
+        float vb = F32Ref(pc.b_ptr + tok_off_b).v[idx];
+        F32OutRef(pc.out_ptr + tok_off_b).v[idx] = (va / (1.0 + exp(-va))) * vb;
+    } else if (op == 1u) {
+        float va = F32Ref(pc.a_ptr + tok_off_b).v[idx];
+        float vb = F32Ref(pc.b_ptr + tok_off_b).v[idx];
+        float logit = F32Ref(pc.c_ptr).v[tok];
+        float g = 1.0 / (1.0 + exp(-logit));
+        F32OutRef(pc.out_ptr + tok_off_b).v[idx] = va + vb * g;
+    } else {
+        float sum = 0.0;
+        if ((pc.mode & 0x10u) != 0u) sum += F32Ref(pc.a_ptr + tok_off_b).v[idx];
+        if ((pc.mode & 0x20u) != 0u) sum += F32Ref(pc.b_ptr + tok_off_b).v[idx];
+        float sh = F32Ref(pc.c_ptr + tok_off_b).v[idx];
+        float logit = F32Ref(pc.d_ptr).v[tok];
+        float g = 1.0 / (1.0 + exp(-logit));
+        F32OutRef(pc.out_ptr + tok_off_b).v[idx] = sum + sh * g;
+    }
+}

@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8BlockRef {
+    float16_t d;
+    uint16_t qs16[16];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint K;
+    uint N;
+    uint flags; // 0 = FP32 activations; 1 = Q8_0 on-the-fly DP4A (dotPacked4x8EXT)
+    uint _pad;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint n_blocks = pc.K >> 5u;
+    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 34ul;
+    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+    uint blk_lane = lane >> 3u; // 0..3 blocks in parallel across 32 lanes
+    uint grp = lane & 7u;       // 0..7 uint32 groups per 32-element block
+
+    float acc = 0.0;
+
+    if (pc.flags == 0u) {
+        for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+            uint b = b0 + blk_lane;
+            if (b < n_blocks) {
+                Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                uint lo = uint(blk.qs16[grp * 2u]);
+                uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                int pw = int(lo | (hi << 16u));
+                vec4 wv = vec4(
+                    float(bitfieldExtract(pw,  0, 8)),
+                    float(bitfieldExtract(pw,  8, 8)),
+                    float(bitfieldExtract(pw, 16, 8)),
+                    float(bitfieldExtract(pw, 24, 8)));
+                acc += float(blk.d) * dot(wv, x4.v[b * 8u + grp]);
+            }
+        }
+    } else {
+        for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+            uint b = b0 + blk_lane;
+            if (b < n_blocks) {
+                Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                uint lo = uint(blk.qs16[grp * 2u]);
+                uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                int pw = int(lo | (hi << 16u));
+
+                vec4 xv = x4.v[b * 8u + grp];
+                float amax = max(max(abs(xv.x), abs(xv.y)), max(abs(xv.z), abs(xv.w)));
+                amax = max(amax, subgroupShuffleXor(amax, 1u));
+                amax = max(amax, subgroupShuffleXor(amax, 2u));
+                amax = max(amax, subgroupShuffleXor(amax, 4u));
+
+                float dx = amax / 127.0;
+                float idx = (dx != 0.0) ? (1.0 / dx) : 0.0;
+                ivec4 qx = clamp(ivec4(roundEven(xv * idx)), ivec4(-127), ivec4(127));
+                uint px = (uint(qx.x) & 0xFFu) |
+                          ((uint(qx.y) & 0xFFu) << 8u) |
+                          ((uint(qx.z) & 0xFFu) << 16u) |
+                          ((uint(qx.w) & 0xFFu) << 24u);
+                int dp = dotPacked4x8EXT(pw, int(px));
+                acc += (float(blk.d) * dx) * float(dp);
+            }
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        OutRef(pc.y_ptr).v[row] = acc;
+    }
+}

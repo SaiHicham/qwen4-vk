@@ -1,0 +1,100 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q4KBlockRef {
+    float16_t d;
+    float16_t dmin;
+    uint scales32[3];
+    uint qs32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint K;
+    uint N;
+    uint flags;
+    uint _pad;
+} pc;
+
+uint get_scale_byte(Q4KBlockRef b, uint idx) {
+    return (b.scales32[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void get_scale_min_k4(Q4KBlockRef b, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = get_scale_byte(b, j) & 63u;
+        m  = get_scale_byte(b, j + 4u) & 63u;
+    } else {
+        uint s_hi = get_scale_byte(b, j + 4u);
+        sc = (s_hi & 0xFu) | ((get_scale_byte(b, j - 4u) >> 6u) << 4u);
+        m  = (s_hi >> 4u)  | ((get_scale_byte(b, j) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint n_blocks = pc.K >> 8u;
+    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 144ul;
+    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+    uint c = lane >> 3u;  // 0..3 chunk of 64 elements
+    uint g = lane & 7u;   // 0..7 group of 4 pairs inside 32 bytes
+
+    float acc = 0.0;
+    for (uint b = 0u; b < n_blocks; ++b) {
+        Q4KBlockRef blk = Q4KBlockRef(row_ptr + uint64_t(b) * 144ul);
+
+        uint sc0, m0, sc1, m1;
+        get_scale_min_k4(blk, 2u * c + 0u, sc0, m0);
+        get_scale_min_k4(blk, 2u * c + 1u, sc1, m1);
+
+        float d_f = float(blk.d);
+        float dmin_f = float(blk.dmin);
+        float d1 = d_f * float(sc0);
+        float m1_f = dmin_f * float(m0);
+        float d2 = d_f * float(sc1);
+        float m2_f = dmin_f * float(m1);
+
+        uint qw = blk.qs32[lane];
+        vec4 q_lo = vec4(
+            float((qw >>  0u) & 0xFu),
+            float((qw >>  8u) & 0xFu),
+            float((qw >> 16u) & 0xFu),
+            float((qw >> 24u) & 0xFu));
+        vec4 q_hi = vec4(
+            float((qw >>  4u) & 0xFu),
+            float((qw >> 12u) & 0xFu),
+            float((qw >> 20u) & 0xFu),
+            float((qw >> 28u) & 0xFu));
+
+        uint x_base4 = (b << 6u) + (c << 4u) + g;
+        vec4 x_lo = x4.v[x_base4];
+        vec4 x_hi = x4.v[x_base4 + 8u];
+
+        acc += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+        acc += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        OutRef(pc.y_ptr).v[row] = acc;
+    }
+}

@@ -1,0 +1,174 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32Vec4OutRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I32Ref {
+    int v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer RouterOutRef {
+    uint  top_ids[8];
+    float top_weights[8];
+    uint  hit_count;
+    uint  miss_count;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer LayerCacheMetaRef {
+    uint64_t base_addr;
+    uint64_t gate_stride;
+    uint64_t up_stride;
+    uint64_t slot_stride;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer MoeTableOutRef {
+    uint64_t gate_ptrs[8];
+    uint64_t up_ptrs[8];
+    uint64_t down_ptrs[8];
+    float    weights[8];
+    uint     count;
+    uint     _pad;
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t logits_ptr;       // [n_tok, n_expert] F32
+    uint64_t router_out_ptr;   // [n_tok] RouterOutRef (stride 72 B)
+    uint64_t cache_map_ptr;    // 0 -> bypass GPU lookup; else layer int[256] cache map
+    uint64_t layer_meta_ptr;   // LayerCacheMeta for this layer
+    uint64_t moe_table_ptr;    // [1] MoeTableOutRef
+    uint64_t mixed_dev_ptr;    // [n_tok, hidden_n] F32
+    uint64_t mixed_hc_ptr;     // [n_tok, hidden_n] F32 (0 -> no copy)
+    uint     n_expert;
+    uint     k_used;
+    uint     hidden_n;
+    uint     flags;            // bit 0: batch mode (skip writing moe_table_ptr), bit 1: force_copy_mixed
+} pc;
+
+shared float s_sg[4];
+shared float s_prob[256];
+shared uint  s_copy_mixed;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint tok = gl_WorkGroupID.x;
+
+    F32Ref lg = F32Ref(pc.logits_ptr + uint64_t(tok) * uint64_t(pc.n_expert) * 4ul);
+
+    float lmax = -3.402823466e38;
+    for (uint i = tid; i < pc.n_expert; i += 128u) {
+        lmax = max(lmax, lg.v[i]);
+    }
+    float sg_m = subgroupMax(lmax);
+    if (lane == 0u) s_sg[sg_id] = sg_m;
+    barrier();
+
+    float r_max = max(max(s_sg[0], s_sg[1]), max(s_sg[2], s_sg[3]));
+
+    float lsum = 0.0;
+    for (uint i = tid; i < pc.n_expert; i += 128u) {
+        float e = exp(lg.v[i] - r_max);
+        s_prob[i] = e;
+        lsum += e;
+    }
+    float sg_s = subgroupAdd(lsum);
+    if (lane == 0u) s_sg[sg_id] = sg_s;
+    barrier();
+
+    float inv_sum = 1.0 / ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]));
+    for (uint i = tid; i < pc.n_expert; i += 128u) {
+        s_prob[i] *= inv_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        RouterOutRef out_r = RouterOutRef(pc.router_out_ptr + uint64_t(tok) * 72ul);
+
+        uint  top_i[8];
+        float top_w[8];
+        float top_sum = 0.0;
+        for (uint k = 0u; k < pc.k_used; ++k) {
+            float best_v = -3.402823466e38;
+            uint best_i = 0u;
+            for (uint e = 0u; e < pc.n_expert; ++e) {
+                float p = s_prob[e];
+                if (p > best_v) {
+                    best_v = p;
+                    best_i = e;
+                }
+            }
+            s_prob[best_i] = -3.402823466e38;
+            top_i[k] = best_i;
+            top_w[k] = best_v;
+            top_sum += best_v;
+        }
+
+        float denom = max(top_sum, 1.0 / 16384.0);
+        for (uint k = 0u; k < pc.k_used; ++k) {
+            top_w[k] /= denom;
+            out_r.top_ids[k] = top_i[k];
+            out_r.top_weights[k] = top_w[k];
+        }
+
+        uint hits = 0u;
+        uint misses = 0u;
+        if (pc.cache_map_ptr != 0ul) {
+            I32Ref cmap = I32Ref(pc.cache_map_ptr);
+            bool write_tbl = ((pc.flags & 1u) == 0u) && (pc.moe_table_ptr != 0ul) && (pc.layer_meta_ptr != 0ul);
+            LayerCacheMetaRef meta = LayerCacheMetaRef(pc.layer_meta_ptr);
+            MoeTableOutRef tbl = MoeTableOutRef(pc.moe_table_ptr);
+
+            for (uint k = 0u; k < pc.k_used; ++k) {
+                uint eid = top_i[k];
+                int slot = cmap.v[eid];
+                if (slot >= 0) {
+                    if (write_tbl) {
+                        uint64_t off = uint64_t(uint(slot)) * meta.slot_stride;
+                        tbl.gate_ptrs[hits] = meta.base_addr + off;
+                        tbl.up_ptrs[hits]   = meta.base_addr + off + meta.gate_stride;
+                        tbl.down_ptrs[hits] = meta.base_addr + off + meta.gate_stride + meta.up_stride;
+                        tbl.weights[hits]   = top_w[k];
+                    }
+                    ++hits;
+                } else {
+                    ++misses;
+                }
+            }
+            if (write_tbl) {
+                tbl.count = hits;
+                tbl._pad  = 0u;
+            }
+        } else {
+            hits = 0u;
+            misses = pc.k_used;
+        }
+
+        out_r.hit_count = hits;
+        out_r.miss_count = misses;
+
+        bool need_copy = (pc.mixed_hc_ptr != 0ul) && (misses > 0u || (pc.flags & 2u) != 0u);
+        s_copy_mixed = need_copy ? 1u : 0u;
+    }
+    barrier();
+
+    if (s_copy_mixed != 0u) {
+        uint n4 = pc.hidden_n >> 2u;
+        uint64_t tok_off = uint64_t(tok) * uint64_t(pc.hidden_n) * 4ul;
+        F32Vec4Ref src4 = F32Vec4Ref(pc.mixed_dev_ptr + tok_off);
+        F32Vec4OutRef dst4 = F32Vec4OutRef(pc.mixed_hc_ptr + tok_off);
+        for (uint i = tid; i < n4; i += 128u) {
+            dst4.v[i] = src4.v[i];
+        }
+    }
+}

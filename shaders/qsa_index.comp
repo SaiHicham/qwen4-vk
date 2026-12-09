@@ -1,0 +1,301 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32OutRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
+    uint64_t k_q[8];
+    uint64_t v_q[8];
+    uint64_t k_s[8];
+    uint64_t v_s[8];
+    uint64_t idx_p[8];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t q_raw_ptr;
+    uint64_t k_raw_ptr;
+    uint64_t q_norm_ptr;
+    uint64_t k_norm_ptr;
+    uint64_t q_cur_ptr;
+    uint64_t tail_ptr;
+    uint64_t dead_ptr;
+    uint64_t page_table_ptr;
+    uint64_t rope_inv_freq_ptr;
+    uint64_t scores_ptr;
+    uint64_t sel_blocks_ptr;
+    uint     pos;
+    uint     n_tok;
+    uint     max_blocks;
+    uint     mode; // 0=decode update, 1=block scores, 2=top512 select, 3=prefill q_norm+rope, 4=prefill k_pool
+    float    eps;
+    uint     _pad;
+} pc;
+
+shared float s_sg[4];
+shared float s_vec[128];
+shared uint  s_hist[256];
+shared uint  s_eq_sg[4];
+shared uint  s_take_sg[4];
+shared uint  s_digit;
+shared uint  s_above;
+
+uint order_key(float s) {
+    float v = s + 0.0;
+    if (isnan(v)) return 0u;
+    uint b = floatBitsToUint(v);
+    return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
+
+void norm_and_rope_128(uint64_t src_addr, uint64_t norm_addr, uint64_t dst_addr, uint pos_r, bool apply_rope, uint tid, uint lane, uint sg_id) {
+    float x = F32Ref(src_addr).v[tid];
+    float sg_sq = subgroupAdd(x * x);
+    if (lane == 0u) s_sg[sg_id] = sg_sq;
+    barrier();
+
+    float inv_rms = inversesqrt(((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) / 128.0 + pc.eps);
+    s_vec[tid] = x * inv_rms * F32Ref(norm_addr).v[tid];
+    barrier();
+
+    if (apply_rope && tid < 32u) {
+        float ang = float(pos_r) * F32Ref(pc.rope_inv_freq_ptr).v[tid];
+        float c = cos(ang);
+        float s = sin(ang);
+        float a = s_vec[tid];
+        float b = s_vec[tid + 32u];
+        s_vec[tid]       = a * c - b * s;
+        s_vec[tid + 32u] = a * s + b * c;
+    }
+    if (apply_rope) {
+        barrier();
+    }
+    F32RWRef(dst_addr).v[tid] = s_vec[tid];
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+
+    if (pc.mode == 0u) {
+        // Dispatch(5, 1, 1): wg 0..3 = Q heads, wg 4 = K tail/pool
+        uint wg = gl_WorkGroupID.x;
+        if (wg < 4u) {
+            uint64_t h_off = uint64_t(wg) * 512ul; // 128 * 4 B
+            norm_and_rope_128(pc.q_raw_ptr + h_off, pc.q_norm_ptr, pc.q_cur_ptr + h_off, pc.pos, true, tid, lane, sg_id);
+        } else {
+            float kr = F32Ref(pc.k_raw_ptr).v[tid];
+            if (pc.pos == 0u) {
+                norm_and_rope_128(pc.k_raw_ptr, pc.k_norm_ptr, pc.dead_ptr, 0u, false, tid, lane, sg_id);
+            }
+            uint slot = pc.pos & 3u;
+            if (slot < 3u) {
+                F32RWRef(pc.tail_ptr).v[slot * 128u + tid] = kr;
+            } else {
+                F32Ref tail = F32Ref(pc.tail_ptr);
+                float m = 0.25 * (tail.v[tid] + tail.v[128u + tid] + tail.v[256u + tid] + kr);
+                float sg_sq = subgroupAdd(m * m);
+                if (lane == 0u) s_sg[sg_id] = sg_sq;
+                barrier();
+
+                float inv_rms = inversesqrt(((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) / 128.0 + pc.eps);
+                s_vec[tid] = m * inv_rms * F32Ref(pc.k_norm_ptr).v[tid];
+                barrier();
+
+                if (tid < 32u) {
+                    float ang = float(pc.pos & ~3u) * F32Ref(pc.rope_inv_freq_ptr).v[tid];
+                    float c = cos(ang);
+                    float s = sin(ang);
+                    float a = s_vec[tid];
+                    float b = s_vec[tid + 32u];
+                    s_vec[tid]       = a * c - b * s;
+                    s_vec[tid + 32u] = a * s + b * c;
+                }
+                barrier();
+
+                uint block_id = pc.pos >> 2u;
+                uint pg = block_id >> 10u; // 1024 blocks per 4096-token page
+                uint bi = block_id & 1023u;
+                KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+                F32RWRef(pt.idx_p[pg] + uint64_t(bi) * 512ul).v[tid] = s_vec[tid];
+            }
+        }
+    } else if (pc.mode == 1u) {
+        // Dispatch(div_ceil(max_n_bid, 4u), n_q, 1u): 1 Wave32 subgroup scores 1 block
+        uint qi = gl_WorkGroupID.y;
+        if (qi >= pc.n_tok) return;
+        uint pos_q = pc.pos + qi;
+        uint n_bid = (pos_q + 1u) >> 2u;
+        uint b = gl_WorkGroupID.x * 4u + sg_id;
+        if (b >= n_bid || b >= pc.max_blocks) return;
+
+        uint pg = b >> 10u;
+        uint bi = b & 1023u;
+        KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+        vec4 k4 = F32Vec4Ref(pt.idx_p[pg] + uint64_t(bi) * 512ul).v[lane];
+        uint64_t q_base = pc.q_cur_ptr + uint64_t(qi) * 2048ul; // 4 * 128 * 4 B
+
+        float sc = 0.0;
+        for (uint h = 0u; h < 4u; ++h) {
+            vec4 q4 = F32Vec4Ref(q_base + uint64_t(h) * 512ul).v[lane];
+            float d = subgroupAdd(dot(k4, q4));
+            if (d > 0.0) sc += d;
+        }
+        if (lane == 0u) {
+            F32RWRef(pc.scores_ptr + uint64_t(qi) * uint64_t(pc.max_blocks) * 4ul).v[b] = sc;
+        }
+    } else if (pc.mode == 2u) {
+        // Dispatch(n_q, 1, 1): 4-pass radix top-512 block selection, sorted ascending
+        uint qi = gl_WorkGroupID.x;
+        if (qi >= pc.n_tok) return;
+        uint pos_q = pc.pos + qi;
+        uint n_bid = (pos_q + 1u) >> 2u;
+        if (n_bid <= 512u) return;
+
+        F32Ref sc = F32Ref(pc.scores_ptr + uint64_t(qi) * uint64_t(pc.max_blocks) * 4ul);
+        U32OutRef sel_out = U32OutRef(pc.sel_blocks_ptr + uint64_t(qi) * 2048ul); // 512 * 4 B
+
+        uint prefix = 0u;
+        uint above = 0u;
+
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            s_hist[tid] = 0u;
+            s_hist[tid + 128u] = 0u;
+            barrier();
+
+            uint hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
+            for (uint b = tid; b < n_bid; b += 128u) {
+                uint k = order_key(sc.v[b]);
+                if ((k & hi_mask) == (prefix & hi_mask)) {
+                    atomicAdd(s_hist[(k >> uint(shift)) & 255u], 1u);
+                }
+            }
+            barrier();
+
+            if (tid == 0u) {
+                uint cum = above;
+                uint d = 255u;
+                while (true) {
+                    uint h = s_hist[d];
+                    if (cum + h >= 512u) break;
+                    cum += h;
+                    if (d == 0u) break;
+                    --d;
+                }
+                s_digit = d;
+                s_above = cum;
+            }
+            barrier();
+
+            prefix |= (s_digit << uint(shift));
+            above = s_above;
+            barrier();
+        }
+
+        uint thr = prefix;
+        uint eq_budget = 512u - above;
+        uint eq_taken = 0u;
+        uint out_written = 0u;
+
+        for (uint base = 0u; base < n_bid && out_written < 512u; base += 128u) {
+            uint b = base + tid;
+            bool in_range = (b < n_bid);
+            uint k = in_range ? order_key(sc.v[b]) : 0u;
+            bool is_gt = in_range && (k > thr);
+            bool is_eq = in_range && (k == thr);
+
+            uint eq_in_sg = subgroupExclusiveAdd(is_eq ? 1u : 0u);
+            uint eq_sg_tot = subgroupAdd(is_eq ? 1u : 0u);
+            if (lane == 0u) s_eq_sg[sg_id] = eq_sg_tot;
+            barrier();
+
+            uint eq_prefix_sg = 0u;
+            for (uint s = 0u; s < sg_id; ++s) eq_prefix_sg += s_eq_sg[s];
+            uint eq_global_rank = eq_taken + eq_prefix_sg + eq_in_sg;
+            bool take = is_gt || (is_eq && (eq_global_rank < eq_budget));
+
+            uint tk_in_sg = subgroupExclusiveAdd(take ? 1u : 0u);
+            uint tk_sg_tot = subgroupAdd(take ? 1u : 0u);
+            if (lane == 0u) s_take_sg[sg_id] = tk_sg_tot;
+            barrier();
+
+            uint tk_prefix_sg = 0u;
+            for (uint s = 0u; s < sg_id; ++s) tk_prefix_sg += s_take_sg[s];
+            uint out_idx = out_written + tk_prefix_sg + tk_in_sg;
+            if (take && out_idx < 512u) {
+                sel_out.v[out_idx] = b;
+            }
+
+            uint chunk_eq = (s_eq_sg[0] + s_eq_sg[1]) + (s_eq_sg[2] + s_eq_sg[3]);
+            uint chunk_tk = (s_take_sg[0] + s_take_sg[1]) + (s_take_sg[2] + s_take_sg[3]);
+            eq_taken += chunk_eq;
+            out_written += chunk_tk;
+            barrier();
+        }
+    } else if (pc.mode == 3u) {
+        // Dispatch(4, B, 1): batched Q norm + RoPE
+        uint h = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        if (t >= pc.n_tok) return;
+        uint64_t off = (uint64_t(t) * 4ul + uint64_t(h)) * 512ul;
+        norm_and_rope_128(pc.q_raw_ptr + off, pc.q_norm_ptr, pc.q_cur_ptr + off, pc.pos + t, true, tid, lane, sg_id);
+    } else if (pc.mode == 4u) {
+        // Dispatch(1, 1, 1): batched K tail/pool over t = 0..n_tok-1
+        KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+        for (uint t = 0u; t < pc.n_tok; ++t) {
+            uint pos_t = pc.pos + t;
+            uint64_t k_addr = pc.k_raw_ptr + uint64_t(t) * 512ul;
+            float kr = F32Ref(k_addr).v[tid];
+            if (pos_t == 0u) {
+                norm_and_rope_128(k_addr, pc.k_norm_ptr, pc.dead_ptr, 0u, false, tid, lane, sg_id);
+            }
+            uint slot = pos_t & 3u;
+            if (slot < 3u) {
+                F32RWRef(pc.tail_ptr).v[slot * 128u + tid] = kr;
+                barrier();
+            } else {
+                F32Ref tail = F32Ref(pc.tail_ptr);
+                float m = 0.25 * (tail.v[tid] + tail.v[128u + tid] + tail.v[256u + tid] + kr);
+                float sg_sq = subgroupAdd(m * m);
+                if (lane == 0u) s_sg[sg_id] = sg_sq;
+                barrier();
+
+                float inv_rms = inversesqrt(((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) / 128.0 + pc.eps);
+                s_vec[tid] = m * inv_rms * F32Ref(pc.k_norm_ptr).v[tid];
+                barrier();
+
+                if (tid < 32u) {
+                    float ang = float(pos_t & ~3u) * F32Ref(pc.rope_inv_freq_ptr).v[tid];
+                    float c = cos(ang);
+                    float s = sin(ang);
+                    float a = s_vec[tid];
+                    float b = s_vec[tid + 32u];
+                    s_vec[tid]       = a * c - b * s;
+                    s_vec[tid + 32u] = a * s + b * c;
+                }
+                barrier();
+
+                uint block_id = pos_t >> 2u;
+                uint pg = block_id >> 10u;
+                uint bi = block_id & 1023u;
+                F32RWRef(pt.idx_p[pg] + uint64_t(bi) * 512ul).v[tid] = s_vec[tid];
+                barrier();
+            }
+        }
+    }
+}

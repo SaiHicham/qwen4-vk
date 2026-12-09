@@ -1,0 +1,163 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer IQ3SBlockRef {
+    float16_t d;
+    uint16_t qs16[32];
+    uint8_t  qh[8];
+    uint8_t  signs[32];
+    uint8_t  scales[4];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32GridRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer MoeTableRef {
+    uint64_t gate_ptrs[8];
+    uint64_t up_ptrs[8];
+    uint64_t down_ptrs[8];
+    float    weights[8];
+    uint     count;
+    uint     _pad;
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t x_ptr;
+    uint64_t y_ptr;
+    uint64_t grid_ptr;
+    uint64_t signs_ptr;
+    uint K;
+    uint N;
+    uint mode;
+    uint n_experts;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+vec4 decode_u8x4_signed(uint packed_u8, uint signs4) {
+    vec4 g = vec4(
+        float((packed_u8 >>  0u) & 0xFFu),
+        float((packed_u8 >>  8u) & 0xFFu),
+        float((packed_u8 >> 16u) & 0xFFu),
+        float((packed_u8 >> 24u) & 0xFFu));
+    return vec4(
+        uintBitsToFloat(floatBitsToUint(g.x) ^ (((signs4 >> 0u) & 1u) << 31u)),
+        uintBitsToFloat(floatBitsToUint(g.y) ^ (((signs4 >> 1u) & 1u) << 31u)),
+        uintBitsToFloat(floatBitsToUint(g.z) ^ (((signs4 >> 2u) & 1u) << 31u)),
+        uintBitsToFloat(floatBitsToUint(g.w) ^ (((signs4 >> 3u) & 1u) << 31u)));
+}
+
+float dot_block_iq3_s(
+    IQ3SBlockRef blk,
+    U32GridRef grid_tbl,
+    uint lane,
+    uint ib32,
+    uint l,
+    vec4 x0,
+    vec4 x1) {
+    uint sc_byte = uint(blk.scales[ib32 >> 1u]);
+    uint sc4 = ((ib32 & 1u) != 0u) ? (sc_byte >> 4u) : (sc_byte & 0xFu);
+    float db = float(blk.d) * float(1u + 2u * sc4);
+
+    uint qh_b = uint(blk.qh[ib32]);
+    uint qp = uint(blk.qs16[lane]);
+    uint idx1 = (qp & 0xFFu) | ((qh_b << (8u - 2u * l)) & 256u);
+    uint idx2 = (qp >> 8u)   | ((qh_b << (7u - 2u * l)) & 256u);
+
+    uint g1 = grid_tbl.v[idx1];
+    uint g2 = grid_tbl.v[idx2];
+    uint signs = uint(blk.signs[lane]);
+
+    vec4 w0 = decode_u8x4_signed(g1, signs);
+    vec4 w1 = decode_u8x4_signed(g2, signs >> 4u);
+    return db * (dot(w0, x0) + dot(w1, x1));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint ib32 = lane >> 2u;
+    uint l = lane & 3u;
+    uint n_blocks = pc.K >> 8u;
+    uint64_t row_bytes = uint64_t(n_blocks) * 110ul;
+
+    U32GridRef grid_tbl = U32GridRef(pc.grid_ptr);
+
+    if (pc.mode == 0u) {
+        if (row >= pc.N) return;
+        uint64_t row_ptr = pc.a_ptr + uint64_t(row) * row_bytes;
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+        float acc = 0.0;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            vec4 x0 = x4.v[(b << 6u) + 2u * lane + 0u];
+            vec4 x1 = x4.v[(b << 6u) + 2u * lane + 1u];
+            acc += dot_block_iq3_s(IQ3SBlockRef(row_ptr + uint64_t(b) * 110ul),
+                                   grid_tbl, lane, ib32, l, x0, x1);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            OutRef(pc.y_ptr).v[row] = acc;
+        }
+    } else if (pc.mode == 1u) {
+        uint slot = gl_WorkGroupID.y;
+        if (slot >= pc.n_experts || row >= pc.N) return;
+
+        MoeTableRef tbl = MoeTableRef(pc.a_ptr);
+        uint64_t g_ptr = tbl.gate_ptrs[slot] + uint64_t(row) * row_bytes;
+        uint64_t u_ptr = tbl.up_ptrs[slot]   + uint64_t(row) * row_bytes;
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            vec4 x0 = x4.v[(b << 6u) + 2u * lane + 0u];
+            vec4 x1 = x4.v[(b << 6u) + 2u * lane + 1u];
+            acc_g += dot_block_iq3_s(IQ3SBlockRef(g_ptr + uint64_t(b) * 110ul),
+                                     grid_tbl, lane, ib32, l, x0, x1);
+            acc_u += dot_block_iq3_s(IQ3SBlockRef(u_ptr + uint64_t(b) * 110ul),
+                                     grid_tbl, lane, ib32, l, x0, x1);
+        }
+        acc_g = subgroupAdd(acc_g);
+        acc_u = subgroupAdd(acc_u);
+        if (lane == 0u) {
+            float si = acc_g / (1.0 + exp(-acc_g));
+            OutRef(pc.y_ptr).v[slot * pc.N + row] = si * acc_u;
+        }
+    } else {
+        if (row >= pc.N) return;
+        MoeTableRef tbl = MoeTableRef(pc.a_ptr);
+        float total = 0.0;
+        for (uint e = 0u; e < pc.n_experts; ++e) {
+            uint64_t row_ptr = tbl.down_ptrs[e] + uint64_t(row) * row_bytes;
+            F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr + uint64_t(e) * uint64_t(pc.K) * 4ul);
+            float acc = 0.0;
+            for (uint b = 0u; b < n_blocks; ++b) {
+                vec4 x0 = x4.v[(b << 6u) + 2u * lane + 0u];
+                vec4 x1 = x4.v[(b << 6u) + 2u * lane + 1u];
+                acc += dot_block_iq3_s(IQ3SBlockRef(row_ptr + uint64_t(b) * 110ul),
+                                       grid_tbl, lane, ib32, l, x0, x1);
+            }
+            acc = subgroupAdd(acc);
+            total += tbl.weights[e] * acc;
+        }
+        if (lane == 0u) {
+            OutRef(pc.y_ptr).v[row] = total;
+        }
+    }
+}

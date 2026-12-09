@@ -1,0 +1,125 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t qkv_z_ptr;       // [12288] F32: qkv[0..8191], z[8192..12287]
+    uint64_t conv_w_ptr;      // [8192 * 4] F32
+    uint64_t conv_state_ptr;  // [8192 * 3] F32
+    uint64_t h_ptr;           // [8192] F32
+    uint64_t beta_alpha_ptr;  // [64] F32: beta[0..31], alpha[32..63]
+    uint64_t ssm_dt_bias_ptr; // [32] F32
+    uint64_t ssm_a_ptr;       // [32] F32
+    uint64_t ssm_norm_ptr;    // [128] F32
+    uint64_t S_ptr;           // [32 * 128 * 128] F32
+    uint64_t y_out_ptr;       // [4096] F32
+    uint mode;                // 0 = conv1d + SiLU + Q/K L2-norm; 1 = state S update + gated RMSNorm
+    float eps;
+} pc;
+
+shared float s_sg[4];
+shared float s_q[128];
+shared float s_k[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0u) {
+        // Dispatch(64, 1, 1): 64 heads of 128 channels = 8192 (Q:0..15, K:16..31, V:32..63)
+        uint ch = wg * 128u + tid;
+        float x_cur = F32Ref(pc.qkv_z_ptr).v[ch];
+
+        F32Ref kw = F32Ref(pc.conv_w_ptr + uint64_t(ch) * 16ul);
+        F32RWRef st = F32RWRef(pc.conv_state_ptr + uint64_t(ch) * 12ul);
+
+        float st0 = st.v[0];
+        float st1 = st.v[1];
+        float st2 = st.v[2];
+        float sum = st0 * kw.v[0] + st1 * kw.v[1] + st2 * kw.v[2] + x_cur * kw.v[3];
+
+        st.v[0] = st1;
+        st.v[1] = st2;
+        st.v[2] = x_cur;
+
+        float val = sum / (1.0 + exp(-sum));
+
+        if (wg < 32u) {
+            float sg_sq = subgroupAdd(val * val);
+            if (lane == 0u) s_sg[sg_id] = sg_sq;
+            barrier();
+
+            float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+            float inv = inversesqrt(total_sq + pc.eps);
+            if (wg < 16u) {
+                inv *= inversesqrt(128.0);
+            }
+            val *= inv;
+        }
+
+        F32RWRef(pc.h_ptr).v[ch] = val;
+    } else {
+        // Dispatch(32, 1, 1): 1 workgroup of 128 threads per value head vh
+        uint vh = wg;
+        uint qh = vh & 15u; // tiled head pairing: vh % 16
+
+        F32Ref hbuf = F32Ref(pc.h_ptr);
+        s_q[tid] = hbuf.v[qh * 128u + tid];
+        s_k[tid] = hbuf.v[(16u + qh) * 128u + tid];
+        barrier();
+
+        float beta_raw  = F32Ref(pc.beta_alpha_ptr).v[vh];
+        float alpha_raw = F32Ref(pc.beta_alpha_ptr).v[32u + vh];
+        float dt_bias   = F32Ref(pc.ssm_dt_bias_ptr).v[vh];
+        float ssm_a     = F32Ref(pc.ssm_a_ptr).v[vh];
+
+        float b_val = 1.0 / (1.0 + exp(-beta_raw));
+        float a_in = alpha_raw + dt_bias;
+        float sp = (a_in > 20.0) ? a_in : log(1.0 + exp(a_in));
+        float dec = exp(sp * ssm_a);
+
+        F32RWRef Smat = F32RWRef(pc.S_ptr + uint64_t(vh) * 16384ul * 4ul);
+
+        float sk = 0.0;
+        for (uint i = 0u; i < 128u; ++i) {
+            float s_dec = Smat.v[i * 128u + tid] * dec;
+            sk += s_dec * s_k[i];
+        }
+
+        float vj = hbuf.v[(32u + vh) * 128u + tid];
+        float delta = (vj - sk) * b_val;
+
+        float attn_j = 0.0;
+        for (uint i = 0u; i < 128u; ++i) {
+            float s_new = Smat.v[i * 128u + tid] * dec + s_k[i] * delta;
+            Smat.v[i * 128u + tid] = s_new;
+            attn_j += s_new * s_q[i];
+        }
+
+        float sg_sq = subgroupAdd(attn_j * attn_j);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / 128.0 + pc.eps);
+        float nw = F32Ref(pc.ssm_norm_ptr).v[tid];
+        float z = F32Ref(pc.qkv_z_ptr).v[8192u + vh * 128u + tid];
+        float z_gate = 1.0 / (1.0 + exp(-z));
+
+        F32RWRef(pc.y_out_ptr).v[vh * 128u + tid] = attn_j * inv_rms * nw * z_gate;
+    }
+}

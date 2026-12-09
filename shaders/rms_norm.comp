@@ -1,0 +1,91 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32Vec4OutRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t x_ptr;
+    uint64_t w_ptr;
+    uint64_t y_ptr;
+    uint cols;
+    uint groups;
+    float eps;
+    uint shared_weight;
+} pc;
+
+shared float s_sg[4];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    if (g >= pc.groups) return;
+
+    uint tok = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+
+    uint64_t x_off_bytes = (uint64_t(tok) * uint64_t(pc.groups) + uint64_t(g)) * uint64_t(pc.cols) * 4ul;
+    uint64_t w_off_bytes = (pc.shared_weight != 0u) ? 0ul : (uint64_t(g) * uint64_t(pc.cols) * 4ul);
+
+    if ((pc.cols & 3u) == 0u) {
+        uint cols4 = pc.cols >> 2u;
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr + x_off_bytes);
+        F32Vec4Ref w4 = F32Vec4Ref(pc.w_ptr + w_off_bytes);
+        F32Vec4OutRef y4 = F32Vec4OutRef(pc.y_ptr + x_off_bytes);
+
+        float lsq = 0.0;
+        for (uint i = tid; i < cols4; i += 128u) {
+            vec4 xv = x4.v[i];
+            lsq += dot(xv, xv);
+        }
+
+        float sg_sq = subgroupAdd(lsq);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
+
+        for (uint i = tid; i < cols4; i += 128u) {
+            y4.v[i] = x4.v[i] * inv_rms * w4.v[i];
+        }
+    } else {
+        F32Ref xf = F32Ref(pc.x_ptr + x_off_bytes);
+        F32Ref wf = F32Ref(pc.w_ptr + w_off_bytes);
+        F32OutRef yf = F32OutRef(pc.y_ptr + x_off_bytes);
+
+        float lsq = 0.0;
+        for (uint i = tid; i < pc.cols; i += 128u) {
+            float v = xf.v[i];
+            lsq += v * v;
+        }
+
+        float sg_sq = subgroupAdd(lsq);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
+
+        for (uint i = tid; i < pc.cols; i += 128u) {
+            yf.v[i] = xf.v[i] * inv_rms * wf.v[i];
+        }
+    }
+}

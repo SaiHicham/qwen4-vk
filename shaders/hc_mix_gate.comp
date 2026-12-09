@@ -1,0 +1,50 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;
+    uint64_t b_ptr;
+    uint64_t out_ptr;
+    uint N;
+    uint HC;
+    uint mode; // 0 = silu(a / HC) for N elems; 1 = mix N elems across HC streams: mean_c(a[c,d] * sigmoid(b[c,d]))
+    uint _pad; // optional input stride for mode 0 when B > 1 (0 -> N)
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    uint idx = gl_WorkGroupID.x * 128u + tid;
+    if (idx >= pc.N) return;
+
+    uint tok = gl_WorkGroupID.y;
+    float inv_hc = 1.0 / float(pc.HC);
+
+    if (pc.mode == 0u) {
+        uint a_stride = (pc._pad != 0u) ? pc._pad : pc.N;
+        float x = F32Ref(pc.a_ptr + uint64_t(tok) * uint64_t(a_stride) * 4ul).v[idx] * inv_hc;
+        F32OutRef(pc.out_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[idx] = x / (1.0 + exp(-x));
+    } else {
+        uint64_t tok_hc_off = uint64_t(tok) * uint64_t(pc.HC) * uint64_t(pc.N) * 4ul;
+        F32Ref xn = F32Ref(pc.a_ptr + tok_hc_off);
+        F32Ref gr = F32Ref(pc.b_ptr + tok_hc_off);
+        float acc = 0.0;
+        for (uint c = 0u; c < pc.HC; ++c) {
+            uint off = c * pc.N + idx;
+            float g = 1.0 / (1.0 + exp(-gr.v[off]));
+            acc += xn.v[off] * g;
+        }
+        F32OutRef(pc.out_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[idx] = acc * inv_hc;
+    }
+}

@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef {
+    float16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer TokScatterRef {
+    uint  count;
+    uint  pair_idx[8];
+    float weights[8];
+    uint  _pad;
+}; // 72 bytes per token
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;   // mode 0: mixed[B, N] F32; mode 1: gate[pairs, FFN] F32; mode 2: down[pairs, N] F32
+    uint64_t b_ptr;   // mode 0: pair_tok_ids[pairs] U32; mode 1: up[pairs, FFN] F32; mode 2: TokScatterRef[B]
+    uint64_t out_ptr; // mode 0: x_grouped_f16[pairs, N]; mode 1: inter_f16[pairs, FFN]; mode 2: out[B, N] F32
+    uint     N;
+    uint     count;   // mode 0: n_pairs; mode 1: total_elems (n_pairs * FFN); mode 2: B
+    uint     mode;    // 0=gather_f16, 1=silu_mul_f16, 2=scatter_add_by_tok
+    uint     flags;   // mode 2 bit 0: 0=overwrite out, 1=accumulate (+=) into out
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        uint p = gl_WorkGroupID.y;
+        uint d = gl_WorkGroupID.x * 128u + tid;
+        if (p >= pc.count || d >= pc.N) return;
+        uint tok = U32Ref(pc.b_ptr).v[p];
+        float x = F32Ref(pc.a_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[d];
+        F16OutRef(pc.out_ptr + uint64_t(p) * uint64_t(pc.N) * 2ul).v[d] =
+            float16_t(clamp(x, -65504.0, 65504.0));
+    } else if (pc.mode == 1u) {
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= pc.count) return;
+        float g = F32Ref(pc.a_ptr).v[idx];
+        float u = F32Ref(pc.b_ptr).v[idx];
+        float val = (g / (1.0 + exp(-g))) * u;
+        F16OutRef(pc.out_ptr).v[idx] = float16_t(clamp(val, -65504.0, 65504.0));
+    } else {
+        uint tok = gl_WorkGroupID.y;
+        uint d = gl_WorkGroupID.x * 128u + tid;
+        if (tok >= pc.count || d >= pc.N) return;
+
+        TokScatterRef sc = TokScatterRef(pc.b_ptr + uint64_t(tok) * 72ul);
+        uint cnt = sc.count;
+        F32RWRef out_b = F32RWRef(pc.out_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul);
+
+        float acc = ((pc.flags & 1u) != 0u) ? out_b.v[d] : 0.0;
+        for (uint i = 0u; i < cnt; ++i) {
+            uint pid = sc.pair_idx[i];
+            float w = sc.weights[i];
+            acc += w * F32Ref(pc.a_ptr + uint64_t(pid) * uint64_t(pc.N) * 4ul).v[d];
+        }
+        out_b.v[d] = acc;
+    }
+}

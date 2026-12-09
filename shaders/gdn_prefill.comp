@@ -1,0 +1,187 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t qkv_z_ptr;       // [B, 12288] F32: qkv[0..8191], z[8192..12287]
+    uint64_t conv_w_ptr;      // [8192 * 4] F32
+    uint64_t conv_state_ptr;  // [8192 * 3] F32
+    uint64_t h_ptr;           // [B, 8192] F32
+    uint64_t beta_alpha_ptr;  // [B, 64] F32: beta[0..31], alpha[32..63]
+    uint64_t ssm_dt_bias_ptr; // [32] F32
+    uint64_t ssm_a_ptr;       // [32] F32
+    uint64_t ssm_norm_ptr;    // [128] F32
+    uint64_t S_ptr;           // [32 * 128 * 128] F32
+    uint64_t y_raw_ptr;       // [B, 4096] F32
+    uint64_t y_out_ptr;       // [B, 4096] F32
+    uint     B;
+    uint     mode;            // 0=conv1d+L2, 1=scan S, 2=update conv_state, 3=gated RMSNorm
+    float    eps;
+    uint     _pad;
+} pc;
+
+shared float s_sg[4];
+shared float s_q[128];
+shared float s_k[128];
+shared float s_red[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+
+    if (pc.mode == 0u) {
+        // Dispatch(64, B, 1)
+        uint wg = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        if (t >= pc.B) return;
+
+        uint ch = wg * 128u + tid;
+        F32Ref kw = F32Ref(pc.conv_w_ptr + uint64_t(ch) * 16ul);
+        F32Ref st = F32Ref(pc.conv_state_ptr + uint64_t(ch) * 12ul);
+
+        float tap[3];
+        for (uint k = 0u; k < 3u; ++k) {
+            int h_idx = int(t) + int(k) - 3;
+            tap[k] = (h_idx < 0)
+                         ? st.v[uint(h_idx + 3)]
+                         : F32Ref(pc.qkv_z_ptr + uint64_t(uint(h_idx)) * 12288ul * 4ul).v[ch];
+        }
+        float x_cur = F32Ref(pc.qkv_z_ptr + uint64_t(t) * 12288ul * 4ul).v[ch];
+        float sum = tap[0] * kw.v[0] + tap[1] * kw.v[1] + tap[2] * kw.v[2] + x_cur * kw.v[3];
+        float val = sum / (1.0 + exp(-sum));
+
+        if (wg < 32u) {
+            float sg_sq = subgroupAdd(val * val);
+            if (lane == 0u) s_sg[sg_id] = sg_sq;
+            barrier();
+
+            float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+            float inv = inversesqrt(total_sq + pc.eps);
+            if (wg < 16u) {
+                inv *= inversesqrt(128.0);
+            }
+            val *= inv;
+        }
+
+        F32RWRef(pc.h_ptr + uint64_t(t) * 8192ul * 4ul).v[ch] = val;
+    } else if (pc.mode == 2u) {
+        // Dispatch(64, 1, 1): update conv_state once for whole batch B
+        uint ch = gl_WorkGroupID.x * 128u + tid;
+        F32RWRef st = F32RWRef(pc.conv_state_ptr + uint64_t(ch) * 12ul);
+
+        float old0 = st.v[0];
+        float old1 = st.v[1];
+        float old2 = st.v[2];
+        float nxt[3];
+        for (uint k = 0u; k < 3u; ++k) {
+            int idx = int(pc.B) + int(k) - 3;
+            if (idx < 0) {
+                int s = idx + 3;
+                nxt[k] = (s == 0) ? old0 : ((s == 1) ? old1 : old2);
+            } else {
+                nxt[k] = F32Ref(pc.qkv_z_ptr + uint64_t(uint(idx)) * 12288ul * 4ul).v[ch];
+            }
+        }
+        st.v[0] = nxt[0];
+        st.v[1] = nxt[1];
+        st.v[2] = nxt[2];
+    } else if (pc.mode == 1u) {
+        // Dispatch(32, 4, 1): register-resident S scan across t = 0..B-1
+        uint vh = gl_WorkGroupID.x;
+        uint col_chunk = gl_WorkGroupID.y;
+        uint qh = vh & 15u;
+        uint col = col_chunk * 32u + lane;
+        uint row_base = sg_id * 32u;
+
+        F32RWRef Smat = F32RWRef(pc.S_ptr + uint64_t(vh) * 16384ul * 4ul);
+        float s_reg[32];
+        for (uint r = 0u; r < 32u; ++r) {
+            s_reg[r] = Smat.v[(row_base + r) * 128u + col];
+        }
+
+        float dt_bias = F32Ref(pc.ssm_dt_bias_ptr).v[vh];
+        float ssm_a   = F32Ref(pc.ssm_a_ptr).v[vh];
+
+        for (uint t = 0u; t < pc.B; ++t) {
+            F32Ref hbuf = F32Ref(pc.h_ptr + uint64_t(t) * 8192ul * 4ul);
+            s_q[tid] = hbuf.v[qh * 128u + tid];
+            s_k[tid] = hbuf.v[(16u + qh) * 128u + tid];
+            barrier();
+
+            F32Ref babuf = F32Ref(pc.beta_alpha_ptr + uint64_t(t) * 64ul * 4ul);
+            float beta_raw  = babuf.v[vh];
+            float alpha_raw = babuf.v[32u + vh];
+
+            float b_val = 1.0 / (1.0 + exp(-beta_raw));
+            float a_in = alpha_raw + dt_bias;
+            float sp = (a_in > 20.0) ? a_in : log(1.0 + exp(a_in));
+            float dec = exp(sp * ssm_a);
+
+            float sk_part = 0.0;
+            for (uint r = 0u; r < 32u; ++r) {
+                s_reg[r] *= dec;
+                sk_part += s_reg[r] * s_k[row_base + r];
+            }
+            s_red[sg_id * 32u + lane] = sk_part;
+            barrier();
+
+            float sk = (s_red[lane] + s_red[32u + lane]) + (s_red[64u + lane] + s_red[96u + lane]);
+            barrier();
+
+            float vj = hbuf.v[(32u + vh) * 128u + col];
+            float delta = (vj - sk) * b_val;
+
+            float attn_part = 0.0;
+            for (uint r = 0u; r < 32u; ++r) {
+                float s_new = s_reg[r] + s_k[row_base + r] * delta;
+                s_reg[r] = s_new;
+                attn_part += s_new * s_q[row_base + r];
+            }
+            s_red[sg_id * 32u + lane] = attn_part;
+            barrier();
+
+            if (sg_id == 0u) {
+                float attn_col = (s_red[lane] + s_red[32u + lane]) + (s_red[64u + lane] + s_red[96u + lane]);
+                F32RWRef(pc.y_raw_ptr + uint64_t(t) * 4096ul * 4ul).v[vh * 128u + col] = attn_col;
+            }
+            barrier();
+        }
+
+        for (uint r = 0u; r < 32u; ++r) {
+            Smat.v[(row_base + r) * 128u + col] = s_reg[r];
+        }
+    } else {
+        // Dispatch(32, B, 1): batched per-head gated RMSNorm
+        uint vh = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        if (t >= pc.B) return;
+
+        uint elem = vh * 128u + tid;
+        uint64_t y_tok_off = uint64_t(t) * 4096ul * 4ul;
+        float attn_j = F32Ref(pc.y_raw_ptr + y_tok_off).v[elem];
+        float sg_sq = subgroupAdd(attn_j * attn_j);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / 128.0 + pc.eps);
+        float nw = F32Ref(pc.ssm_norm_ptr).v[tid];
+        float z = F32Ref(pc.qkv_z_ptr + uint64_t(t) * 12288ul * 4ul).v[8192u + elem];
+        float z_gate = 1.0 / (1.0 + exp(-z));
+
+        F32RWRef(pc.y_out_ptr + y_tok_off).v[elem] = attn_j * inv_rms * nw * z_gate;
+    }
+}
