@@ -1,0 +1,598 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#if defined(COOP_BM128_BN128)
+layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
+#elif defined(COOP_BM128) || defined(COOP_BM64_BN128)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+#else
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+#endif
+
+// 0=F32, 30=BF16, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K, 23=IQ4_XS
+layout(constant_id = 0) const uint SPEC_QTYPE = 8u;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16Ref {
+    float16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2Ref {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Ref {
+    uint16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8BlockRef {
+    float16_t d;
+    uint16_t qs16[16];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q4KBlockRef {
+    float16_t d;
+    float16_t dmin;
+    uint scales32[3];
+    uint qs32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q5KBlockRef {
+    float16_t d;
+    float16_t dmin;
+    uint scales32[3];
+    uint qh32[8];
+    uint ql32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q6KBlockRef {
+    uint16_t ql16[64];
+    uint16_t qh16[32];
+    int8_t scales[16];
+    float16_t d;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer IQ4XSBlockRef {
+    float16_t d;
+    uint16_t scales_h;
+    uint scales_l;
+    uint qs32[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef {
+    float16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer F16Vec4OutRef {
+    f16vec4 v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr; // [M, K] FP16 row-major (stride lda)
+    uint64_t b_ptr; // [N, K] quantized weight matrix (row-major by block)
+    uint64_t c_ptr; // [M, N] FP32 (or F16 if flags & 2) row-major (stride ldc)
+    uint     M;
+    uint     N;
+    uint     K;
+    uint     lda;
+    uint     ldc;
+    uint     flags; // bit 0: 0=store, 1=add to existing C; bit 1: 1=store F16 output
+} pc;
+
+#if defined(COOP_BM128_BN128)
+// 128x128, 16 sg (512 thr), sA=128*40*2=10240, sB=128*40*2=10240, sC=4*256*4=4096, iq4nl=64 -> 24,640 B
+const uint TILE_M = 128u;
+const uint TILE_N = 128u;
+const uint THREADS = 512u;
+const uint A_ITERS = 2u;
+const uint B_ITERS = 2u;
+const uint S_STRIDE = 40u;
+#elif defined(COOP_BM64_BN128)
+// 64x128, 8 sg (256 thr), sA=64*40*2=5120, sB=128*40*2=10240, sC=4*256*4=4096, iq4nl=64 -> 19,520 B
+const uint TILE_M = 64u;
+const uint TILE_N = 128u;
+const uint THREADS = 256u;
+const uint A_ITERS = 2u;
+const uint B_ITERS = 4u;
+const uint S_STRIDE = 40u;
+#elif defined(COOP_BM128)
+// 128x64, 8 sg (256 thr), sA=128*40*2=10240, sB=64*40*2=5120, sC=4*256*4=4096, iq4nl=64 -> 19,520 B
+const uint TILE_M = 128u;
+const uint TILE_N = 64u;
+const uint THREADS = 256u;
+const uint A_ITERS = 4u;
+const uint B_ITERS = 2u;
+const uint S_STRIDE = 40u;
+#elif defined(COOP_BM64)
+// 64x64, 4 sg (128 thr), sA=64*40*2=5120, sB=64*40*2=5120, sC=4*256*4=4096, iq4nl=64 -> 14,400 B
+const uint TILE_M = 64u;
+const uint TILE_N = 64u;
+const uint THREADS = 128u;
+const uint A_ITERS = 4u;
+const uint B_ITERS = 4u;
+const uint S_STRIDE = 40u;
+#else
+const uint TILE_M = 32u;
+const uint TILE_N = 64u;
+const uint THREADS = 128u;
+const uint A_ITERS = 2u;
+const uint B_ITERS = 4u;
+const uint S_STRIDE = 40u;
+#endif
+
+const uint S_STRIDE4 = 10u; // 40 halfs = 10 uvec2 (80 B row stride)
+
+shared uvec2 sA[TILE_M * S_STRIDE4];
+shared uvec2 sB[TILE_N * S_STRIDE4];
+shared float sC[4 * 256];
+shared float s_iq4nl[16];
+
+const float kIq4nl[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+);
+
+uint get_q4k_scale_byte(Q4KBlockRef b, uint idx) {
+    return (b.scales32[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+void get_q4k_sm(Q4KBlockRef b, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = get_q4k_scale_byte(b, j) & 63u;
+        m  = get_q4k_scale_byte(b, j + 4u) & 63u;
+    } else {
+        uint s_hi = get_q4k_scale_byte(b, j + 4u);
+        sc = (s_hi & 0xFu) | ((get_q4k_scale_byte(b, j - 4u) >> 6u) << 4u);
+        m  = (s_hi >> 4u)  | ((get_q4k_scale_byte(b, j) >> 6u) << 4u);
+    }
+}
+
+uint get_q5k_scale_byte(Q5KBlockRef b, uint idx) {
+    return (b.scales32[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+void get_q5k_sm(Q5KBlockRef b, uint j, out uint sc, out uint m) {
+    if (j < 4u) {
+        sc = get_q5k_scale_byte(b, j) & 63u;
+        m  = get_q5k_scale_byte(b, j + 4u) & 63u;
+    } else {
+        uint s_hi = get_q5k_scale_byte(b, j + 4u);
+        sc = (s_hi & 0xFu) | ((get_q5k_scale_byte(b, j - 4u) >> 6u) << 4u);
+        m  = (s_hi >> 4u)  | ((get_q5k_scale_byte(b, j) >> 6u) << 4u);
+    }
+}
+
+void store_sb4(uint s_off4, vec4 v) {
+    vec4 vc = clamp(v, -65504.0, 65504.0);
+    sB[s_off4] = uvec2(packFloat2x16(f16vec2(vc.xy)), packFloat2x16(f16vec2(vc.zw)));
+}
+
+void load_a_tile(uint k_base, uint a_buf_base4, uint tile_m, uint tid, bool fast_a, bool aligned_a) {
+    if (fast_a) {
+        for (uint p = 0u; p < A_ITERS; ++p) {
+            uint idx = p * THREADS + tid;
+            uint r = idx >> 3u;
+            uint g4 = idx & 7u;
+            uint gm = tile_m + r;
+            uint s_off4 = a_buf_base4 + r * S_STRIDE4 + g4;
+            if (gm < pc.M) {
+                uint64_t row_ptr = pc.a_ptr + (uint64_t(gm) * uint64_t(pc.lda) + uint64_t(k_base)) * 2ul;
+                sA[s_off4] = Uvec2Ref(row_ptr).v[g4];
+            } else {
+                sA[s_off4] = uvec2(0u);
+            }
+        }
+        return;
+    }
+    for (uint p = 0u; p < A_ITERS; ++p) {
+        uint idx = p * THREADS + tid;
+        uint r = idx >> 3u;
+        uint g4 = idx & 7u;
+        uint c4 = g4 * 4u;
+        uint gm = tile_m + r;
+        uint gk = k_base + c4;
+        uint s_off4 = a_buf_base4 + r * S_STRIDE4 + g4;
+        if (gm < pc.M) {
+            uint64_t row_ptr = pc.a_ptr + (uint64_t(gm) * uint64_t(pc.lda) + uint64_t(k_base)) * 2ul;
+            if (aligned_a && gk + 3u < pc.K) {
+                sA[s_off4] = Uvec2Ref(row_ptr).v[g4];
+            } else {
+                F16Ref a_row = F16Ref(row_ptr);
+                float h0 = (gk + 0u < pc.K) ? float(a_row.v[c4 + 0u]) : 0.0;
+                float h1 = (gk + 1u < pc.K) ? float(a_row.v[c4 + 1u]) : 0.0;
+                float h2 = (gk + 2u < pc.K) ? float(a_row.v[c4 + 2u]) : 0.0;
+                float h3 = (gk + 3u < pc.K) ? float(a_row.v[c4 + 3u]) : 0.0;
+                sA[s_off4] = uvec2(packFloat2x16(f16vec2(h0, h1)), packFloat2x16(f16vec2(h2, h3)));
+            }
+        } else {
+            sA[s_off4] = uvec2(0u);
+        }
+    }
+}
+
+void load_b_tile(uint k_base, uint b_buf_base4, uint tile_n, uint tid, uint n_blocks) {
+    uint sb = k_base >> 5u;
+    uint b_idx = k_base >> 8u;
+    uint ib = sb & 7u;
+
+    for (uint p = 0u; p < B_ITERS; ++p) {
+        uint idx = p * THREADS + tid;
+        uint r = idx >> 3u;
+        uint g4 = idx & 7u;
+        uint c4 = g4 * 4u;
+        uint gn = tile_n + r;
+        uint gk = k_base + c4;
+        uint s_off = b_buf_base4 + r * S_STRIDE4 + g4;
+        if (gn < pc.N) {
+            if (SPEC_QTYPE == 0u) {
+                uint64_t row_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(pc.K) + uint64_t(k_base)) * 4ul;
+                if (gk + 3u < pc.K) {
+                    store_sb4(s_off, F32Vec4Ref(row_ptr).v[g4]);
+                } else {
+                    F32Ref b_row = F32Ref(row_ptr);
+                    vec4 wv = vec4(
+                        (gk + 0u < pc.K) ? b_row.v[c4 + 0u] : 0.0,
+                        (gk + 1u < pc.K) ? b_row.v[c4 + 1u] : 0.0,
+                        (gk + 2u < pc.K) ? b_row.v[c4 + 2u] : 0.0,
+                        (gk + 3u < pc.K) ? b_row.v[c4 + 3u] : 0.0);
+                    store_sb4(s_off, wv);
+                }
+            } else if (SPEC_QTYPE == 30u) {
+                uint64_t row_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(pc.K) + uint64_t(k_base)) * 2ul;
+                if (gk + 3u < pc.K) {
+                    uvec2 raw = Uvec2Ref(row_ptr).v[g4];
+                    vec4 wv = vec4(
+                        uintBitsToFloat((raw.x & 0xFFFFu) << 16u),
+                        uintBitsToFloat(raw.x & 0xFFFF0000u),
+                        uintBitsToFloat((raw.y & 0xFFFFu) << 16u),
+                        uintBitsToFloat(raw.y & 0xFFFF0000u));
+                    store_sb4(s_off, wv);
+                } else {
+                    U16Ref b_row = U16Ref(row_ptr);
+                    vec4 wv = vec4(
+                        (gk + 0u < pc.K) ? uintBitsToFloat(uint(b_row.v[c4 + 0u]) << 16u) : 0.0,
+                        (gk + 1u < pc.K) ? uintBitsToFloat(uint(b_row.v[c4 + 1u]) << 16u) : 0.0,
+                        (gk + 2u < pc.K) ? uintBitsToFloat(uint(b_row.v[c4 + 2u]) << 16u) : 0.0,
+                        (gk + 3u < pc.K) ? uintBitsToFloat(uint(b_row.v[c4 + 3u]) << 16u) : 0.0);
+                    store_sb4(s_off, wv);
+                }
+            } else if (SPEC_QTYPE == 8u) {
+                uint64_t blk_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(n_blocks) + uint64_t(sb)) * 34ul;
+                Q8BlockRef blk = Q8BlockRef(blk_ptr);
+                uint lo = uint(blk.qs16[g4 * 2u]);
+                uint hi = uint(blk.qs16[g4 * 2u + 1u]);
+                int pw = int(lo | (hi << 16u));
+                vec4 wv = vec4(
+                    float(bitfieldExtract(pw,  0, 8)),
+                    float(bitfieldExtract(pw,  8, 8)),
+                    float(bitfieldExtract(pw, 16, 8)),
+                    float(bitfieldExtract(pw, 24, 8)));
+                store_sb4(s_off, float(blk.d) * wv);
+            } else if (SPEC_QTYPE == 12u) {
+                uint64_t blk_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(n_blocks) + uint64_t(b_idx)) * 144ul;
+                Q4KBlockRef blk = Q4KBlockRef(blk_ptr);
+                uint sc, m;
+                if (ib < 4u) {
+                    uint sh = ib * 8u;
+                    sc = (blk.scales32[0] >> sh) & 63u;
+                    m  = (blk.scales32[1] >> sh) & 63u;
+                } else {
+                    uint sh = (ib - 4u) * 8u;
+                    uint s_hi = (blk.scales32[2] >> sh) & 0xFFu;
+                    sc = (s_hi & 0xFu) | (((blk.scales32[0] >> sh) & 0xC0u) >> 2u);
+                    m  = (s_hi >> 4u)  | (((blk.scales32[1] >> sh) & 0xC0u) >> 2u);
+                }
+                float d1 = float(blk.d) * float(sc);
+                float m1 = float(blk.dmin) * float(m);
+                uint c = ib >> 1u;
+                uint shift = (ib & 1u) * 4u;
+                uint qw = blk.qs32[c * 8u + g4];
+                vec4 q = vec4(
+                    float((qw >> ( 0u + shift)) & 0xFu),
+                    float((qw >> ( 8u + shift)) & 0xFu),
+                    float((qw >> (16u + shift)) & 0xFu),
+                    float((qw >> (24u + shift)) & 0xFu));
+                store_sb4(s_off, d1 * q - vec4(m1));
+            } else if (SPEC_QTYPE == 13u) {
+                uint64_t blk_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(n_blocks) + uint64_t(b_idx)) * 176ul;
+                Q5KBlockRef blk = Q5KBlockRef(blk_ptr);
+                uint sc, m;
+                get_q5k_sm(blk, ib, sc, m);
+                float d1 = float(blk.d) * float(sc);
+                float m1 = float(blk.dmin) * float(m);
+                uint c = ib >> 1u;
+                uint shift = (ib & 1u) * 4u;
+                uint qw = blk.ql32[c * 8u + g4];
+                uint qhw = blk.qh32[g4];
+                vec4 q = vec4(
+                    float(((qw >> ( 0u + shift)) & 0xFu) | (((qhw >> ( 0u + ib)) & 1u) << 4u)),
+                    float(((qw >> ( 8u + shift)) & 0xFu) | (((qhw >> ( 8u + ib)) & 1u) << 4u)),
+                    float(((qw >> (16u + shift)) & 0xFu) | (((qhw >> (16u + ib)) & 1u) << 4u)),
+                    float(((qw >> (24u + shift)) & 0xFu) | (((qhw >> (24u + ib)) & 1u) << 4u)));
+                store_sb4(s_off, d1 * q - vec4(m1));
+            } else if (SPEC_QTYPE == 14u) {
+                uint64_t blk_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(n_blocks) + uint64_t(b_idx)) * 210ul;
+                Q6KBlockRef blk = Q6KBlockRef(blk_ptr);
+                uint h = ib >> 2u;
+                uint q_part = ib & 3u;
+                uint t0 = g4 * 2u;
+                uint is0 = g4 >> 2u;
+                uint sc_idx = 8u * h + is0 + 2u * q_part;
+                float ds = float(blk.d) * float(blk.scales[sc_idx]);
+                uint ql_off = h * 32u + ((q_part & 1u) * 16u) + t0;
+                uint qh_off = h * 16u + t0;
+                uint nsh = (q_part >= 2u) ? 4u : 0u;
+                uint qh_sh0 = q_part * 2u;
+                uint qh_sh1 = qh_sh0 + 8u;
+                uint ql0 = uint(blk.ql16[ql_off]);
+                uint ql1 = uint(blk.ql16[ql_off + 1u]);
+                uint qh0 = uint(blk.qh16[qh_off]);
+                uint qh1 = uint(blk.qh16[qh_off + 1u]);
+                vec4 q = vec4(
+                    float(int(((ql0 >> (0u + nsh)) & 0xFu) | (((qh0 >> qh_sh0) & 3u) << 4u)) - 32),
+                    float(int(((ql0 >> (8u + nsh)) & 0xFu) | (((qh0 >> qh_sh1) & 3u) << 4u)) - 32),
+                    float(int(((ql1 >> (0u + nsh)) & 0xFu) | (((qh1 >> qh_sh0) & 3u) << 4u)) - 32),
+                    float(int(((ql1 >> (8u + nsh)) & 0xFu) | (((qh1 >> qh_sh1) & 3u) << 4u)) - 32));
+                store_sb4(s_off, ds * q);
+            } else if (SPEC_QTYPE == 23u) {
+                uint64_t blk_ptr = pc.b_ptr + (uint64_t(gn) * uint64_t(n_blocks) + uint64_t(b_idx)) * 136ul;
+                IQ4XSBlockRef blk = IQ4XSBlockRef(blk_ptr);
+                uint ls = ((blk.scales_l >> (4u * ib)) & 0xFu) | (((uint(blk.scales_h) >> (2u * ib)) & 3u) << 4u);
+                float dl = float(blk.d) * float(int(ls) - 32);
+                uint g = g4 & 3u;
+                uint shift = (g4 >> 2u) * 4u;
+                uint qw = blk.qs32[ib * 4u + g];
+                vec4 w = vec4(
+                    s_iq4nl[(qw >> ( 0u + shift)) & 0xFu],
+                    s_iq4nl[(qw >> ( 8u + shift)) & 0xFu],
+                    s_iq4nl[(qw >> (16u + shift)) & 0xFu],
+                    s_iq4nl[(qw >> (24u + shift)) & 0xFu]);
+                store_sb4(s_off, dl * w);
+            }
+        } else {
+            sB[s_off] = uvec2(0u);
+        }
+    }
+}
+
+void store_sc_tile(uint sc_off, uint base_m, uint base_n, uint lane, bool add_c, bool aligned_c) {
+    bool out_f16 = (pc.flags & 2u) != 0u;
+    if (out_f16) {
+        if (aligned_c && base_m + 15u < pc.M && base_n + 15u < pc.N) {
+            for (uint i4 = lane; i4 < 64u; i4 += 32u) {
+                uint lr = i4 >> 2u;
+                uint lc = (i4 & 3u) * 4u;
+                uint gm = base_m + lr;
+                uint gn = base_n + lc;
+                uint s_i = sc_off + lr * 16u + lc;
+                vec4 val = vec4(sC[s_i], sC[s_i + 1u], sC[s_i + 2u], sC[s_i + 3u]);
+                F16Vec4OutRef c_vec = F16Vec4OutRef(pc.c_ptr + (uint64_t(gm) * uint64_t(pc.ldc) + uint64_t(gn)) * 2ul);
+                c_vec.v[0] = f16vec4(clamp(val, -65504.0, 65504.0));
+            }
+        } else {
+            for (uint i = lane; i < 256u; i += 32u) {
+                uint lr = i >> 4u;
+                uint lc = i & 15u;
+                uint gm = base_m + lr;
+                uint gn = base_n + lc;
+                if (gm < pc.M && gn < pc.N) {
+                    F16OutRef c_elem = F16OutRef(pc.c_ptr + (uint64_t(gm) * uint64_t(pc.ldc) + uint64_t(gn)) * 2ul);
+                    c_elem.v[0] = float16_t(clamp(sC[sc_off + i], -65504.0, 65504.0));
+                }
+            }
+        }
+        return;
+    }
+    if (aligned_c && base_m + 15u < pc.M && base_n + 15u < pc.N) {
+        for (uint i4 = lane; i4 < 64u; i4 += 32u) {
+            uint lr = i4 >> 2u;
+            uint lc = (i4 & 3u) * 4u;
+            uint gm = base_m + lr;
+            uint gn = base_n + lc;
+            uint s_i = sc_off + lr * 16u + lc;
+            vec4 val = vec4(sC[s_i], sC[s_i + 1u], sC[s_i + 2u], sC[s_i + 3u]);
+            F32Vec4RWRef c_vec = F32Vec4RWRef(pc.c_ptr + (uint64_t(gm) * uint64_t(pc.ldc) + uint64_t(gn)) * 4ul);
+            c_vec.v[0] = add_c ? (c_vec.v[0] + val) : val;
+        }
+    } else {
+        for (uint i = lane; i < 256u; i += 32u) {
+            uint lr = i >> 4u;
+            uint lc = i & 15u;
+            uint gm = base_m + lr;
+            uint gn = base_n + lc;
+            if (gm < pc.M && gn < pc.N) {
+                F32RWRef c_elem = F32RWRef(pc.c_ptr + (uint64_t(gm) * uint64_t(pc.ldc) + uint64_t(gn)) * 4ul);
+                float val = sC[sc_off + i];
+                c_elem.v[0] = add_c ? (c_elem.v[0] + val) : val;
+            }
+        }
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+
+    uint tile_m = gl_WorkGroupID.y * TILE_M;
+    uint tile_n = gl_WorkGroupID.x * TILE_N;
+    if (tile_m >= pc.M || tile_n >= pc.N) return;
+
+    if (SPEC_QTYPE == 23u) {
+        if (tid < 16u) {
+            s_iq4nl[tid] = kIq4nl[tid];
+        }
+        barrier();
+    }
+
+#if defined(COOP_BM64) || defined(COOP_BM128) || defined(COOP_BM128_BN128) || defined(COOP_BM64_BN128)
+#if defined(COOP_BM128_BN128)
+    uint sg_m = (sg_id >> 2u) * 2u; // 0,2,4,6
+    uint sg_n = (sg_id & 3u) * 2u;  // 0,2,4,6
+#elif defined(COOP_BM64_BN128)
+    uint sg_m = (sg_id >> 2u) * 2u; // 0,2
+    uint sg_n = (sg_id & 3u) * 2u;  // 0,2,4,6
+#else
+    uint sg_m = (sg_id >> 1u) * 2u; // 0,2 (BM64) / 0..6 (BM128)
+    uint sg_n = (sg_id & 1u) * 2u;  // 0 or 2
+#endif
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#else
+    uint sg_m = sg_id >> 1u;       // 0 or 1
+    uint sg_n = (sg_id & 1u) * 2u; // 0 or 2
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#endif
+
+    bool aligned_a = (pc.lda & 3u) == 0u;
+    bool fast_a = aligned_a && ((pc.K & 3u) == 0u);
+    bool aligned_c = (pc.ldc & 3u) == 0u;
+    uint n_blocks = 0u;
+    if (SPEC_QTYPE == 8u) {
+        n_blocks = pc.K >> 5u;
+    } else if (SPEC_QTYPE == 12u || SPEC_QTYPE == 13u || SPEC_QTYPE == 14u || SPEC_QTYPE == 23u) {
+        n_blocks = pc.K >> 8u;
+    }
+
+    for (uint k_base = 0u; k_base < pc.K; k_base += 32u) {
+        load_a_tile(k_base, 0u, tile_m, tid, fast_a, aligned_a);
+        load_b_tile(k_base, 0u, tile_n, tid, n_blocks);
+        barrier();
+
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            uint kk4 = kk >> 2u;
+#if defined(COOP_BM64) || defined(COOP_BM128) || defined(COOP_BM128_BN128) || defined(COOP_BM64_BN128)
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB1;
+            coopMatLoad(mA0, sA, (sg_m * 16u) * S_STRIDE4 + kk4,        S_STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mA1, sA, ((sg_m + 1u) * 16u) * S_STRIDE4 + kk4, S_STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB0, sB, (sg_n * 16u) * S_STRIDE4 + kk4,        S_STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mB1, sB, ((sg_n + 1u) * 16u) * S_STRIDE4 + kk4, S_STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(mA0, mB0, acc00);
+            acc01 = coopMatMulAdd(mA0, mB1, acc01);
+            acc10 = coopMatMulAdd(mA1, mB0, acc10);
+            acc11 = coopMatMulAdd(mA1, mB1, acc11);
+#else
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB1;
+            coopMatLoad(mA,  sA, sg_m * 16u * S_STRIDE4 + kk4,          S_STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB0, sB, (sg_n * 16u) * S_STRIDE4 + kk4,        S_STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mB1, sB, ((sg_n + 1u) * 16u) * S_STRIDE4 + kk4, S_STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+            acc0 = coopMatMulAdd(mA, mB0, acc0);
+            acc1 = coopMatMulAdd(mA, mB1, acc1);
+#endif
+        }
+
+        barrier();
+    }
+
+    bool add_c = (pc.flags & 1u) != 0u;
+
+#if defined(COOP_BM128_BN128)
+    #define STORE_TILE(ACC, DM, DN) \
+        coopMatStore(ACC, sC, sc_off, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        store_sc_tile(sc_off, tile_m + (sg_m + (DM)) * 16u, tile_n + (sg_n + (DN)) * 16u, lane, add_c, aligned_c); \
+        subgroupBarrier();
+    for (uint ph = 0u; ph < 4u; ++ph) {
+        if ((sg_id >> 2u) == ph) {
+            uint sc_off = (sg_id & 3u) * 256u;
+            STORE_TILE(acc00, 0u, 0u)
+            STORE_TILE(acc01, 0u, 1u)
+            STORE_TILE(acc10, 1u, 0u)
+            STORE_TILE(acc11, 1u, 1u)
+        }
+        if (ph < 3u) barrier();
+    }
+    #undef STORE_TILE
+#elif defined(COOP_BM64_BN128)
+    #define STORE_TILE(ACC, DM, DN) \
+        coopMatStore(ACC, sC, sc_off, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        store_sc_tile(sc_off, tile_m + (sg_m + (DM)) * 16u, tile_n + (sg_n + (DN)) * 16u, lane, add_c, aligned_c); \
+        subgroupBarrier();
+    for (uint ph = 0u; ph < 2u; ++ph) {
+        if ((sg_id >> 2u) == ph) {
+            uint sc_off = (sg_id & 3u) * 256u;
+            STORE_TILE(acc00, 0u, 0u)
+            STORE_TILE(acc01, 0u, 1u)
+            STORE_TILE(acc10, 1u, 0u)
+            STORE_TILE(acc11, 1u, 1u)
+        }
+        if (ph < 1u) barrier();
+    }
+    #undef STORE_TILE
+#elif defined(COOP_BM128)
+    #define STORE_TILE(ACC, DM, DN) \
+        coopMatStore(ACC, sC, sc_off, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        store_sc_tile(sc_off, tile_m + (sg_m + (DM)) * 16u, tile_n + (sg_n + (DN)) * 16u, lane, add_c, aligned_c); \
+        subgroupBarrier();
+    if (sg_id < 4u) {
+        uint sc_off = sg_id * 256u;
+        STORE_TILE(acc00, 0u, 0u)
+        STORE_TILE(acc01, 0u, 1u)
+        STORE_TILE(acc10, 1u, 0u)
+        STORE_TILE(acc11, 1u, 1u)
+    }
+    barrier();
+    if (sg_id >= 4u) {
+        uint sc_off = (sg_id - 4u) * 256u;
+        STORE_TILE(acc00, 0u, 0u)
+        STORE_TILE(acc01, 0u, 1u)
+        STORE_TILE(acc10, 1u, 0u)
+        STORE_TILE(acc11, 1u, 1u)
+    }
+    #undef STORE_TILE
+#elif defined(COOP_BM64)
+    uint sc_off = sg_id * 256u;
+    #define STORE_TILE(ACC, DM, DN) \
+        coopMatStore(ACC, sC, sc_off, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        store_sc_tile(sc_off, tile_m + (sg_m + (DM)) * 16u, tile_n + (sg_n + (DN)) * 16u, lane, add_c, aligned_c); \
+        subgroupBarrier();
+    STORE_TILE(acc00, 0u, 0u)
+    STORE_TILE(acc01, 0u, 1u)
+    STORE_TILE(acc10, 1u, 0u)
+    STORE_TILE(acc11, 1u, 1u)
+    #undef STORE_TILE
+#else
+    uint sc_off = sg_id * 256u;
+    coopMatStore(acc0, sC, sc_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    store_sc_tile(sc_off, tile_m + sg_m * 16u, tile_n + sg_n * 16u, lane, add_c, aligned_c);
+    subgroupBarrier();
+    coopMatStore(acc1, sC, sc_off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    store_sc_tile(sc_off, tile_m + sg_m * 16u, tile_n + (sg_n + 1u) * 16u, lane, add_c, aligned_c);
+#endif
+}
