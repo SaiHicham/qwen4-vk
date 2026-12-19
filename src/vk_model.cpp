@@ -1343,7 +1343,7 @@ VkQwen4Model::VkQwen4Model(
             const uint64_t vs_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
                                    (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
             const uint64_t idx_b = static_cast<uint64_t>(kKvPageTokens / cfg_.idx_block) *
-                                   cfg_.idx_dim * sizeof(float);
+                                   cfg_.idx_dim * sizeof(uint16_t);
             kv_page_bytes_ = static_cast<uint64_t>(n_qsa_layers) * (kq_b + vq_b + ks_b + vs_b + idx_b);
             kv_reserve_bytes_ = (max_kv_pages_ > 1u)
                                     ? static_cast<uint64_t>(max_kv_pages_ - 1u) * kv_page_bytes_
@@ -1943,7 +1943,7 @@ void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
     const uint64_t vs_bytes  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
                                (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
     const uint64_t idx_bytes = static_cast<uint64_t>(kKvPageTokens / cfg_.idx_block) *
-                               cfg_.idx_dim * sizeof(float);
+                               cfg_.idx_dim * sizeof(uint16_t);
     const uint64_t per_layer = kq_bytes + vq_bytes + ks_bytes + vs_bytes + idx_bytes;
 
     while (allocated_kv_pages_ < needed_pages) {
@@ -2087,7 +2087,7 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         if (use_sparse) {
             ip.mode = 1u;
             vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-            vkCmdDispatch(cmd, div_ceil(n_bid, 4u), 1, 1);
+            vkCmdDispatch(cmd, div_ceil(n_bid, 32u), 1, 1);
             ctx_->cmd_barrier_compute_to_compute(cmd);
 
             ip.mode = 2u;
@@ -3012,7 +3012,7 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
     const uint64_t vq_bytes  = page_q_elems;
     const uint64_t ks_bytes  = page_s_elems * sizeof(uint16_t);
     const uint64_t vs_bytes  = page_s_elems * sizeof(uint16_t);
-    const uint64_t idx_bytes = page_i_elems * sizeof(float);
+    const uint64_t idx_bytes = page_i_elems * sizeof(uint16_t);
     const uint64_t per_layer = kq_bytes + vq_bytes + ks_bytes + vs_bytes + idx_bytes;
 
     uint32_t ref_qsa_layer = UINT32_MAX;
@@ -3044,7 +3044,9 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
             alloc_->upload_to_device(tvq, h_vq[pg].data(), vq_bytes);
             alloc_->upload_to_device(tks, h_ks[pg].data(), ks_bytes);
             alloc_->upload_to_device(tvs, h_vs[pg].data(), vs_bytes);
-            alloc_->upload_to_device(tip, h_ip[pg].data(), idx_bytes);
+            std::vector<uint16_t> h_ip16(page_i_elems);
+            for (size_t i = 0; i < page_i_elems; ++i) h_ip16[i] = fp32_to_fp16(h_ip[pg][i]);
+            alloc_->upload_to_device(tip, h_ip16.data(), idx_bytes);
         }
         ++qsa_idx;
     }
@@ -3096,7 +3098,7 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
         ip.eps               = cfg_.rms_eps;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_index.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-        vkCmdDispatch(cmd, div_ceil(n_bid, 4u), 1, 1);
+        vkCmdDispatch(cmd, div_ceil(n_bid, 32u), 1, 1);
         ctx_->cmd_barrier_compute_to_compute(cmd);
 
         ip.mode = 2u;
@@ -4416,7 +4418,7 @@ void VkQwen4Model::forward_prefill(
                         ip.n_tok          = sub_n;
                         ip.mode           = 1u;
                         vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-                        vkCmdDispatch(cmd_a, div_ceil(sub_max_n_bid, 4u), sub_n, 1);
+                        vkCmdDispatch(cmd_a, div_ceil(sub_max_n_bid, 32u), sub_n, 1);
                         ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
                         ip.mode = 2u;
@@ -6008,7 +6010,7 @@ void VkQwen4Model::forward_verify(
             if (use_sparse) {
                 ip.mode = 1u;
                 vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-                vkCmdDispatch(cmd_a, div_ceil(max_n_bid, 4u), B, 1);
+                vkCmdDispatch(cmd_a, div_ceil(max_n_bid, 32u), B, 1);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
                 ip.mode = 2u;
