@@ -102,9 +102,67 @@ void print_usage(const char* argv0) {
               << "  --compare-coding-fp32 <file> Compare Pass 2 post-prefill logits against saved FP32 ref\n"
               << "  --top-k <N>          Top-K candidates to verify (default: 10)\n"
               << "  --max-seq <M>        Max QSA KV cache sequence length (default: 32768)\n"
+              << "  --spec <K>           Enable MTP speculative decode with K draft steps\n"
+              << "  --spec-min-p <P>     Confidence cutoff for verify batch (default: 0.5 if spec>=3 else 0.0)\n"
+              << "  --max-new <N>        Tokens to generate in --spec/--mtp-check mode (default: 64)\n"
+              << "  --draft-vocab <file> Binary int32 draft vocab filter (e.g. draft_vocab_en.bin)\n"
+              << "  --mtp-check          Verify token-for-token greedy parity across spec=0,2,3\n"
+              << "  --warmup             Run one warmup pass before timed --spec run\n"
+              << "  --verify-parity      Check multi-row verify parity against forward_token\n"
               << "  --validation         Enable VK_LAYER_KHRONOS_validation\n"
               << "  --trace              Print per-layer trace summary\n"
+              << "  --profile-timestamps Enable per-layer GPU timestamp queries\n"
               << "  --no-cpu-compare     Skip CPU reference comparison\n";
+}
+
+std::string sha256_hex(const void* data, size_t len) {
+    static constexpr uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    std::vector<uint8_t> buf(p, p + len);
+    buf.push_back(0x80u);
+    while ((buf.size() % 64u) != 56u) buf.push_back(0u);
+    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ull;
+    for (int i = 7; i >= 0; --i) buf.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
+    auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); };
+    for (size_t off = 0; off < buf.size(); off += 64u) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(buf[off + 4 * i]) << 24) | (uint32_t(buf[off + 4 * i + 1]) << 16) |
+                   (uint32_t(buf[off + 4 * i + 2]) << 8) | uint32_t(buf[off + 4 * i + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+            uint32_t s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    char out[65];
+    for (int i = 0; i < 8; ++i) std::snprintf(out + i * 8, 9, "%08x", h[i]);
+    return std::string(out, 64);
 }
 
 struct PassMetrics {
@@ -138,6 +196,7 @@ PassMetrics run_vk_pass(
     bool trace) {
     vk_model.reset_state();
     vk_model.reset_expert_cache_stats();
+    vk_model.reset_mtp_profile_stats();
 
     PassMetrics pm;
     pm.prefill_tokens = static_cast<uint32_t>(ids.size());
@@ -178,7 +237,7 @@ PassMetrics run_vk_pass(
 
             const bool need_next = (d + 1 < decode_tokens);
             VkForwardTimings t{};
-            vk_model.forward_token(next_id, need_next, need_next ? &logits : nullptr, &t, false);
+            vk_model.forward_token(next_id, need_next, need_next ? &logits : nullptr, &t, trace && (d == 0));
             pm.decode_total_ms     += t.total_ms;
             pm.gpu_dense_ms        += t.gpu_dense_ms;
             pm.gpu_moe_ms          += t.gpu_moe_ms;
@@ -420,6 +479,7 @@ bool verify_batched_prefill_parity(
 
     vk_model.reset_state();
     vk_model.reset_expert_cache_stats();
+    vk_model.reset_mtp_profile_stats();
     std::vector<float> pf_logits;
     VkPrefillTimings pft{};
     vk_model.forward_prefill(ids, true, &pf_logits, &pft, trace);
@@ -520,6 +580,7 @@ BatchedBenchPass run_batched_bench_pass(
     uint32_t gen_n) {
     vk_model.reset_state();
     vk_model.reset_expert_cache_stats();
+    vk_model.reset_mtp_profile_stats();
 
     BatchedBenchPass bp;
     bp.decode_tokens = gen_n;
@@ -592,10 +653,32 @@ struct SpecMetrics {
     uint64_t hits = 0;
     uint64_t misses = 0;
     double prefill_ms = 0.0;
+    double mtp_wu_ms = 0.0;
+    double decode_ms = 0.0;
+    uint32_t mtp_wu_toks = 0;
     double verify_cpu_moe_ms = 0.0;
     double verify_gpu_moe_ms = 0.0;
+    double verify_gpu_moe_gu_ms = 0.0;
+    double verify_gpu_moe_dn_ms = 0.0;
     double verify_gpu_dense_ms = 0.0;
     double draft_head_ms = 0.0;
+    double copy_seed_ms = 0.0;
+    double snapshot_ms = 0.0;
+    double argmax_ms = 0.0;
+    double catchup_ms = 0.0;
+    uint64_t verify_hits = 0;
+    uint64_t verify_misses = 0;
+    uint64_t verify_unique_experts = 0;
+    uint64_t adaptive_s0_steps = 0;
+    bool adaptive_enabled = false;
+    double adaptive_s1_ms = 0.0;
+    double adaptive_s0_ms = 0.0;
+    uint64_t adaptive_s0_misses = 0;
+    uint64_t adaptive_s0_first16_misses = 0;
+    uint64_t adaptive_s0_first16_n = 0;
+    uint64_t adaptive_s0_rest_misses = 0;
+    uint64_t adaptive_s0_rest_n = 0;
+    VkQwen4Model::MtpProfileStats mtp_prof;
 };
 
 int32_t argmax_restricted(const std::vector<float>& logits, const std::vector<int32_t>* vocab) {
@@ -614,13 +697,72 @@ int32_t argmax_restricted(const std::vector<float>& logits, const std::vector<in
     return best;
 }
 
+float top1_softmax_prob(const std::vector<float>& logits, int32_t top_id) {
+    if (top_id < 0 || static_cast<size_t>(top_id) >= logits.size()) return 0.0f;
+    const float m = logits[static_cast<size_t>(top_id)];
+    double sum = 0.0;
+    for (float v : logits) {
+        const float d = v - m;
+        if (d > -16.0f) sum += std::exp(static_cast<double>(d));
+    }
+    return (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+}
+
+std::vector<int32_t> match_ngram_suffix(const std::vector<int32_t>& hist,
+                                        int max_draft,
+                                        int min_n,
+                                        bool require_deterministic) {
+    if (max_draft <= 0 || static_cast<int>(hist.size()) <= min_n) return {};
+    const int L = static_cast<int>(hist.size());
+    const int max_n = std::min(8, L - 1);
+    const int min_start = std::max(0, L - 4096);
+    for (int n = max_n; n >= min_n; --n) {
+        int best_start = -1;
+        int32_t det_next = -1;
+        int occ_count = 0;
+        bool deterministic = true;
+        for (int i = L - n - 1; i >= min_start; --i) {
+            bool eq = true;
+            for (int j = 0; j < n; ++j) {
+                if (hist[static_cast<size_t>(i + j)] != hist[static_cast<size_t>(L - n + j)]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (!eq) continue;
+            const int32_t nxt = hist[static_cast<size_t>(i + n)];
+            ++occ_count;
+            if (best_start < 0) {
+                best_start = i;
+                det_next = nxt;
+            } else if (nxt != det_next) {
+                deterministic = false;
+                if (require_deterministic) break;
+            }
+            if (!require_deterministic) break;
+        }
+        const bool ok = best_start >= 0 &&
+            (!require_deterministic || (deterministic && (n >= 5 || occ_count >= 2)));
+        if (ok) {
+            std::vector<int32_t> out;
+            for (int k = 0; k < max_draft && (best_start + n + k) < L; ++k) {
+                out.push_back(hist[static_cast<size_t>(best_start + n + k)]);
+            }
+            if (!out.empty()) return out;
+        }
+    }
+    return {};
+}
+
 SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
                           const std::vector<int32_t>& ids, int spec, uint32_t max_new,
                           const std::vector<int32_t>* draft_vocab, uint32_t window,
-                          bool exact_rows = false) {
+                          bool exact_rows = false, bool use_ngram = false,
+                          float spec_min_p = 0.0f, bool trace = false) {
     using clk = std::chrono::steady_clock;
     vk_model.reset_state();
     vk_model.reset_expert_cache_stats();
+    vk_model.reset_mtp_profile_stats();
 
     SpecMetrics sm;
     const uint32_t chunk = VkQwen4Model::kPrefillChunk;
@@ -634,60 +776,181 @@ SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
 
     const bool spec_on = (spec > 0) && vk_model.mtp_available();
     if (spec_on) {
+        const auto t_wu0 = clk::now();
         // Bring the MTP up to the end of the prompt over the last `window` positions.
         // All needed R rows live in the last prefill chunk.
+        const uint32_t eff_window = std::min(window, 12u);
         const uint32_t chunk_start = ((p - 1) / chunk) * chunk;
-        uint32_t j0 = (p > window) ? (p - window) : 1;
-        j0 = std::max(1u, (j0 / 4) * 4);
-        if (j0 <= chunk_start) j0 = std::min(p - 1, chunk_start + 4);
-        for (uint32_t j = j0; j < p; ++j) {
-            vk_model.forward_mtp_token(ids[j], vk_model.prefill_row_addr(j - 1 - chunk_start), false, nullptr);
+        uint32_t j0 = (p > eff_window) ? (p - eff_window) : 1u;
+        j0 = std::max(1u, (j0 / 4u) * 4u);
+        if (j0 <= chunk_start) j0 = chunk_start + 1u;
+        if (j0 < p) {
+            sm.mtp_wu_toks = p - j0;
+            if (!exact_rows) {
+                std::vector<int32_t> wu_ids;
+                std::vector<VkDeviceAddress> wu_seeds;
+                wu_ids.reserve(p - j0);
+                wu_seeds.reserve(p - j0);
+                for (uint32_t j = j0; j < p; ++j) {
+                    wu_ids.push_back(ids[j]);
+                    wu_seeds.push_back(vk_model.prefill_row_addr(j - 1 - chunk_start));
+                }
+                vk_model.catchup_mtp_batch(wu_ids.data(), wu_seeds.data(),
+                                           static_cast<uint32_t>(wu_ids.size()), false);
+            } else {
+                for (uint32_t j = j0; j < p; ++j) {
+                    vk_model.forward_mtp_token(ids[j], vk_model.prefill_row_addr(j - 1 - chunk_start), false, nullptr);
+                }
+            }
         }
+        sm.mtp_wu_ms = std::chrono::duration<double, std::milli>(clk::now() - t_wu0).count();
     }
 
+    const auto t_dec0 = clk::now();
+    std::vector<int32_t> history = ids;
     int32_t x = argmax_restricted(logits, nullptr);
+
+    const bool spec_adaptive = (spec == 1) && spec_on && []() {
+        const char* s = std::getenv("QWEN4_SPEC_ADAPTIVE");
+        return (!s || !*s) ? true : (s[0] != '0');
+    }(); // Mode A only: early-window (steps 3..8) latch-off to pure spec=0; default ON for spec=1
+    sm.adaptive_enabled = spec_adaptive;
+    bool latched_off = false;
+    double ema_acc = 1.0;
+
     while (sm.tokens.size() < max_new) {
         sm.tokens.push_back(x);
+        history.push_back(x);
         if (sm.tokens.size() >= max_new) break;
 
-        if (!spec_on) {
+        if (!spec_on || latched_off) {
             VkForwardTimings t{};
+            const auto ts0 = clk::now();
             vk_model.forward_token(x, true, &logits, &t);
+            x = argmax_restricted(logits, nullptr);
+            const double s0_ms = std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
             sm.total_ms += t.total_ms;
             sm.hits += t.moe_hits;
             sm.misses += t.moe_misses;
-            x = argmax_restricted(logits, nullptr);
+            if (spec_on) {
+                sm.adaptive_s0_ms += s0_ms;
+                sm.adaptive_s0_misses += t.moe_misses;
+                if (sm.adaptive_s0_steps < 16u) {
+                    sm.adaptive_s0_first16_misses += t.moe_misses;
+                    ++sm.adaptive_s0_first16_n;
+                } else {
+                    sm.adaptive_s0_rest_misses += t.moe_misses;
+                    ++sm.adaptive_s0_rest_n;
+                }
+                ++sm.adaptive_s0_steps;
+            }
             continue;
         }
 
-        const uint32_t pos = vk_model.pos();
-        const uint32_t seed_row = vk_model.prefill_last_rows() - 1;
-        VkDeviceAddress seed = vk_model.prefill_row_addr(seed_row);
-        if (exact_rows) {
-            vk_model.copy_current_R_to_seed();
-            seed = vk_model.mtp_seed_addr();
+        const auto t_step0 = clk::now();
+        const bool fast_gpu_draft = (!exact_rows && !use_ngram);
+        const bool can_use_verify_snap =
+            fast_gpu_draft && vk_model.has_verify_row_snap() && (spec <= 3) && (vk_model.prefill_last_rows() > 0u);
+        VkDeviceAddress seed = 0;
+        int32_t pending_seed_row = -1;
+        if (can_use_verify_snap) {
+            const uint32_t seed_row = vk_model.prefill_last_rows() - 1u;
+            seed = vk_model.prefill_row_addr(seed_row);
+            pending_seed_row = static_cast<int32_t>(seed_row);
         } else {
-            vk_model.copy_prefill_row_to_seed(seed_row);
+            {
+                const auto ts0 = clk::now();
+                if (vk_model.prefill_last_rows() > 0u) {
+                    const uint32_t seed_row = vk_model.prefill_last_rows() - 1;
+                    vk_model.copy_prefill_row_to_seed(seed_row);
+                    seed = (exact_rows || use_ngram) ? vk_model.mtp_seed_addr() : vk_model.prefill_row_addr(seed_row);
+                } else {
+                    vk_model.copy_current_R_to_seed();
+                    seed = vk_model.mtp_seed_addr();
+                }
+                sm.copy_seed_ms += std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+            }
+            {
+                const auto tn0 = clk::now();
+                vk_model.snapshot_state();
+                sm.snapshot_ms += std::chrono::duration<double, std::milli>(clk::now() - tn0).count();
+            }
         }
-        vk_model.snapshot_state();
 
         std::vector<int32_t> drafts;
-        int32_t cur = x;
-        for (int k = 0; k < spec; ++k) {
-            VkForwardTimings t{};
-            std::vector<float> mtp_logits;
-            vk_model.forward_mtp_token(cur, seed, true, &mtp_logits, &t);
-            sm.draft_ms += t.total_ms;
-            ++sm.drafts;
-            const int32_t d = argmax_restricted(mtp_logits, draft_vocab);
-            drafts.push_back(d);
-            if (exact_rows) {
-                vk_model.copy_current_R_to_seed();
-                seed = vk_model.mtp_seed_addr();
-            } else {
-                seed = vk_model.scratch_R_addr();
+        std::vector<float> draft_probs;
+        std::vector<int32_t> draft_hist = history;
+        int mtp_drafts_done = 0;
+        int orig_drafts = 0;
+
+        if (fast_gpu_draft) {
+            double d_ms = 0.0;
+            vk_model.draft_mtp_steps(x, seed, static_cast<uint32_t>(spec),
+                                     drafts, draft_probs, &d_ms, false,
+                                     pending_seed_row, can_use_verify_snap);
+            sm.draft_ms += d_ms;
+            sm.draft_head_ms += d_ms;
+            orig_drafts = static_cast<int>(drafts.size());
+            mtp_drafts_done = orig_drafts;
+            if (spec_min_p > 0.0f && orig_drafts > 1) {
+                int keep = orig_drafts;
+                for (int k = 0; k < orig_drafts; ++k) {
+                    if (draft_probs[static_cast<size_t>(k)] < spec_min_p) {
+                        keep = std::max(1, k);
+                        break;
+                    }
+                }
+                drafts.resize(static_cast<size_t>(keep));
             }
-            cur = d;
+            sm.drafts += static_cast<uint64_t>(drafts.size());
+        } else {
+            int32_t cur = x;
+            for (int k = 0; k < spec; ++k) {
+                VkForwardTimings t{};
+                std::vector<float> mtp_logits;
+                vk_model.forward_mtp_token(cur, seed, true, &mtp_logits, &t);
+                ++mtp_drafts_done;
+                sm.draft_ms += t.total_ms;
+                ++sm.drafts;
+                const int32_t d = argmax_restricted(mtp_logits, draft_vocab);
+                const float p1 = top1_softmax_prob(mtp_logits, d);
+                if (!exact_rows && use_ngram && p1 < 0.15f) {
+                    const auto ng = match_ngram_suffix(draft_hist, spec - k, 6, /*require_deterministic=*/true);
+                    if (!ng.empty()) {
+                        for (int32_t tok_ng : ng) {
+                            drafts.push_back(tok_ng);
+                            draft_probs.push_back(1.0f);
+                            draft_hist.push_back(tok_ng);
+                        }
+                        if (ng.size() > 1) sm.drafts += ng.size() - 1;
+                        break;
+                    }
+                }
+                drafts.push_back(d);
+                draft_probs.push_back(p1);
+                draft_hist.push_back(d);
+                if (exact_rows) {
+                    vk_model.copy_current_R_to_seed();
+                    seed = vk_model.mtp_seed_addr();
+                } else {
+                    seed = vk_model.scratch_R_addr();
+                }
+                cur = d;
+            }
+            orig_drafts = static_cast<int>(drafts.size());
+            if (spec_min_p > 0.0f && orig_drafts > 1 && !exact_rows) {
+                int keep = orig_drafts;
+                for (int k = 0; k < orig_drafts; ++k) {
+                    if (draft_probs[static_cast<size_t>(k)] < spec_min_p) {
+                        keep = std::max(1, k);
+                        break;
+                    }
+                }
+                if (keep < orig_drafts) {
+                    sm.drafts -= static_cast<uint64_t>(orig_drafts - keep);
+                    drafts.resize(static_cast<size_t>(keep));
+                }
+            }
         }
 
         std::vector<int32_t> verify;
@@ -696,7 +959,9 @@ SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
 
         std::vector<std::vector<float>> row_logits;
         std::vector<float> last_logits;
+        std::vector<int32_t> row_argmax;
         VkPrefillTimings vt{};
+        const bool fast_argmax = !exact_rows && (verify.size() >= 2u && verify.size() <= 4u);
         const auto tv0 = clk::now();
         if (exact_rows) {
             row_logits.resize(verify.size());
@@ -706,18 +971,36 @@ SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
                 sm.verify_gpu_dense_ms += t.total_ms;
             }
             last_logits = row_logits.back();
+        } else if (fast_argmax) {
+            vk_model.forward_prefill_rows(verify, nullptr, nullptr, &vt, &row_argmax, trace && (sm.steps == 10));
+            sm.verify_cpu_moe_ms += vt.cpu_moe_ms;
+            sm.verify_gpu_moe_ms += vt.gpu_moe_ms;
+            sm.verify_gpu_moe_gu_ms += vt.gpu_moe_gu_ms;
+            sm.verify_gpu_moe_dn_ms += vt.gpu_moe_dn_ms;
+            sm.verify_gpu_dense_ms += vt.gpu_dense_ms;
+            sm.verify_hits += vt.moe_hits;
+            sm.verify_misses += vt.moe_misses;
+            sm.verify_unique_experts += vt.unique_experts;
         } else {
             vk_model.forward_prefill_rows(verify, &row_logits, &last_logits, &vt);
             sm.verify_cpu_moe_ms += vt.cpu_moe_ms;
             sm.verify_gpu_moe_ms += vt.gpu_moe_ms;
+            sm.verify_gpu_moe_gu_ms += vt.gpu_moe_gu_ms;
+            sm.verify_gpu_moe_dn_ms += vt.gpu_moe_dn_ms;
             sm.verify_gpu_dense_ms += vt.gpu_dense_ms;
+            sm.verify_hits += vt.moe_hits;
+            sm.verify_misses += vt.moe_misses;
+            sm.verify_unique_experts += vt.unique_experts;
         }
         sm.verify_ms += std::chrono::duration<double, std::milli>(clk::now() - tv0).count();
         sm.verify_tokens += verify.size();
 
+        const int n_drafts = static_cast<int>(drafts.size());
         int r = 0;
-        for (int k = 0; k < spec; ++k) {
-            if (drafts[k] == argmax_restricted(row_logits[k], nullptr)) ++r;
+        const auto ta0 = clk::now();
+        for (int k = 0; k < n_drafts; ++k) {
+            const int32_t pred = fast_argmax ? row_argmax[k] : argmax_restricted(row_logits[k], nullptr);
+            if (drafts[k] == pred) ++r;
             else break;
         }
         sm.accepted += r;
@@ -726,61 +1009,152 @@ SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
         bool done = false;
         for (int k = 0; k < r; ++k) {
             sm.tokens.push_back(drafts[k]);
+            history.push_back(drafts[k]);
             if (sm.tokens.size() >= max_new) { done = true; break; }
         }
-        if (done) break;
-        const int32_t bonus = argmax_restricted(row_logits[r], nullptr);
+        if (done) {
+            sm.argmax_ms += std::chrono::duration<double, std::milli>(clk::now() - ta0).count();
+            break;
+        }
+        const int32_t bonus = fast_argmax ? row_argmax[r] : argmax_restricted(row_logits[r], nullptr);
+        sm.argmax_ms += std::chrono::duration<double, std::milli>(clk::now() - ta0).count();
 
-        if (r == spec) {
-            logits = row_logits.back();
-            // the MTP is one position behind: catch it up on the last verified token
-            const VkDeviceAddress cu_seed = exact_rows
-                ? vk_model.mtp_seed_addr()
-                : vk_model.prefill_row_addr(verify.size() - 2);
-            vk_model.forward_mtp_token(verify.back(), cu_seed, false, nullptr);
-            if (exact_rows) vk_model.copy_current_R_to_seed();
-        } else {
-            vk_model.restore_state();
-            std::vector<int32_t> replay(verify.begin(), verify.begin() + r + 1);
-            std::vector<std::vector<float>> rr;
-            std::vector<float> rl;
-            VkPrefillTimings rt{};
-            const auto tr0 = clk::now();
+        if (r == n_drafts && n_drafts == mtp_drafts_done) {
+            if (!fast_argmax) logits = row_logits.back();
+            // the MTP is at mtp_drafts_done: catch it up on verify.back()
+            const auto tc0 = clk::now();
             if (exact_rows) {
-                for (size_t k = 0; k < replay.size(); ++k) {
-                    vk_model.forward_token(replay[k], k + 1 == replay.size(), &rl, nullptr);
+                vk_model.forward_mtp_token(verify.back(), vk_model.mtp_seed_addr(), false, nullptr);
+                vk_model.copy_current_R_to_seed();
+            } else {
+                const VkDeviceAddress cu_seed = vk_model.prefill_row_addr(static_cast<uint32_t>(n_drafts - 1));
+                vk_model.catchup_mtp_batch(&verify.back(), &cu_seed, 1u, false);
+            }
+            sm.catchup_ms += std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+        } else if (r == n_drafts) {
+            // Either n-gram extended or confidence-gating truncated keep < orig_drafts
+            if (!fast_argmax) logits = row_logits.back();
+            const auto tc0 = clk::now();
+            if (n_drafts < mtp_drafts_done) {
+                vk_model.restore_mtp_snapshot();
+                if (can_use_verify_snap) {
+                    if (n_drafts > 0) {
+                        std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(n_drafts));
+                        for (int j = 1; j <= n_drafts; ++j) {
+                            cu_seeds[static_cast<size_t>(j - 1)] = vk_model.prefill_row_addr(static_cast<uint32_t>(j - 1));
+                        }
+                        vk_model.catchup_mtp_batch(verify.data() + 1, cu_seeds.data(),
+                                                   static_cast<uint32_t>(n_drafts), false);
+                    }
+                } else {
+                    std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(n_drafts + 1));
+                    cu_seeds[0] = vk_model.mtp_seed_addr();
+                    for (int j = 1; j <= n_drafts; ++j) {
+                        cu_seeds[static_cast<size_t>(j)] = vk_model.prefill_row_addr(static_cast<uint32_t>(j - 1));
+                    }
+                    vk_model.catchup_mtp_batch(verify.data(), cu_seeds.data(),
+                                               static_cast<uint32_t>(n_drafts + 1), false);
                 }
             } else {
-                vk_model.forward_prefill_rows(replay, &rr, &rl, &rt);
+                for (int j = mtp_drafts_done; j <= n_drafts; ++j) {
+                    const VkDeviceAddress cu_seed = (j == 0)
+                        ? vk_model.mtp_seed_addr()
+                        : vk_model.prefill_row_addr(static_cast<uint32_t>(j - 1));
+                    vk_model.forward_mtp_token(verify[static_cast<size_t>(j)], cu_seed, false, nullptr);
+                }
             }
-            sm.replay_ms += std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
-            sm.replay_tokens += replay.size();
-            logits = rl;
-            VkDeviceAddress rs = vk_model.mtp_seed_addr();
-            for (size_t k = 0; k < replay.size(); ++k) {
-                vk_model.forward_mtp_token(replay[k], rs, false, nullptr);
-                if (exact_rows) {
-                    vk_model.copy_current_R_to_seed();
-                    rs = vk_model.mtp_seed_addr();
+            sm.catchup_ms += std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+        } else {
+            if (can_use_verify_snap && r < 3 && (r + 1) < static_cast<int>(verify.size())) {
+                if (!fast_argmax) logits = row_logits[r];
+                const auto tc0 = clk::now();
+                if (r == 0) {
+                    vk_model.restore_verify_row(0u, mtp_drafts_done > 1);
                 } else {
-                    rs = vk_model.scratch_R_addr();
+                    std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(r));
+                    for (int k = 1; k <= r; ++k) {
+                        cu_seeds[static_cast<size_t>(k - 1)] = vk_model.prefill_row_addr(static_cast<uint32_t>(k - 1));
+                    }
+                    vk_model.catchup_mtp_batch(verify.data() + 1, cu_seeds.data(),
+                                               static_cast<uint32_t>(r), false, r);
+                }
+                sm.catchup_ms += std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+            } else if (!exact_rows && vk_model.has_verify_row_snap() && r < 3 && (r + 1) < static_cast<int>(verify.size())) {
+                if (!fast_argmax) logits = row_logits[r];
+                const auto tc0 = clk::now();
+                std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(r + 1));
+                cu_seeds[0] = vk_model.mtp_seed_addr();
+                for (int k = 1; k <= r; ++k) {
+                    cu_seeds[static_cast<size_t>(k)] = vk_model.prefill_row_addr(static_cast<uint32_t>(k - 1));
+                }
+                vk_model.catchup_mtp_batch(verify.data(), cu_seeds.data(),
+                                           static_cast<uint32_t>(r + 1), false, r);
+                sm.catchup_ms += std::chrono::duration<double, std::milli>(clk::now() - tc0).count();
+            } else {
+                vk_model.restore_state();
+                std::vector<int32_t> replay(verify.begin(), verify.begin() + r + 1);
+                std::vector<std::vector<float>> rr;
+                std::vector<float> rl;
+                VkPrefillTimings rt{};
+                const auto tr1 = clk::now();
+                if (exact_rows) {
+                    for (size_t k = 0; k < replay.size(); ++k) {
+                        vk_model.forward_token(replay[k], k + 1 == replay.size(), &rl, nullptr);
+                    }
+                } else {
+                    vk_model.forward_prefill_rows(replay, &rr, &rl, &rt);
+                }
+                sm.replay_ms += std::chrono::duration<double, std::milli>(clk::now() - tr1).count();
+                sm.replay_tokens += replay.size();
+                logits = rl;
+                if (!exact_rows) {
+                    std::vector<VkDeviceAddress> cu_seeds(replay.size());
+                    cu_seeds[0] = vk_model.mtp_seed_addr();
+                    for (size_t k = 1; k < replay.size(); ++k) {
+                        cu_seeds[k] = vk_model.prefill_row_addr(static_cast<uint32_t>(k - 1));
+                    }
+                    vk_model.catchup_mtp_batch(replay.data(), cu_seeds.data(),
+                                               static_cast<uint32_t>(replay.size()), false);
+                } else {
+                    VkDeviceAddress rs = vk_model.mtp_seed_addr();
+                    for (size_t k = 0; k < replay.size(); ++k) {
+                        vk_model.forward_mtp_token(replay[k], rs, false, nullptr);
+                        vk_model.copy_current_R_to_seed();
+                        rs = vk_model.mtp_seed_addr();
+                    }
                 }
             }
         }
         x = bonus;
+        if (spec_adaptive) {
+            const double step_ms = std::chrono::duration<double, std::milli>(clk::now() - t_step0).count();
+            sm.adaptive_s1_ms += step_ms;
+            const double inst_acc = (n_drafts > 0) ? (static_cast<double>(r) / static_cast<double>(n_drafts)) : 0.0;
+            ema_acc = (sm.steps == 1u) ? inst_acc : (0.65 * ema_acc + 0.35 * inst_acc);
+            // Early-only latch window: check strictly during the first 8 steps (sm.steps <= 8)
+            if (sm.steps >= 3u && sm.steps <= 8u && ema_acc < 0.60) {
+                latched_off = true;
+            }
+        }
     }
     const auto t1 = clk::now();
+    sm.decode_ms = std::chrono::duration<double, std::milli>(t1 - t_dec0).count();
     sm.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const auto ecs = vk_model.expert_cache_stats();
     sm.hits = ecs.hits;
     sm.misses = ecs.misses;
+    sm.mtp_prof = vk_model.mtp_profile_stats();
     return sm;
 }
 
 bool verify_batch_parity(VkQwen4Model& vk_model, const std::vector<int32_t>& ids, int n) {
+    // Warm up expert cache on ids once so Pass 1/Pass 2 start identically, then snapshot post-prefill state.
     vk_model.reset_state();
     std::vector<float> logits;
     vk_model.forward_prefill(ids, true, &logits, nullptr);
+    if (vk_model.mtp_available()) {
+        vk_model.snapshot_state();
+    }
 
     std::vector<int32_t> toks;
     std::vector<std::vector<float>> seq_logits;  // seq_logits[i] predicts toks[i]
@@ -791,9 +1165,13 @@ bool verify_batch_parity(VkQwen4Model& vk_model, const std::vector<int32_t>& ids
         vk_model.forward_token(t, true, &logits);
     }
 
-    vk_model.reset_state();
-    std::vector<float> l2;
-    vk_model.forward_prefill(ids, true, &l2, nullptr);
+    if (vk_model.mtp_available()) {
+        vk_model.restore_state();
+    } else {
+        vk_model.reset_state();
+        std::vector<float> l2;
+        vk_model.forward_prefill(ids, true, &l2, nullptr);
+    }
     std::vector<std::vector<float>> batch_logits;  // batch_logits[i] = after toks[i]
     std::vector<float> last;
     vk_model.forward_prefill_rows(toks, &batch_logits, &last);
@@ -834,6 +1212,7 @@ std::vector<int32_t> load_draft_vocab_file(const std::string& path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         std::vector<std::string> shards;
         std::string model_path =
@@ -857,9 +1236,11 @@ int main(int argc, char** argv) {
         std::string compare_coding_fp32_path;
         bool validation = false;
         bool trace = false;
+        bool profile_timestamps = false;
         bool cpu_compare = true;
         bool spec_mode = false;
         int spec = 0;
+        float spec_min_p = -1.0f;
         uint32_t max_new = 64;
         uint32_t mtp_window = 128;
         std::string draft_vocab_path;
@@ -867,7 +1248,9 @@ int main(int argc, char** argv) {
         bool warmup = false;
         bool verify_parity = false;
         bool exact_rows = false;
+        bool use_ngram = false;
         bool gemv_parity = false;
+        bool graphics_queue = (std::getenv("QWEN4_VK_GRAPHICS_QUEUE") != nullptr);
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -912,11 +1295,15 @@ int main(int argc, char** argv) {
                 validation = true;
             } else if (arg == "--trace") {
                 trace = true;
+            } else if (arg == "--profile-timestamps") {
+                profile_timestamps = true;
             } else if (arg == "--no-cpu-compare") {
                 cpu_compare = false;
             } else if (arg == "--spec" && i + 1 < argc) {
                 spec = std::stoi(argv[++i]);
                 spec_mode = true;
+            } else if (arg == "--spec-min-p" && i + 1 < argc) {
+                spec_min_p = std::stof(argv[++i]);
             } else if (arg == "--max-new" && i + 1 < argc) {
                 max_new = static_cast<uint32_t>(std::stoul(argv[++i]));
             } else if (arg == "--mtp-window" && i + 1 < argc) {
@@ -931,8 +1318,12 @@ int main(int argc, char** argv) {
                 verify_parity = true;
             } else if (arg == "--exact-rows") {
                 exact_rows = true;
+            } else if (arg == "--ngram") {
+                use_ngram = true;
             } else if (arg == "--gemv-parity") {
                 gemv_parity = true;
+            } else if (arg == "--graphics-queue") {
+                graphics_queue = true;
             } else if (arg == "-h" || arg == "--help") {
                 print_usage(argv[0]);
                 return 0;
@@ -959,13 +1350,17 @@ int main(int argc, char** argv) {
         const auto t_open1 = clk::now();
         const double gguf_open_ms = std::chrono::duration<double, std::milli>(t_open1 - t_open0).count();
 
+        const float resolved_spec_min_p = (spec_min_p >= 0.0f) ? spec_min_p : (spec >= 3 ? 0.5f : 0.0f);
+        const bool enable_mtp = (spec > 0 || mtp_check || verify_parity);
+
         VkContextConfig vcfg;
         vcfg.enable_validation = validation;
-        vcfg.prefer_dedicated_compute = true;
+        vcfg.prefer_dedicated_compute = !graphics_queue;
         VkContext ctx(vcfg);
 
-        VkQwen4Model vk_model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib);
+        VkQwen4Model vk_model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp);
         vk_model.set_moe_exec_mode(moe_mode);
+        vk_model.set_profile_timestamps(profile_timestamps);
 
         const auto cs = vk_model.expert_cache_stats();
         const auto snap = vk_model.memory_budget();
@@ -1006,18 +1401,23 @@ int main(int argc, char** argv) {
 
         if (verify_parity) {
             const auto ids = tok.encode(default_coding_prompt(), true);
-            const bool ok = verify_batch_parity(vk_model, ids, 8);
-            return ok ? 0 : 1;
+            const bool ok4 = verify_batch_parity(vk_model, ids, 4);
+            const bool ok8 = verify_batch_parity(vk_model, ids, 8);
+            return (ok4 && ok8) ? 0 : 1;
         }
 
-        if (spec_mode || mtp_check) {
-            if (!vk_model.mtp_available()) {
+        if ((spec_mode && (spec > 0 || !coding_bench)) || mtp_check) {
+            if (!vk_model.mtp_available() && (spec > 0 || mtp_check)) {
                 std::cerr << "MTP head not available in this GGUF\n";
                 return 1;
             }
             std::vector<int32_t> vocab;
-            if (!draft_vocab_path.empty()) vocab = load_draft_vocab_file(draft_vocab_path);
+            if (!draft_vocab_path.empty()) {
+                vocab = load_draft_vocab_file(draft_vocab_path);
+                vk_model.set_draft_vocab(vocab);
+            }
             const std::vector<int32_t>* vocab_p = vocab.empty() ? nullptr : &vocab;
+            const uint32_t spec_gen_n = (coding_bench && decode_tokens > 0) ? decode_tokens : max_new;
 
             auto dev_local_mib = [&]() {
                 const auto s = vk_model.memory_budget();
@@ -1028,29 +1428,69 @@ int main(int argc, char** argv) {
                 return static_cast<double>(dev) / (1024.0 * 1024.0);
             };
 
-            auto run_one = [&](const std::string& pr, int sp) {
+            auto run_one = [&](const std::string& pr, int sp, bool tr = false) {
                 const auto ids = tok.encode(pr, true);
-                return run_spec_pass(vk_model, tok, ids, sp, max_new, vocab_p, mtp_window, exact_rows);
+                return run_spec_pass(vk_model, tok, ids, sp, spec_gen_n, vocab_p, mtp_window,
+                                     exact_rows, use_ngram, resolved_spec_min_p, tr);
             };
             auto report = [&](int sp, const SpecMetrics& r) {
                 const double acc = r.drafts ? 100.0 * static_cast<double>(r.accepted) / static_cast<double>(r.drafts) : 0.0;
-                const double dec_ms = std::max(0.0, r.total_ms - r.prefill_ms);
+                const double dec_ms = (r.decode_ms > 0.0) ? r.decode_ms : std::max(0.0, r.total_ms - r.prefill_ms - r.mtp_wu_ms);
                 const double tps = dec_ms > 0 ? 1000.0 * static_cast<double>(r.tokens.size()) / dec_ms : 0.0;
                 const double hit = (r.hits + r.misses) ? 100.0 * static_cast<double>(r.hits) / static_cast<double>(r.hits + r.misses) : 0.0;
                 std::printf("[spec=%d] tokens=%zu drafts=%llu accepted=%llu (%.1f%%) tok/step=%.2f "
-                            "decode_tok_s=%.2f prefill=%.1f ms decode=%.1f ms "
+                            "decode_tok_s=%.2f prefill=%.1f ms mtp_wu=%.1f ms(%ut) decode=%.1f ms "
                             "(draft=%.1f verify=%.1f replay=%.1f) verify_tok=%llu replay_tok=%llu "
-                            "cache_hit=%.1f%% DEVICE_LOCAL=%.2f MiB\n",
+                            "cache_hit=%.1f%% min_p=%.2f draft_vocab=%zu DEVICE_LOCAL=%.2f MiB\n",
                             sp, r.tokens.size(),
                             static_cast<unsigned long long>(r.drafts),
                             static_cast<unsigned long long>(r.accepted), acc,
                             r.steps ? static_cast<double>(r.tokens.size()) / static_cast<double>(r.steps) : 0.0,
-                            tps, r.prefill_ms, dec_ms, r.draft_ms, r.verify_ms, r.replay_ms,
+                            tps, r.prefill_ms, r.mtp_wu_ms, r.mtp_wu_toks, dec_ms, r.draft_ms, r.verify_ms, r.replay_ms,
                             static_cast<unsigned long long>(r.verify_tokens),
                             static_cast<unsigned long long>(r.replay_tokens),
-                            hit, dev_local_mib());
-                std::printf("         verify breakdown: gpu_dense=%.1f ms gpu_moe=%.1f ms cpu_moe=%.1f ms\n",
-                            r.verify_gpu_dense_ms, r.verify_gpu_moe_ms, r.verify_cpu_moe_ms);
+                            hit, resolved_spec_min_p, vocab.size(), dev_local_mib());
+                std::string spec_text;
+                for (int32_t tid : r.tokens) spec_text += tok.decode_token(tid);
+                const std::string gsha = sha256_hex(spec_text.data(), spec_text.size());
+                std::printf("         verify breakdown: gpu_dense=%.1f ms gpu_moe=%.1f ms (gu=%.1f dn=%.1f) cpu_moe=%.1f ms draft_head=%.1f ms greedy_sha=%s\n",
+                            r.verify_gpu_dense_ms, r.verify_gpu_moe_ms, r.verify_gpu_moe_gu_ms, r.verify_gpu_moe_dn_ms,
+                            r.verify_cpu_moe_ms, r.draft_head_ms, gsha.substr(0, 16).c_str());
+                if (sp > 0 && r.steps > 0) {
+                    const double v_hit = (r.verify_hits + r.verify_misses)
+                        ? 100.0 * static_cast<double>(r.verify_hits) / static_cast<double>(r.verify_hits + r.verify_misses) : 0.0;
+                    const double uniq_per_layer = static_cast<double>(r.verify_unique_experts) / (40.0 * static_cast<double>(r.steps));
+                    const double miss_per_step = static_cast<double>(r.verify_misses) / static_cast<double>(r.steps);
+                    const double b40_hit = (r.mtp_prof.blk40_hits + r.mtp_prof.blk40_misses)
+                        ? 100.0 * static_cast<double>(r.mtp_prof.blk40_hits) / static_cast<double>(r.mtp_prof.blk40_hits + r.mtp_prof.blk40_misses) : 0.0;
+                    std::printf("         outside-verify: steps=%llu copy_seed=%.1f ms snapshot=%.1f ms catchup=%.1f ms argmax=%.1f ms | uniq_exp/layer=%.2f v_hit=%.1f%% miss/step=%.1f\n",
+                                static_cast<unsigned long long>(r.steps),
+                                r.copy_seed_ms, r.snapshot_ms, r.catchup_ms, r.argmax_ms,
+                                uniq_per_layer, v_hit, miss_per_step);
+                    const auto ecs_now = vk_model.expert_cache_stats();
+                    const uint32_t b40_slots = (ecs_now.total_slots > 40u * ecs_now.slots_per_layer)
+                        ? (ecs_now.total_slots - 40u * ecs_now.slots_per_layer) : 0u;
+                    std::printf("         blk40 detail: slots=%u draft_tok=%llu (trunk=%.1f moe=%.1f lm=%.1f) catchup_tok=%llu (restore=%.1f trunk=%.1f moe=%.1f) b40_hit=%.1f%% (%llu/%llu)\n",
+                                b40_slots,
+                                static_cast<unsigned long long>(r.mtp_prof.draft_tokens),
+                                r.mtp_prof.draft_trunk_ms, r.mtp_prof.draft_moe_ms, r.mtp_prof.draft_lm_ms,
+                                static_cast<unsigned long long>(r.mtp_prof.catchup_tokens),
+                                r.mtp_prof.catchup_restore_ms, r.mtp_prof.catchup_trunk_ms, r.mtp_prof.catchup_moe_ms,
+                                b40_hit,
+                                static_cast<unsigned long long>(r.mtp_prof.blk40_hits),
+                                static_cast<unsigned long long>(r.mtp_prof.blk40_hits + r.mtp_prof.blk40_misses));
+                    if (r.adaptive_enabled) {
+                        const double avg_s1 = r.steps ? (r.adaptive_s1_ms / static_cast<double>(r.steps)) : 0.0;
+                        const double avg_s0 = r.adaptive_s0_steps ? (r.adaptive_s0_ms / static_cast<double>(r.adaptive_s0_steps)) : 0.0;
+                        const double avg_s0m = r.adaptive_s0_steps ? (static_cast<double>(r.adaptive_s0_misses) / static_cast<double>(r.adaptive_s0_steps)) : 0.0;
+                        const double m_f16 = r.adaptive_s0_first16_n ? (static_cast<double>(r.adaptive_s0_first16_misses) / static_cast<double>(r.adaptive_s0_first16_n)) : 0.0;
+                        const double m_rst = r.adaptive_s0_rest_n ? (static_cast<double>(r.adaptive_s0_rest_misses) / static_cast<double>(r.adaptive_s0_rest_n)) : 0.0;
+                        std::printf("         adaptive(mode=A-early8): s1_steps=%llu s0_steps=%llu avg_s1=%.2f avg_s0=%.2f s0_miss=%.1f (first16=%.1f rest=%.1f)\n",
+                                    static_cast<unsigned long long>(r.steps),
+                                    static_cast<unsigned long long>(r.adaptive_s0_steps),
+                                    avg_s1, avg_s0, avg_s0m, m_f16, m_rst);
+                    }
+                }
                 std::fflush(stdout);
             };
 
@@ -1061,6 +1501,12 @@ int main(int argc, char** argv) {
                     {"coding", default_coding_prompt()},
                 };
                 for (const auto& [name, pr] : prompts) {
+                    // Warm expert cache once on the prompt so forward_prefill executes identical
+                    // GPU/CPU MoE paths across spec=0, spec=2, and spec=3.
+                    {
+                        vk_model.reset_state();
+                        vk_model.forward_prefill(tok.encode(pr, true), false, nullptr, nullptr);
+                    }
                     const auto base = run_one(pr, 0);
                     std::printf("[mtp-check] prompt=%s spec=0 baseline: ", name.c_str());
                     for (int32_t t : base.tokens) std::printf("%d ", t);
@@ -1081,9 +1527,20 @@ int main(int argc, char** argv) {
                 }
                 std::printf("[mtp-check] %s\n", ok ? "PASS (token-for-token identical)" : "FAIL");
             } else {
-                if (warmup) (void) run_one(default_coding_prompt(), spec);
-                const auto r = run_one(default_coding_prompt(), spec);
-                report(spec, r);
+                if (coding_bench) {
+                    vk_model.reset_expert_cache();
+                    std::printf("=== Coding Speculative Cold Pass ===\n");
+                    const auto cold = run_one(default_coding_prompt(), spec);
+                    report(spec, cold);
+                    std::printf("=== Coding Speculative Warm Pass ===\n");
+                    const auto warm = run_one(default_coding_prompt(), spec);
+                    report(spec, warm);
+                } else {
+                    const std::string& spec_prompt = prompts.empty() ? default_coding_prompt() : prompts.back();
+                    if (warmup) (void) run_one(spec_prompt, spec, false);
+                    const auto r = run_one(spec_prompt, spec, trace);
+                    report(spec, r);
+                }
             }
             if (validation) {
                 const uint64_t verr = ctx.validation_errors();
@@ -1132,7 +1589,7 @@ int main(int argc, char** argv) {
             const bool need_warm_logits = !dump_coding_fp32_path.empty() || !compare_coding_fp32_path.empty();
             const PassMetrics warm = run_vk_pass(
                 vk_model, tok, code_ids, gen_n, need_warm_logits,
-                need_warm_logits ? &warm_logits : nullptr, false);
+                need_warm_logits ? &warm_logits : nullptr, trace);
             const auto cs_warm = vk_model.expert_cache_stats();
 
             auto print_pass = [](const char* name, const PassMetrics& pm, const ExpertCacheStats& ecs) {
@@ -1167,7 +1624,8 @@ int main(int argc, char** argv) {
                           << " (" << hit_pct << "%), promos=" << pm.promos
                           << ", evictions=" << ecs.evictions
                           << ", resident=" << ecs.resident_slots << "/" << ecs.total_slots << "\n"
-                          << "    Greedy Sample     : \"" << escape_printable(pm.generated_text) << "\"\n";
+                          << "    Greedy Sample     : \"" << escape_printable(pm.generated_text) << "\"\n"
+                          << "    Greedy SHA-256    : " << sha256_hex(pm.generated_text.data(), pm.generated_text.size()) << "\n";
             };
 
             print_pass("Pass 1 (Cold Start)", cold, cs_cold);
@@ -1226,8 +1684,8 @@ int main(int argc, char** argv) {
                     all_passed = false;
                 }
             }
-            if (cs.slots_per_layer != 90u || cs.total_slots != 3600u) {
-                std::cerr << "FAIL: Cache slots (" << cs.total_slots << ") must remain 3600 (90/layer)!\n";
+            if (cs.slots_per_layer != 83u || cs.total_slots != 3320u) {
+                std::cerr << "FAIL: Cache slots (" << cs.total_slots << ") must remain 3320 (83/layer)!\n";
                 all_passed = false;
             }
             print_budget("Peak VRAM Budget After Prefill Parity", vk_model.memory_budget());
@@ -1277,8 +1735,8 @@ int main(int argc, char** argv) {
             print_batched_bench_pass("Pass 1 (Cold Start)", cold_3883, cs_3883_cold);
             print_batched_bench_pass("Pass 2 (Warm Cache)", warm_3883, cs_3883_warm);
 
-            if (cs.slots_per_layer != 90u || cs.total_slots != 3600u) {
-                std::cerr << "FAIL: Cache slots (" << cs.total_slots << ") must remain 3600 (90/layer)!\n";
+            if (cs.slots_per_layer != 83u || cs.total_slots != 3320u) {
+                std::cerr << "FAIL: Cache slots (" << cs.total_slots << ") must remain 3320 (83/layer)!\n";
                 all_passed = false;
             }
             const auto peak_snap = vk_model.memory_budget();
