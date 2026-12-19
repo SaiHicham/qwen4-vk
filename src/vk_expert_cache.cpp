@@ -1,13 +1,24 @@
 #include "qwen4/vk_expert_cache.hpp"
 #include "qwen4/quant.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace qwen4 {
 namespace {
+
+uint32_t env_u32_cache(const char* name, uint32_t default_val) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return default_val;
+    return static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
+}
 
 uint64_t align_up_256(uint64_t v) {
     return (v + 255ull) & ~255ull;
@@ -78,7 +89,9 @@ VkExpertCache VkExpertCache::create(
     const std::vector<const TensorView*>& gate_exps,
     const std::vector<const TensorView*>& up_exps,
     const std::vector<const TensorView*>& down_exps,
-    uint64_t requested_cache_mib) {
+    uint64_t requested_cache_mib,
+    uint32_t mtp_layer_idx,
+    uint32_t mtp_slot_floor) {
     const size_t n_layers = gate_exps.size();
     if (n_layers == 0 || up_exps.size() != n_layers || down_exps.size() != n_layers) {
         throw std::runtime_error("VkExpertCache: mismatched expert layer vector lengths");
@@ -98,10 +111,11 @@ VkExpertCache VkExpertCache::create(
             cur_usage = budget_snap.heaps[dev_heap].usage_bytes;
         }
 
+        const bool has_mtp_pool = (mtp_layer_idx < n_layers);
         constexpr uint64_t kWddmHardCap = 6550ull << 20;      // strictly <= 6,550 MiB (< 6.6 GiB)
-        constexpr uint64_t kSafetyReserve = 800ull << 20;     // >= 800 MiB below live budget
-        constexpr uint64_t kForceScratchBytes = 24ull << 20;  // 2 x 12 MiB ping-pong scratch
-        constexpr uint64_t kDefaultTargetCache = 4100ull << 20; // ~90 slots/layer = 3,600 slots, ~220 MiB WDDM slack below 6.3 GiB budget
+        const uint64_t kSafetyReserve = (has_mtp_pool ? 1200ull : 850ull) << 20; // stay below ~5.80 GiB Windows physical thrashing cliff + lazy prefill/verify snap
+        constexpr uint64_t kForceScratchBytes = 48ull << 20;  // 4 x 12 MiB quad-buffered scratch ring
+        const uint64_t kDefaultTargetCache = (has_mtp_pool ? 3495ull : 3750ull) << 20;
 
         const uint64_t live_safe = (live_budget > kSafetyReserve) ? (live_budget - kSafetyReserve) : 0;
         const uint64_t ceiling = std::min(kWddmHardCap, live_safe);
@@ -120,7 +134,7 @@ VkExpertCache VkExpertCache::create(
 
         // Compute per-layer slot byte requirements
         cache.layers_.resize(n_layers);
-        uint64_t slice_bytes = 0;
+        uint64_t trunk_slice_bytes = 0;
         for (size_t l = 0; l < n_layers; ++l) {
             LayerPool& lp = cache.layers_[l];
             lp.gate_bytes = gate_exps[l]->row_bytes() * gate_exps[l]->ne[1];
@@ -130,11 +144,22 @@ VkExpertCache VkExpertCache::create(
             lp.up_stride   = align_up_256(lp.up_bytes);
             lp.down_stride = align_up_256(lp.down_bytes);
             lp.slot_stride = lp.gate_stride + lp.up_stride + lp.down_stride;
-            slice_bytes += lp.slot_stride;
+            if (l != static_cast<size_t>(mtp_layer_idx)) {
+                trunk_slice_bytes += lp.slot_stride;
+            }
         }
 
-        cache.slots_per_layer_ = (slice_bytes > 0)
-                                     ? std::min<uint32_t>(256u, static_cast<uint32_t>(cache_budget / slice_bytes))
+        uint32_t mtp_slots = 0u;
+        uint64_t trunk_budget = cache_budget;
+        if (has_mtp_pool && requested_cache_mib != 1) {
+            const uint64_t mtp_stride = std::max<uint64_t>(1ull, cache.layers_[mtp_layer_idx].slot_stride);
+            mtp_slots = std::min<uint32_t>(256u, std::min<uint32_t>(mtp_slot_floor, static_cast<uint32_t>(cache_budget / mtp_stride)));
+            const uint64_t mtp_bytes = static_cast<uint64_t>(mtp_slots) * mtp_stride;
+            trunk_budget = (cache_budget > mtp_bytes) ? (cache_budget - mtp_bytes) : 0ull;
+        }
+
+        cache.slots_per_layer_ = (trunk_slice_bytes > 0)
+                                     ? std::min<uint32_t>(256u, static_cast<uint32_t>(trunk_budget / trunk_slice_bytes))
                                      : 0u;
 
         // Allocate 12 MiB ForceGpuStream scratch slab in DeviceLocal
@@ -171,7 +196,16 @@ VkExpertCache VkExpertCache::create(
             }
         }
 
-        if (cache.slots_per_layer_ > 0) {
+        while (cache.slots_per_layer_ > 0 || mtp_slots > 0) {
+            uint32_t base_idx = 0u;
+            for (size_t l = 0; l < n_layers; ++l) {
+                const uint32_t sc = (l == static_cast<size_t>(mtp_layer_idx)) ? mtp_slots : cache.slots_per_layer_;
+                cache.layers_[l].slot_count = sc;
+                cache.layers_[l].slot_base_idx = base_idx;
+                base_idx += sc;
+            }
+            cache.total_slots_ = base_idx;
+
             // Group layer pools into <= 1.25 GiB slabs so no layer pool straddles a slab boundary.
             constexpr uint64_t kTargetSlabBytes = 1280ull * 1024ull * 1024ull; // 1.25 GiB < 2.00 GiB cap
             struct LayerSpan {
@@ -182,36 +216,185 @@ VkExpertCache VkExpertCache::create(
             std::vector<LayerSpan> spans;
             LayerSpan cur_span{0, 0, 0};
             for (size_t l = 0; l < n_layers; ++l) {
-                const uint64_t lb = static_cast<uint64_t>(cache.slots_per_layer_) * cache.layers_[l].slot_stride;
+                const uint64_t lb = static_cast<uint64_t>(cache.layers_[l].slot_count) * cache.layers_[l].slot_stride;
+                if (lb == 0) continue;
                 if (cur_span.l_end > cur_span.l_begin && cur_span.total_bytes + lb > kTargetSlabBytes) {
                     spans.push_back(cur_span);
                     cur_span = {l, l, 0};
                 }
+                if (cur_span.l_end == cur_span.l_begin) cur_span.l_begin = l;
                 cur_span.l_end = l + 1;
                 cur_span.total_bytes += lb;
             }
-            if (cur_span.l_end > cur_span.l_begin) {
+            if (cur_span.l_end > cur_span.l_begin && cur_span.total_bytes > 0) {
                 spans.push_back(cur_span);
             }
 
-            const uint32_t mem_idx = alloc.device_mem_type().memory_type_index;
-            for (const auto& sp : spans) {
-                const uint64_t alloc_bytes = align_up_1mib(sp.total_bytes);
-                Slab s = cache.allocate_concurrent_vram_slab(alloc_bytes, mem_idx);
-                uint64_t off = 0;
-                for (size_t l = sp.l_begin; l < sp.l_end; ++l) {
-                    LayerPool& lp = cache.layers_[l];
-                    lp.buffer = s.buffer;
-                    lp.base_addr = s.base_addr + off;
-                    lp.buffer_offset = off;
-                    off += static_cast<uint64_t>(cache.slots_per_layer_) * lp.slot_stride;
+            try {
+                const uint32_t mem_idx = alloc.device_mem_type().memory_type_index;
+                for (const auto& sp : spans) {
+                    const uint64_t alloc_bytes = align_up_1mib(sp.total_bytes);
+                    Slab s = cache.allocate_concurrent_vram_slab(alloc_bytes, mem_idx);
+                    uint64_t off = 0;
+                    for (size_t l = sp.l_begin; l < sp.l_end; ++l) {
+                        LayerPool& lp = cache.layers_[l];
+                        if (lp.slot_count == 0) continue;
+                        lp.buffer = s.buffer;
+                        lp.base_addr = s.base_addr + off;
+                        lp.buffer_offset = off;
+                        off += static_cast<uint64_t>(lp.slot_count) * lp.slot_stride;
+                    }
+                    cache.reserved_bytes_ += alloc_bytes;
+                    cache.cache_slabs_.push_back(s);
                 }
-                cache.reserved_bytes_ += alloc_bytes;
-                cache.cache_slabs_.push_back(s);
+                break;
+            } catch (const std::exception&) {
+                for (auto& s : cache.cache_slabs_) {
+                    if (s.buffer != VK_NULL_HANDLE) vkDestroyBuffer(ctx.device(), s.buffer, nullptr);
+                    if (s.memory != VK_NULL_HANDLE) vkFreeMemory(ctx.device(), s.memory, nullptr);
+                }
+                cache.cache_slabs_.clear();
+                cache.reserved_bytes_ = 0;
+                for (auto& lp : cache.layers_) {
+                    lp.buffer = VK_NULL_HANDLE;
+                    lp.base_addr = 0;
+                    lp.buffer_offset = 0;
+                }
+                if (cache.slots_per_layer_ <= 4u) {
+                    cache.slots_per_layer_ = 0u;
+                    if (mtp_slots <= 4u) {
+                        mtp_slots = 0u;
+                        for (auto& lp : cache.layers_) { lp.slot_count = 0u; lp.slot_base_idx = 0u; }
+                        cache.total_slots_ = 0u;
+                        break;
+                    }
+                    mtp_slots = (mtp_slots * 80u) / 100u;
+                } else {
+                    cache.slots_per_layer_ = std::max<uint32_t>(0u, (cache.slots_per_layer_ * 91u) / 100u - 1u);
+                }
             }
         }
 
         cache.reset_cache();
+
+        if (ctx.has_external_memory_host() && requested_cache_mib != 1) {
+            constexpr uint64_t kTargetHostSlabBytes = 1024ull * 1024ull * 1024ull; // 1 GiB (< 2 GiB maxBufferSize)
+            struct LayerHostLayout {
+                size_t slab_idx = 0;
+                uint64_t slab_off = 0;
+                uint64_t g_off = 0;
+                uint64_t u_off = 0;
+                uint64_t d_off = 0;
+                uint64_t g_bytes = 0;
+                uint64_t u_bytes = 0;
+                uint64_t d_bytes = 0;
+            };
+            std::vector<LayerHostLayout> layouts(n_layers);
+            std::vector<uint64_t> slab_sizes;
+
+            uint64_t cur_size = 0;
+            for (size_t l = 0; l < n_layers; ++l) {
+                const LayerPool& lp = cache.layers_[l];
+                const uint64_t g_tot = 256ull * lp.gate_bytes;
+                const uint64_t u_tot = 256ull * lp.up_bytes;
+                const uint64_t d_tot = 256ull * lp.down_bytes;
+                const uint64_t g_blk = align_up_256(g_tot);
+                const uint64_t u_blk = align_up_256(u_tot);
+                const uint64_t d_blk = align_up_256(d_tot);
+                const uint64_t l_tot = g_blk + u_blk + d_blk;
+
+                if (cur_size > 0 && cur_size + l_tot > kTargetHostSlabBytes) {
+                    slab_sizes.push_back((cur_size + 4095ull) & ~4095ull);
+                    cur_size = 0;
+                }
+                const size_t sidx = slab_sizes.size();
+                layouts[l] = {
+                    sidx, cur_size,
+                    0ull, g_blk, g_blk + u_blk,
+                    g_tot, u_tot, d_tot
+                };
+                cur_size += l_tot;
+            }
+            if (cur_size > 0) {
+                slab_sizes.push_back((cur_size + 4095ull) & ~4095ull);
+            }
+
+            bool host_ok = !slab_sizes.empty();
+            cache.host_slabs_.resize(slab_sizes.size());
+            for (size_t i = 0; i < slab_sizes.size() && host_ok; ++i) {
+                HostSlab& hs = cache.host_slabs_[i];
+                hs.capacity = slab_sizes[i];
+                hs.host_ptr = VirtualAlloc(nullptr, static_cast<SIZE_T>(hs.capacity),
+                                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (!hs.host_ptr) {
+                    host_ok = false;
+                    break;
+                }
+            }
+
+            if (host_ok) {
+                std::atomic<size_t> next_layer{0};
+                const size_t n_threads = std::min<size_t>(
+                    6u, std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency() / 2u)));
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t t = 0; t < n_threads; ++t) {
+                    workers.emplace_back([&]() {
+                        for (;;) {
+                            const size_t l = next_layer.fetch_add(1u, std::memory_order_relaxed);
+                            if (l >= n_layers) break;
+                            const auto& lo = layouts[l];
+                            uint8_t* dst = static_cast<uint8_t*>(cache.host_slabs_[lo.slab_idx].host_ptr) + lo.slab_off;
+                            std::memcpy(dst + lo.g_off, gate_exps[l]->data, static_cast<size_t>(lo.g_bytes));
+                            std::memcpy(dst + lo.u_off, up_exps[l]->data,   static_cast<size_t>(lo.u_bytes));
+                            std::memcpy(dst + lo.d_off, down_exps[l]->data, static_cast<size_t>(lo.d_bytes));
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+
+                for (size_t i = 0; i < cache.host_slabs_.size(); ++i) {
+                    HostSlab& hs = cache.host_slabs_[i];
+                    if (!ctx.import_host_buffer(hs.host_ptr, hs.capacity, hs.buffer, hs.memory, hs.base_addr)) {
+                        host_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if (host_ok) {
+                cache.host_expert_bda_.resize(n_layers * 256u);
+                for (size_t l = 0; l < n_layers; ++l) {
+                    LayerPool& lp = cache.layers_[l];
+                    const auto& lo = layouts[l];
+                    lp.host_buf = cache.host_slabs_[lo.slab_idx].buffer;
+                    lp.host_g_off = lo.slab_off + lo.g_off;
+                    lp.host_u_off = lo.slab_off + lo.u_off;
+                    lp.host_d_off = lo.slab_off + lo.d_off;
+                    const uint64_t lbase = cache.host_slabs_[lo.slab_idx].base_addr + lo.slab_off;
+                    const uint64_t gbase = lbase + lo.g_off;
+                    const uint64_t ubase = lbase + lo.u_off;
+                    const uint64_t dbase = lbase + lo.d_off;
+                    for (uint32_t e = 0; e < 256u; ++e) {
+                        cache.host_expert_bda_[l * 256u + e] = {
+                            gbase + static_cast<uint64_t>(e) * lp.gate_bytes,
+                            ubase + static_cast<uint64_t>(e) * lp.up_bytes,
+                            dbase + static_cast<uint64_t>(e) * lp.down_bytes
+                        };
+                    }
+                }
+                cache.has_host_bda_ = true;
+            } else {
+                for (auto& hs : cache.host_slabs_) {
+                    if (hs.buffer != VK_NULL_HANDLE) vkDestroyBuffer(ctx.device(), hs.buffer, nullptr);
+                    if (hs.memory != VK_NULL_HANDLE) vkFreeMemory(ctx.device(), hs.memory, nullptr);
+                    if (hs.host_ptr != nullptr) VirtualFree(hs.host_ptr, 0, MEM_RELEASE);
+                }
+                cache.host_slabs_.clear();
+                cache.host_expert_bda_.clear();
+                cache.has_host_bda_ = false;
+            }
+        }
         return cache;
     } catch (...) {
         cache.cleanup();
@@ -222,10 +405,16 @@ VkExpertCache VkExpertCache::create(
 VkExpertCache::VkExpertCache(VkExpertCache&& other) noexcept
     : ctx_(other.ctx_),
       slots_per_layer_(other.slots_per_layer_),
+      total_slots_(other.total_slots_),
       reserved_bytes_(other.reserved_bytes_),
       global_tick_(other.global_tick_),
       gpu_cache_map_(other.gpu_cache_map_),
+      gpu_slot_bda_table_(other.gpu_slot_bda_table_),
+      has_host_bda_(other.has_host_bda_),
       cache_slabs_(std::move(other.cache_slabs_)),
+      host_slabs_(std::move(other.host_slabs_)),
+      host_expert_bda_(std::move(other.host_expert_bda_)),
+      pending_pubs_(std::move(other.pending_pubs_)),
       layers_(std::move(other.layers_)),
       scratch_slab_(other.scratch_slab_),
       scratch_gate_stride_(other.scratch_gate_stride_),
@@ -246,6 +435,8 @@ VkExpertCache::VkExpertCache(VkExpertCache&& other) noexcept
     }
     other.ctx_ = nullptr;
     other.gpu_cache_map_ = nullptr;
+    other.gpu_slot_bda_table_ = nullptr;
+    other.has_host_bda_ = false;
     other.scratch_slab_ = {};
     other.staging_buf_ = VK_NULL_HANDLE;
     other.staging_mem_ = VK_NULL_HANDLE;
@@ -297,6 +488,18 @@ void VkExpertCache::cleanup() {
         if (s.memory != VK_NULL_HANDLE) vkFreeMemory(ctx_->device(), s.memory, nullptr);
     }
     cache_slabs_.clear();
+
+    for (auto& hs : host_slabs_) {
+        if (hs.buffer != VK_NULL_HANDLE) vkDestroyBuffer(ctx_->device(), hs.buffer, nullptr);
+        if (hs.memory != VK_NULL_HANDLE) vkFreeMemory(ctx_->device(), hs.memory, nullptr);
+        if (hs.host_ptr != nullptr) VirtualFree(hs.host_ptr, 0, MEM_RELEASE);
+    }
+    host_slabs_.clear();
+    host_expert_bda_.clear();
+    pending_pubs_.clear();
+    has_host_bda_ = false;
+    gpu_slot_bda_table_ = nullptr;
+
     layers_.clear();
     ctx_ = nullptr;
 }
@@ -318,6 +521,73 @@ void VkExpertCache::attach_gpu_map(int32_t* mapped_cache_map) {
     }
 }
 
+void VkExpertCache::attach_slot_bda_table(uint64_t* mapped_slot_bda_table) {
+    gpu_slot_bda_table_ = mapped_slot_bda_table;
+    if (gpu_slot_bda_table_ != nullptr && total_slots_ > 0) {
+        for (size_t l = 0; l < layers_.size(); ++l) {
+            const LayerPool& lp = layers_[l];
+            uint64_t* dst = gpu_slot_bda_table_ + lp.slot_base_idx;
+            for (uint32_t s = 0; s < lp.slot_count; ++s) {
+                dst[s] = lp.base_addr + static_cast<uint64_t>(s) * lp.slot_stride;
+            }
+        }
+    }
+}
+
+uint64_t VkExpertCache::max_pending_transfer_val() const {
+    uint64_t m = 0;
+    for (uint32_t r = 0; r < kRingSlots; ++r) {
+        if (ring_done_vals_[r] > m) m = ring_done_vals_[r];
+    }
+    return m;
+}
+
+uint64_t VkExpertCache::publish_completed_transfers() {
+    if (ctx_ == nullptr) return 0ull;
+    if (pending_pubs_.empty()) {
+        bool any_ring = false;
+        for (uint32_t r = 0; r < kRingSlots; ++r) {
+            if (ring_done_vals_[r] > 0) { any_ring = true; break; }
+        }
+        if (!any_ring) return 0ull;
+    }
+    const uint64_t done_t = ctx_->transfer_completed_val();
+    for (uint32_t r = 0; r < kRingSlots; ++r) {
+        if (ring_done_vals_[r] > 0 && ring_done_vals_[r] <= done_t) {
+            ring_done_vals_[r] = 0;
+        }
+    }
+    uint64_t max_pub = 0ull;
+    size_t write_idx = 0;
+    for (size_t i = 0; i < pending_pubs_.size(); ++i) {
+        const PendingPub& pp = pending_pubs_[i];
+        if (pp.ready_val <= done_t) {
+            LayerPool& lp = layers_[pp.layer];
+            lp.slot_promoting[pp.slot] = 0;
+            if (gpu_cache_map_ != nullptr &&
+                lp.slot_expert[pp.slot] == static_cast<int32_t>(pp.eid)) {
+                gpu_cache_map_[static_cast<size_t>(pp.layer) * 256u + pp.eid] =
+                    static_cast<int32_t>(pp.slot);
+                if (pp.ready_val > max_pub) max_pub = pp.ready_val;
+            }
+        } else {
+            pending_pubs_[write_idx++] = pp;
+        }
+    }
+    pending_pubs_.resize(write_idx);
+    return max_pub;
+}
+
+void VkExpertCache::flush_pending_promotions() {
+    for (uint32_t r = 0; r < kRingSlots; ++r) {
+        if (ring_done_vals_[r] > 0) {
+            ctx_->wait_transfer(ring_done_vals_[r]);
+            ring_done_vals_[r] = 0;
+        }
+    }
+    publish_completed_transfers();
+}
+
 LayerCacheMeta VkExpertCache::layer_meta(uint32_t layer) const {
     const LayerPool& lp = layers_.at(layer);
     LayerCacheMeta m;
@@ -335,15 +605,17 @@ void VkExpertCache::reset_cache() {
             ring_done_vals_[r] = 0;
         }
     }
+    pending_pubs_.clear();
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& lp = layers_[l];
         std::fill(std::begin(lp.expert_to_slot), std::end(lp.expert_to_slot), -1);
         std::fill(std::begin(lp.freq), std::end(lp.freq), 0u);
         lp.access_counter = 0;
-        lp.slot_expert.assign(slots_per_layer_, -1);
-        lp.slot_last_tick.assign(slots_per_layer_, 0ull);
-        lp.slot_ready_val.assign(slots_per_layer_, 0ull);
-        lp.slot_compute_val.assign(slots_per_layer_, 0ull);
+        lp.slot_expert.assign(lp.slot_count, -1);
+        lp.slot_last_tick.assign(lp.slot_count, 0ull);
+        lp.slot_ready_val.assign(lp.slot_count, 0ull);
+        lp.slot_compute_val.assign(lp.slot_count, 0ull);
+        lp.slot_promoting.assign(lp.slot_count, 0);
         if (gpu_cache_map_ != nullptr) {
             std::fill_n(gpu_cache_map_ + l * 256u, 256u, -1);
         }
@@ -356,7 +628,7 @@ ExpertCacheStats VkExpertCache::stats() const {
     ExpertCacheStats st;
     st.cache_bytes_reserved = reserved_bytes_;
     st.slots_per_layer = slots_per_layer_;
-    st.total_slots = static_cast<uint32_t>(layers_.size()) * slots_per_layer_;
+    st.total_slots = total_slots_;
     uint32_t occ = 0;
     for (const auto& lp : layers_) {
         for (int32_t eid : lp.slot_expert) {
@@ -380,9 +652,12 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
     ExpertLookupPlan plan{};
     LayerPool& lp = layers_[layer];
 
+    static const uint32_t freq_cap = env_u32_cache("QWEN4_FREQ_CAP", 32u);
+    static const uint32_t freq_decay_mask = env_u32_cache("QWEN4_FREQ_DECAY_MASK", 63u);
+
     ++global_tick_;
     ++lp.access_counter;
-    if ((lp.access_counter & 63u) == 0u) {
+    if ((lp.access_counter & freq_decay_mask) == 0u) {
         for (uint32_t& f : lp.freq) {
             f >>= 1u;
         }
@@ -393,10 +668,10 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
     // First pass: update LFU frequency and classify hits vs misses, pinning all hit slots.
     for (uint32_t k = 0; k < 8u; ++k) {
         const uint32_t eid = top_ids[k];
-        lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u, 65535u);
+        lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u, freq_cap);
         ++lookups_;
 
-        const int32_t slot = (slots_per_layer_ > 0) ? lp.expert_to_slot[eid] : -1;
+        const int32_t slot = (lp.slot_count > 0) ? lp.expert_to_slot[eid] : -1;
         if (slot >= 0) {
             const uint32_t us = static_cast<uint32_t>(slot);
             pinned_slot[us] = true;
@@ -424,7 +699,7 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
         }
     }
 
-    if (!allow_promotions || slots_per_layer_ == 0 || plan.miss_count == 0) {
+    if (!allow_promotions || lp.slot_count == 0 || plan.miss_count == 0) {
         return plan;
     }
 
@@ -433,7 +708,7 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
         const uint32_t eid = plan.misses[m].expert_id;
         int32_t chosen_slot = -1;
 
-        for (uint32_t s = 0; s < slots_per_layer_; ++s) {
+        for (uint32_t s = 0; s < lp.slot_count; ++s) {
             if (!pinned_slot[s] && lp.slot_expert[s] < 0) {
                 chosen_slot = static_cast<int32_t>(s);
                 break;
@@ -443,7 +718,7 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
         if (chosen_slot < 0 && lp.freq[eid] >= 4u) {
             uint32_t best_freq = std::numeric_limits<uint32_t>::max();
             uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
-            for (uint32_t s = 0; s < slots_per_layer_; ++s) {
+            for (uint32_t s = 0; s < lp.slot_count; ++s) {
                 if (pinned_slot[s]) continue;
                 const int32_t veid = lp.slot_expert[s];
                 const uint32_t vf = lp.freq[static_cast<uint32_t>(veid)];
@@ -600,12 +875,24 @@ uint64_t VkExpertCache::stream_experts_to_scratch_half(
     VkDeviceAddress* up_addrs_out,
     VkDeviceAddress* down_addrs_out) {
     if (count == 0) return 0;
-    if (count > 8u || half_idx >= 2u) {
+    if (count > 8u || half_idx >= 4u) {
         throw std::runtime_error("VkExpertCache::stream_experts_to_scratch_half invalid args");
     }
+    static const bool prof_sp = []() -> bool {
+        const char* s = std::getenv("QWEN4_PREFILL_PROFILE");
+        return (s && *s && std::atoi(s) != 0);
+    }();
+    using sp_clk = std::chrono::steady_clock;
+    auto sp_ms = [](sp_clk::time_point a, sp_clk::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    sp_clk::time_point t0{};
+    if (prof_sp) { ++stream_prep_prof_.calls; t0 = sp_clk::now(); }
     if (wait_compute_val > 0) {
         ctx_->wait_compute(wait_compute_val);
     }
+    sp_clk::time_point t1{};
+    if (prof_sp) { t1 = sp_clk::now(); stream_prep_prof_.wait_compute_ms += sp_ms(t0, t1); }
 
     const uint32_t r = ring_idx_;
     ring_idx_ = (ring_idx_ + 1u) % kRingSlots;
@@ -613,6 +900,8 @@ uint64_t VkExpertCache::stream_experts_to_scratch_half(
         ctx_->wait_transfer(ring_done_vals_[r]);
         ring_done_vals_[r] = 0;
     }
+    sp_clk::time_point t2{};
+    if (prof_sp) { t2 = sp_clk::now(); stream_prep_prof_.wait_transfer_ms += sp_ms(t1, t2); }
 
     const LayerPool& lp = layers_[layer];
     const uint64_t half_base_off = static_cast<uint64_t>(half_idx) * (12ull * 1024ull * 1024ull);
@@ -623,27 +912,42 @@ uint64_t VkExpertCache::stream_experts_to_scratch_half(
     uint32_t n_copies = 0;
     uint64_t cur_off = 0;
 
+    static const bool use_host_sdma = []() -> bool {
+        const char* s = std::getenv("QWEN4_HOST_SDMA");
+        return (!s || !*s || std::atoi(s) != 0);
+    }();
+    const bool direct_host_src = use_host_sdma && has_host_bda_ && (lp.host_buf != VK_NULL_HANDLE);
+
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t eid = expert_ids[k];
         if (cur_off + lp.slot_stride > 12ull * 1024ull * 1024ull) {
             throw std::runtime_error("Scratch half payload exceeds 12 MiB ping-pong half");
         }
 
-        const uint8_t* src_g = w_gate.data + static_cast<uint64_t>(eid) * lp.gate_bytes;
-        const uint8_t* src_u = w_up.data   + static_cast<uint64_t>(eid) * lp.up_bytes;
-        const uint8_t* src_d = w_down.data + static_cast<uint64_t>(eid) * lp.down_bytes;
-
         const uint64_t off_g = cur_off;
         const uint64_t off_u = cur_off + lp.gate_stride;
         const uint64_t off_d = off_u + lp.up_stride;
 
-        std::memcpy(stage_ptr + off_g, src_g, lp.gate_bytes);
-        std::memcpy(stage_ptr + off_u, src_u, lp.up_bytes);
-        std::memcpy(stage_ptr + off_d, src_d, lp.down_bytes);
+        if (direct_host_src) {
+            const uint64_t src_g = lp.host_g_off + static_cast<uint64_t>(eid) * lp.gate_bytes;
+            const uint64_t src_u = lp.host_u_off + static_cast<uint64_t>(eid) * lp.up_bytes;
+            const uint64_t src_d = lp.host_d_off + static_cast<uint64_t>(eid) * lp.down_bytes;
+            copies[n_copies++] = {src_g, half_base_off + off_g, lp.gate_bytes};
+            copies[n_copies++] = {src_u, half_base_off + off_u, lp.up_bytes};
+            copies[n_copies++] = {src_d, half_base_off + off_d, lp.down_bytes};
+        } else {
+            const uint8_t* src_g = w_gate.data + static_cast<uint64_t>(eid) * lp.gate_bytes;
+            const uint8_t* src_u = w_up.data   + static_cast<uint64_t>(eid) * lp.up_bytes;
+            const uint8_t* src_d = w_down.data + static_cast<uint64_t>(eid) * lp.down_bytes;
 
-        copies[n_copies++] = {ring_base_off + off_g, half_base_off + off_g, lp.gate_bytes};
-        copies[n_copies++] = {ring_base_off + off_u, half_base_off + off_u, lp.up_bytes};
-        copies[n_copies++] = {ring_base_off + off_d, half_base_off + off_d, lp.down_bytes};
+            std::memcpy(stage_ptr + off_g, src_g, lp.gate_bytes);
+            std::memcpy(stage_ptr + off_u, src_u, lp.up_bytes);
+            std::memcpy(stage_ptr + off_d, src_d, lp.down_bytes);
+
+            copies[n_copies++] = {ring_base_off + off_g, half_base_off + off_g, lp.gate_bytes};
+            copies[n_copies++] = {ring_base_off + off_u, half_base_off + off_u, lp.up_bytes};
+            copies[n_copies++] = {ring_base_off + off_d, half_base_off + off_d, lp.down_bytes};
+        }
 
         gate_addrs_out[k] = scratch_slab_.base_addr + half_base_off + off_g;
         up_addrs_out[k]   = scratch_slab_.base_addr + half_base_off + off_u;
@@ -658,10 +962,19 @@ uint64_t VkExpertCache::stream_experts_to_scratch_half(
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(scratch_stream)");
 
-    vkCmdCopyBuffer(cmd, staging_buf_, scratch_slab_.buffer, n_copies, copies);
+    vkCmdCopyBuffer(cmd, direct_host_src ? lp.host_buf : staging_buf_, scratch_slab_.buffer, n_copies, copies);
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(scratch_stream)");
+    sp_clk::time_point t3{};
+    if (prof_sp) {
+        t3 = sp_clk::now();
+        stream_prep_prof_.cmd_record_ms += sp_ms(t2, t3);
+        stream_prep_prof_.copies += n_copies;
+    }
 
     const uint64_t tval = ctx_->submit_transfer_async(cmd);
+    if (prof_sp) {
+        stream_prep_prof_.submit_ms += sp_ms(t3, sp_clk::now());
+    }
     ring_done_vals_[r] = tval;
     return tval;
 }
@@ -698,6 +1011,7 @@ ExpertLookupPlan VkExpertCache::stream_all_to_scratch_async(
 }
 
 PrefillExpertPlan VkExpertCache::plan_prefill_access(uint32_t layer, const uint32_t counts[256]) {
+    if (layer == 0u) publish_completed_transfers();
     PrefillExpertPlan plan;
     LayerPool& lp = layers_[layer];
 
@@ -709,13 +1023,17 @@ PrefillExpertPlan VkExpertCache::plan_prefill_access(uint32_t layer, const uint3
         }
     }
 
+    static const uint32_t freq_cap = env_u32_cache("QWEN4_FREQ_CAP", 32u);
+    static const uint32_t pf_clamp = env_u32_cache("QWEN4_FREQ_PF_CLAMP", 0u);
+    const uint32_t eff_pf_cap = (pf_clamp > 0u) ? std::min(freq_cap, pf_clamp) : freq_cap;
+
     for (uint32_t eid = 0; eid < 256u; ++eid) {
         const uint32_t c = counts[eid];
         if (c == 0u) continue;
-        lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u * c, 65535u);
+        lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u * c, eff_pf_cap);
         lookups_ += c;
 
-        const int32_t slot = (slots_per_layer_ > 0) ? lp.expert_to_slot[eid] : -1;
+        const int32_t slot = (lp.slot_count > 0) ? lp.expert_to_slot[eid] : -1;
         if (slot >= 0) {
             const uint32_t us = static_cast<uint32_t>(slot);
             lp.slot_last_tick[us] = global_tick_;
@@ -758,9 +1076,9 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
     const TensorView& w_gate,
     const TensorView& w_up,
     const TensorView& w_down) {
-    if (slots_per_layer_ == 0 || plan.misses.empty()) return 0;
-
     LayerPool& lp = layers_[layer];
+    if (lp.slot_count == 0 || plan.misses.empty()) return 0;
+
     bool pinned_slot[256] = {};
     for (const auto& h : plan.hits) {
         pinned_slot[h.cache_slot] = true;
@@ -785,8 +1103,8 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
         (void)score;
 
         int32_t chosen_slot = -1;
-        for (uint32_t s = 0; s < slots_per_layer_; ++s) {
-            if (!pinned_slot[s] && lp.slot_expert[s] < 0) {
+        for (uint32_t s = 0; s < lp.slot_count; ++s) {
+            if (!pinned_slot[s] && lp.slot_promoting[s] == 0 && lp.slot_expert[s] < 0) {
                 chosen_slot = static_cast<int32_t>(s);
                 break;
             }
@@ -794,8 +1112,8 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
         if (chosen_slot < 0 && lp.freq[eid] >= 4u) {
             uint32_t best_freq = std::numeric_limits<uint32_t>::max();
             uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
-            for (uint32_t s = 0; s < slots_per_layer_; ++s) {
-                if (pinned_slot[s]) continue;
+            for (uint32_t s = 0; s < lp.slot_count; ++s) {
+                if (pinned_slot[s] || lp.slot_promoting[s] != 0) continue;
                 const int32_t veid = lp.slot_expert[s];
                 const uint32_t vf = lp.freq[static_cast<uint32_t>(veid)];
                 const uint64_t vt = lp.slot_last_tick[s];
@@ -823,9 +1141,7 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
         }
         lp.slot_expert[us] = static_cast<int32_t>(eid);
         lp.expert_to_slot[eid] = chosen_slot;
-        if (gpu_cache_map_ != nullptr) {
-            gpu_cache_map_[static_cast<size_t>(layer) * 256u + eid] = chosen_slot;
-        }
+        lp.slot_promoting[us] = 1;
         lp.slot_last_tick[us] = global_tick_;
         chosen.push_back({eid, 0.0f, chosen_slot});
         ++promotions_;
@@ -859,37 +1175,266 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(promote_prefill)");
 
+    static const bool use_host_sdma = []() -> bool {
+        const char* s = std::getenv("QWEN4_HOST_SDMA");
+        return (!s || !*s || std::atoi(s) != 0);
+    }();
+    const bool direct_host_src = use_host_sdma && has_host_bda_ && (lp.host_buf != VK_NULL_HANDLE);
+
     std::vector<VkBufferCopy> copies;
     copies.reserve(chosen.size() * 3u);
     for (const auto& item : chosen) {
         const uint32_t us = static_cast<uint32_t>(item.promo_slot);
         const uint32_t eid = item.expert_id;
-        const uint8_t* src_g = w_gate.data + static_cast<uint64_t>(eid) * lp.gate_bytes;
-        const uint8_t* src_u = w_up.data   + static_cast<uint64_t>(eid) * lp.up_bytes;
-        const uint8_t* src_d = w_down.data + static_cast<uint64_t>(eid) * lp.down_bytes;
-
-        const uint64_t s_off_g = stage_cur;
-        std::memcpy(stage_ptr + s_off_g, src_g, lp.gate_bytes);
-        const uint64_t s_off_u = stage_cur + lp.gate_stride;
-        std::memcpy(stage_ptr + s_off_u, src_u, lp.up_bytes);
-        const uint64_t s_off_d = s_off_u + lp.up_stride;
-        std::memcpy(stage_ptr + s_off_d, src_d, lp.down_bytes);
-        stage_cur += lp.slot_stride;
-
         const uint64_t dst_slot_off = lp.buffer_offset + static_cast<uint64_t>(us) * lp.slot_stride;
-        copies.push_back({ring_base_off + s_off_g, dst_slot_off, lp.gate_bytes});
-        copies.push_back({ring_base_off + s_off_u, dst_slot_off + lp.gate_stride, lp.up_bytes});
-        copies.push_back({ring_base_off + s_off_d, dst_slot_off + lp.gate_stride + lp.up_stride, lp.down_bytes});
+
+        if (direct_host_src) {
+            const uint64_t src_g = lp.host_g_off + static_cast<uint64_t>(eid) * lp.gate_bytes;
+            const uint64_t src_u = lp.host_u_off + static_cast<uint64_t>(eid) * lp.up_bytes;
+            const uint64_t src_d = lp.host_d_off + static_cast<uint64_t>(eid) * lp.down_bytes;
+            copies.push_back({src_g, dst_slot_off, lp.gate_bytes});
+            copies.push_back({src_u, dst_slot_off + lp.gate_stride, lp.up_bytes});
+            copies.push_back({src_d, dst_slot_off + lp.gate_stride + lp.up_stride, lp.down_bytes});
+        } else {
+            const uint8_t* src_g = w_gate.data + static_cast<uint64_t>(eid) * lp.gate_bytes;
+            const uint8_t* src_u = w_up.data   + static_cast<uint64_t>(eid) * lp.up_bytes;
+            const uint8_t* src_d = w_down.data + static_cast<uint64_t>(eid) * lp.down_bytes;
+
+            const uint64_t s_off_g = stage_cur;
+            std::memcpy(stage_ptr + s_off_g, src_g, lp.gate_bytes);
+            const uint64_t s_off_u = stage_cur + lp.gate_stride;
+            std::memcpy(stage_ptr + s_off_u, src_u, lp.up_bytes);
+            const uint64_t s_off_d = s_off_u + lp.up_stride;
+            std::memcpy(stage_ptr + s_off_d, src_d, lp.down_bytes);
+            stage_cur += lp.slot_stride;
+
+            copies.push_back({ring_base_off + s_off_g, dst_slot_off, lp.gate_bytes});
+            copies.push_back({ring_base_off + s_off_u, dst_slot_off + lp.gate_stride, lp.up_bytes});
+            copies.push_back({ring_base_off + s_off_d, dst_slot_off + lp.gate_stride + lp.up_stride, lp.down_bytes});
+        }
     }
 
-    vkCmdCopyBuffer(cmd, staging_buf_, lp.buffer, static_cast<uint32_t>(copies.size()), copies.data());
+    vkCmdCopyBuffer(cmd, direct_host_src ? lp.host_buf : staging_buf_, lp.buffer, static_cast<uint32_t>(copies.size()), copies.data());
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(promote_prefill)");
     const uint64_t tval = ctx_->submit_transfer_async(cmd);
     ring_done_vals_[r] = tval;
     for (const auto& item : chosen) {
-        lp.slot_ready_val[static_cast<uint32_t>(item.promo_slot)] = tval;
+        const uint32_t us = static_cast<uint32_t>(item.promo_slot);
+        lp.slot_ready_val[us] = tval;
+        pending_pubs_.push_back({layer, item.expert_id, us, tval});
     }
+    publish_completed_transfers();
     return static_cast<uint32_t>(chosen.size());
+}
+
+TokenExpertStats VkExpertCache::record_token_batch_and_promote(
+    const uint32_t* chosen_ids_per_layer,
+    uint32_t n_layers,
+    uint64_t compute_done_val,
+    const std::vector<const TensorView*>& gate_exps,
+    const std::vector<const TensorView*>& up_exps,
+    const std::vector<const TensorView*>& down_exps) {
+    std::vector<uint32_t> idxs(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) idxs[i] = i;
+    return record_layers_batch_and_promote(idxs.data(), chosen_ids_per_layer, n_layers,
+                                           compute_done_val, gate_exps, up_exps, down_exps);
+}
+
+TokenExpertStats VkExpertCache::record_layers_batch_and_promote(
+    const uint32_t* layer_indices,
+    const uint32_t* chosen_ids_flat,
+    uint32_t count,
+    uint64_t compute_done_val,
+    const std::vector<const TensorView*>& gate_exps,
+    const std::vector<const TensorView*>& up_exps,
+    const std::vector<const TensorView*>& down_exps) {
+    publish_completed_transfers();
+
+    TokenExpertStats out{};
+    struct PromoItem {
+        uint32_t layer;
+        uint32_t eid;
+        uint32_t slot;
+    };
+    std::vector<PromoItem> promos;
+    promos.reserve(64);
+
+    static const uint32_t freq_cap = env_u32_cache("QWEN4_FREQ_CAP", 32u);
+    static const uint32_t freq_decay_mask = env_u32_cache("QWEN4_FREQ_DECAY_MASK", 63u);
+
+    for (uint32_t idx = 0; idx < count; ++idx) {
+        const uint32_t l = layer_indices[idx];
+        LayerPool& lp = layers_[l];
+        const uint32_t* top_ids = chosen_ids_flat + static_cast<size_t>(idx) * 8u;
+
+        ++global_tick_;
+        ++lp.access_counter;
+        if ((lp.access_counter & freq_decay_mask) == 0u) {
+            for (uint32_t& f : lp.freq) {
+                f >>= 1u;
+            }
+        }
+
+        bool pinned_slot[256] = {};
+        uint32_t miss_eids[8] = {};
+        uint32_t miss_count = 0;
+
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const uint32_t eid = top_ids[k];
+            lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u, freq_cap);
+            ++lookups_;
+
+            const int32_t slot = (lp.slot_count > 0) ? lp.expert_to_slot[eid] : -1;
+            if (slot >= 0) {
+                const uint32_t us = static_cast<uint32_t>(slot);
+                pinned_slot[us] = true;
+                lp.slot_last_tick[us] = global_tick_;
+                if (lp.slot_promoting[us] == 0) {
+                    ++hits_;
+                    ++out.hits;
+                } else {
+                    // Still transferring in background; token used host BDA, do not re-enqueue.
+                    ++misses_;
+                    ++out.misses;
+                }
+            } else {
+                miss_eids[miss_count++] = eid;
+                ++misses_;
+                ++out.misses;
+            }
+        }
+
+        if (lp.slot_count == 0 || miss_count == 0) {
+            continue;
+        }
+
+        for (uint32_t m = 0; m < miss_count; ++m) {
+            const uint32_t eid = miss_eids[m];
+            int32_t chosen_slot = -1;
+
+            for (uint32_t s = 0; s < lp.slot_count; ++s) {
+                if (!pinned_slot[s] && lp.slot_promoting[s] == 0 && lp.slot_expert[s] < 0) {
+                    chosen_slot = static_cast<int32_t>(s);
+                    break;
+                }
+            }
+
+            if (chosen_slot < 0 && lp.freq[eid] >= 4u) {
+                uint32_t best_freq = std::numeric_limits<uint32_t>::max();
+                uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
+                for (uint32_t s = 0; s < lp.slot_count; ++s) {
+                    if (pinned_slot[s] || lp.slot_promoting[s] != 0) continue;
+                    const int32_t veid = lp.slot_expert[s];
+                    const uint32_t vf = lp.freq[static_cast<uint32_t>(veid)];
+                    const uint64_t vt = lp.slot_last_tick[s];
+                    if (vf < best_freq || (vf == best_freq && vt < oldest_tick)) {
+                        best_freq = vf;
+                        oldest_tick = vt;
+                        chosen_slot = static_cast<int32_t>(s);
+                    }
+                }
+                if (chosen_slot >= 0 && lp.freq[eid] <= best_freq) {
+                    chosen_slot = -1;
+                }
+            }
+
+            if (chosen_slot >= 0) {
+                const uint32_t us = static_cast<uint32_t>(chosen_slot);
+                pinned_slot[us] = true;
+                if (lp.slot_expert[us] >= 0) {
+                    const int32_t old_eid = lp.slot_expert[us];
+                    lp.expert_to_slot[static_cast<uint32_t>(old_eid)] = -1;
+                    if (gpu_cache_map_ != nullptr) {
+                        gpu_cache_map_[static_cast<size_t>(l) * 256u + static_cast<uint32_t>(old_eid)] = -1;
+                    }
+                    ++evictions_;
+                }
+                lp.slot_expert[us] = static_cast<int32_t>(eid);
+                lp.expert_to_slot[eid] = chosen_slot;
+                lp.slot_promoting[us] = 1; // Async-publish: GPU continues via host BDA until SDMA completes
+                lp.slot_last_tick[us] = global_tick_;
+                ++promotions_;
+                promos.push_back({l, eid, us});
+            }
+        }
+    }
+    out.promotions = static_cast<uint32_t>(promos.size());
+    if (promos.empty()) {
+        return out;
+    }
+
+    // Zero-copy SDMA directly from VirtualAlloc host_buf slabs to VRAM expert cache slabs.
+    const uint32_t r = ring_idx_;
+    ring_idx_ = (ring_idx_ + 1u) % kRingSlots;
+    if (ring_done_vals_[r] > 0) {
+        ctx_->wait_transfer(ring_done_vals_[r]);
+        ring_done_vals_[r] = 0;
+    }
+
+    struct ZeroCopyRec {
+        VkBuffer src_buf;
+        VkBuffer dst_buf;
+        VkBufferCopy copy;
+    };
+    std::vector<ZeroCopyRec> all_copies;
+    all_copies.reserve(promos.size() * 3u);
+
+    for (const PromoItem& p : promos) {
+        LayerPool& lp = layers_[p.layer];
+        if (lp.slot_compute_val[p.slot] > compute_done_val) {
+            ctx_->wait_compute(lp.slot_compute_val[p.slot]);
+        }
+        lp.slot_compute_val[p.slot] = 0;
+
+        const uint64_t src_g = lp.host_g_off + static_cast<uint64_t>(p.eid) * lp.gate_bytes;
+        const uint64_t src_u = lp.host_u_off + static_cast<uint64_t>(p.eid) * lp.up_bytes;
+        const uint64_t src_d = lp.host_d_off + static_cast<uint64_t>(p.eid) * lp.down_bytes;
+        const uint64_t dst_slot_off = lp.buffer_offset + static_cast<uint64_t>(p.slot) * lp.slot_stride;
+
+        all_copies.push_back({lp.host_buf, lp.buffer, {src_g, dst_slot_off, lp.gate_bytes}});
+        all_copies.push_back({lp.host_buf, lp.buffer, {src_u, dst_slot_off + lp.gate_stride, lp.up_bytes}});
+        all_copies.push_back({lp.host_buf, lp.buffer, {src_d, dst_slot_off + lp.gate_stride + lp.up_stride, lp.down_bytes}});
+    }
+
+    VkCommandBuffer cmd = transfer_cmds_[r];
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(promote_batch_zc)");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(promote_batch_zc)");
+
+    // Group vkCmdCopyBuffer per unique (src_buf, dst_buf) pair.
+    std::vector<std::pair<VkBuffer, VkBuffer>> pairs;
+    for (const auto& rec : all_copies) {
+        std::pair<VkBuffer, VkBuffer> key{rec.src_buf, rec.dst_buf};
+        if (std::find(pairs.begin(), pairs.end(), key) == pairs.end()) {
+            pairs.push_back(key);
+        }
+    }
+    std::vector<VkBufferCopy> grouped;
+    grouped.reserve(all_copies.size());
+    for (const auto& key : pairs) {
+        grouped.clear();
+        for (const auto& rec : all_copies) {
+            if (rec.src_buf == key.first && rec.dst_buf == key.second) {
+                grouped.push_back(rec.copy);
+            }
+        }
+        vkCmdCopyBuffer(cmd, key.first, key.second, static_cast<uint32_t>(grouped.size()), grouped.data());
+    }
+
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(promote_batch_zc)");
+    const uint64_t tval = ctx_->submit_transfer_async(cmd);
+    ring_done_vals_[r] = tval;
+    for (const PromoItem& pj : promos) {
+        layers_[pj.layer].slot_ready_val[pj.slot] = tval;
+        pending_pubs_.push_back({pj.layer, pj.eid, pj.slot, tval});
+    }
+
+    (void)gate_exps;
+    (void)up_exps;
+    (void)down_exps;
+    return out;
 }
 
 } // namespace qwen4
