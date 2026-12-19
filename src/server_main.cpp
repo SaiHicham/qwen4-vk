@@ -31,6 +31,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -74,6 +75,8 @@ struct SampleParams {
     float temperature = 0.0f;
     int top_k = 0;
     float top_p = 1.0f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
     uint64_t seed = 0;
 };
 
@@ -86,13 +89,31 @@ int32_t argmax_f32(const std::vector<float>& v) {
     return best;
 }
 
-int32_t sample_token(const std::vector<float>& logits, const SampleParams& sp, std::mt19937_64& rng) {
+inline float apply_penalties_to_logit(float val, int32_t tok_id, const SampleParams& sp,
+                                      const std::unordered_map<int32_t, int>* seen) {
+    if (!seen || seen->empty()) return val;
+    if (sp.presence_penalty == 0.0f && sp.repetition_penalty == 1.0f) return val;
+    if (seen->find(tok_id) == seen->end()) return val;
+    if (sp.presence_penalty != 0.0f) {
+        val -= sp.presence_penalty;
+    }
+    if (sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) {
+        val = (val > 0.0f) ? (val / sp.repetition_penalty) : (val * sp.repetition_penalty);
+    }
+    return val;
+}
+
+int32_t sample_token(const std::vector<float>& logits, const SampleParams& sp, std::mt19937_64& rng,
+                     const std::unordered_map<int32_t, int>* seen = nullptr) {
+    // Explicit temperature <= 0 stays strictly greedy (bit-exact parity mode).
     if (sp.temperature <= 0.0f) return argmax_f32(logits);
 
     std::vector<std::pair<float, int32_t>> cand;
     cand.reserve(logits.size());
     for (size_t i = 0; i < logits.size(); ++i) {
-        if (std::isfinite(logits[i])) cand.emplace_back(logits[i] / sp.temperature, static_cast<int32_t>(i));
+        if (!std::isfinite(logits[i])) continue;
+        const float lv = apply_penalties_to_logit(logits[i], static_cast<int32_t>(i), sp, seen);
+        cand.emplace_back(lv / sp.temperature, static_cast<int32_t>(i));
     }
     if (cand.empty()) return -1;
     const size_t keep = (sp.top_k > 0) ? std::min<size_t>(static_cast<size_t>(sp.top_k), cand.size()) : cand.size();
@@ -135,7 +156,8 @@ int32_t sample_token(const std::vector<float>& logits, const SampleParams& sp, s
 }
 
 int32_t verify_sample_token(const std::vector<float>& logits, const SampleParams& sp,
-                            std::mt19937_64& rng, int32_t draft_id, bool* accepted_out) {
+                            std::mt19937_64& rng, int32_t draft_id, bool* accepted_out,
+                            const std::unordered_map<int32_t, int>* seen = nullptr) {
     if (sp.temperature <= 0.0f) {
         const int32_t best = argmax_f32(logits);
         if (accepted_out) *accepted_out = (best == draft_id);
@@ -144,7 +166,9 @@ int32_t verify_sample_token(const std::vector<float>& logits, const SampleParams
     std::vector<std::pair<float, int32_t>> cand;
     cand.reserve(logits.size());
     for (size_t i = 0; i < logits.size(); ++i) {
-        if (std::isfinite(logits[i])) cand.emplace_back(logits[i] / sp.temperature, static_cast<int32_t>(i));
+        if (!std::isfinite(logits[i])) continue;
+        const float lv = apply_penalties_to_logit(logits[i], static_cast<int32_t>(i), sp, seen);
+        cand.emplace_back(lv / sp.temperature, static_cast<int32_t>(i));
     }
     if (cand.empty()) {
         if (accepted_out) *accepted_out = false;
@@ -851,9 +875,10 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
 
     std::vector<int32_t> seq_tokens = prompt;
     bool seq_exact = true;
+    std::unordered_map<int32_t, int> gen_seen;
 
     std::mt19937_64 rng(sp.seed ? sp.seed : 1234);
-    int32_t next = sample_token(logits, sp, rng);
+    int32_t next = sample_token(logits, sp, rng, &gen_seen);
 
     bool in_think = reasoning_on;
     int think_tokens = 0;
@@ -1023,8 +1048,9 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
             VkForwardTimings ft{};
             model_.forward_token(next, true, &logits, &ft);
             seq_tokens.push_back(next);
+            ++gen_seen[next];
             res.decode_ms += ft.total_ms;
-            next = sample_token(logits, sp, rng);
+            next = sample_token(logits, sp, rng, &gen_seen);
             continue;
         }
 
@@ -1071,20 +1097,32 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
 
         int r = 0;
         int32_t bonus = -1;
+        // Include verify[0..k] in a temporary penalty map when penalties are active.
+        const bool need_pen = (sp.temperature > 0.0f) &&
+                              (sp.presence_penalty != 0.0f || sp.repetition_penalty != 1.0f);
+        std::unordered_map<int32_t, int> step_seen;
+        if (need_pen) {
+            step_seen = gen_seen;
+            ++step_seen[next];
+        }
         for (int k = 0; k < keep; ++k) {
             bool acc = false;
             const int32_t cand = verify_sample_token(row_logits[static_cast<size_t>(k)], sp, rng,
-                                                     drafts[static_cast<size_t>(k)], &acc);
+                                                     drafts[static_cast<size_t>(k)], &acc,
+                                                     need_pen ? &step_seen : nullptr);
             if (acc) {
                 ++r;
+                if (need_pen) ++step_seen[drafts[static_cast<size_t>(k)]];
             } else {
                 bonus = cand;
                 break;
             }
         }
         if (r == keep) {
-            bonus = sample_token(row_logits[static_cast<size_t>(r)], sp, rng);
+            bonus = sample_token(row_logits[static_cast<size_t>(r)], sp, rng,
+                                 need_pen ? &step_seen : nullptr);
         }
+        ++gen_seen[next];
 
         // Emit up to `r` accepted drafts, stopping early if EOS/stop/length/think-budget reached.
         bool finished = false;
@@ -1118,6 +1156,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
             break;
         }
         res.mtp_accepted += static_cast<uint64_t>(r_commit);
+        for (int k = 0; k < r_commit; ++k) ++gen_seen[drafts[static_cast<size_t>(k)]];
         if (!override_next) next = bonus;
 
         if (r_commit == keep && keep == orig_drafts) {
@@ -1324,6 +1363,9 @@ private:
         j["cache_hit_rate"] = ecs.hit_rate_pct() / 100.0;
         j["cache_hits"] = ecs.hits;
         j["cache_misses"] = ecs.misses;
+        j["last_cache_hit_rate"] = last_req_cache_hit_rate_;
+        j["last_cache_hits"] = last_req_cache_hits_;
+        j["last_cache_misses"] = last_req_cache_misses_;
         j["mtp_accept_rate"] = mtp_drafts_ ? static_cast<double>(mtp_accepted_) / static_cast<double>(mtp_drafts_) : 0.0;
         j["mtp_drafts"] = mtp_drafts_;
         j["mtp_accepted"] = mtp_accepted_;
@@ -1359,10 +1401,40 @@ private:
             include_usage = req["stream_options"].value("include_usage", false);
         }
         const int max_tokens = req.value("max_tokens", req.value("max_completion_tokens", 512));
+        const bool use_qwen4_defaults = []() {
+            const char* s = std::getenv("QWEN4_SAMPLING_DEFAULTS");
+            return (!s || !*s) ? true : (s[0] != '0');
+        }();
         SampleParams sp;
-        sp.temperature = req.value("temperature", 0.0f);
-        sp.top_k = req.value("top_k", 0);
-        sp.top_p = req.value("top_p", 1.0f);
+        if (use_qwen4_defaults) {
+            // Qwen4 mode-aware defaults (explicit request fields always override).
+            if (reasoning_on) {
+                sp.temperature = 1.0f;
+                sp.top_p = 0.95f;
+                sp.top_k = 20;
+                sp.presence_penalty = 0.0f;
+            } else {
+                sp.temperature = 0.7f;
+                sp.top_p = 0.80f;
+                sp.top_k = 20;
+                sp.presence_penalty = 1.5f;
+            }
+        }
+        if (req.contains("temperature") && !req["temperature"].is_null()) {
+            sp.temperature = req["temperature"].get<float>();
+        }
+        if (req.contains("top_k") && !req["top_k"].is_null()) {
+            sp.top_k = req["top_k"].get<int>();
+        }
+        if (req.contains("top_p") && !req["top_p"].is_null()) {
+            sp.top_p = req["top_p"].get<float>();
+        }
+        if (req.contains("presence_penalty") && !req["presence_penalty"].is_null()) {
+            sp.presence_penalty = req["presence_penalty"].get<float>();
+        }
+        if (req.contains("repetition_penalty") && !req["repetition_penalty"].is_null()) {
+            sp.repetition_penalty = req["repetition_penalty"].get<float>();
+        }
         sp.seed = req.value("seed", static_cast<uint64_t>(0));
         std::vector<std::string> stops;
         if (req.contains("stop")) {
@@ -1476,8 +1548,10 @@ private:
                 ch["choices"] = json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", nullptr}}});
                 send_all(s, "data: " + ch.dump() + "\n\n");
             };
+            const auto ecs0 = model_.expert_cache_stats();
             const GenResult r = gen_.generate(prompt, clamped_max_tokens, sp, stops, reasoning_on, reasoning_budget,
                                               tools, call_id_prefix, on_piece);
+            const auto ecs1 = model_.expert_cache_stats();
             json fin;
             fin["id"] = id; fin["object"] = "chat.completion.chunk"; fin["created"] = created;
             fin["model"] = kModelId;
@@ -1497,10 +1571,12 @@ private:
                 send_all(s, "data: " + u.dump() + "\n\n");
             }
             send_all(s, "data: [DONE]\n\n");
-            update_rates(r);
+            update_rates(req_num, r, ecs0, ecs1);
         } else {
+            const auto ecs0 = model_.expert_cache_stats();
             const GenResult r = gen_.generate(prompt, clamped_max_tokens, sp, stops, reasoning_on, reasoning_budget,
                                               tools, call_id_prefix, nullptr);
+            const auto ecs1 = model_.expert_cache_stats();
             json resp;
             resp["id"] = id; resp["object"] = "chat.completion"; resp["created"] = created;
             resp["model"] = kModelId;
@@ -1529,11 +1605,12 @@ private:
                 {"prompt_tokens_details", json{{"cached_tokens", r.cached_tokens}}}
             };
             send_response(s, 200, "application/json", resp.dump());
-            update_rates(r);
+            update_rates(req_num, r, ecs0, ecs1);
         }
     }
 
-    void update_rates(const GenResult& r) {
+    void update_rates(uint64_t req_num, const GenResult& r,
+                      const ExpertCacheStats& ecs0, const ExpertCacheStats& ecs1) {
         const int new_prompt = std::max(0, r.prompt_tokens - r.cached_tokens);
         if (r.prefill_ms > 0 && new_prompt > 0) {
             last_prefill_tok_s_ = 1000.0 * static_cast<double>(new_prompt) / r.prefill_ms;
@@ -1545,8 +1622,27 @@ private:
             ++prefix_cache_hits_;
             prefix_cached_tokens_ += static_cast<uint64_t>(r.cached_tokens);
         }
+        const uint64_t rh = (ecs1.hits >= ecs0.hits) ? (ecs1.hits - ecs0.hits) : 0;
+        const uint64_t rm = (ecs1.misses >= ecs0.misses) ? (ecs1.misses - ecs0.misses) : 0;
+        last_req_cache_hits_ = rh;
+        last_req_cache_misses_ = rm;
+        last_req_cache_hit_rate_ = (rh + rm) ? (static_cast<double>(rh) / static_cast<double>(rh + rm)) : 0.0;
         mtp_drafts_ += r.mtp_drafts;
         mtp_accepted_ += r.mtp_accepted;
+        std::printf("[server] req=%llu p=%d(cr=%d) c=%d pf=%.1fms(%.1f) dec=%.1fms(%.1f) "
+                    "req_hit=%.1f%%(%llu/%llu) cum_hit=%.1f%% mtp=%llu/%llu fin=%s\n",
+                    static_cast<unsigned long long>(req_num),
+                    r.prompt_tokens, r.cached_tokens, r.completion_tokens,
+                    r.prefill_ms, last_prefill_tok_s_,
+                    r.decode_ms, last_decode_tok_s_,
+                    100.0 * last_req_cache_hit_rate_,
+                    static_cast<unsigned long long>(rh),
+                    static_cast<unsigned long long>(rh + rm),
+                    ecs1.hit_rate_pct(),
+                    static_cast<unsigned long long>(r.mtp_accepted),
+                    static_cast<unsigned long long>(r.mtp_drafts),
+                    r.finish_reason.c_str());
+        std::fflush(stdout);
     }
 
     PrefixCache prefix_cache_;
@@ -1559,6 +1655,9 @@ private:
     std::atomic<uint64_t> requests_{0};
     uint64_t prefix_cache_hits_ = 0;
     uint64_t prefix_cached_tokens_ = 0;
+    uint64_t last_req_cache_hits_ = 0;
+    uint64_t last_req_cache_misses_ = 0;
+    double last_req_cache_hit_rate_ = 0.0;
     uint64_t mtp_drafts_ = 0;
     uint64_t mtp_accepted_ = 0;
     double last_prefill_tok_s_ = 0.0;
