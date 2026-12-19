@@ -17,6 +17,19 @@ struct alignas(8) LayerCacheMeta {
 };
 static_assert(sizeof(LayerCacheMeta) == 32, "LayerCacheMeta size must match GLSL LayerCacheMetaRef");
 
+struct alignas(8) HostExpertBda {
+    uint64_t gate = 0;
+    uint64_t up = 0;
+    uint64_t down = 0;
+};
+static_assert(sizeof(HostExpertBda) == 24, "HostExpertBda size must match GLSL HostBdaRef");
+
+struct TokenExpertStats {
+    uint32_t hits = 0;
+    uint32_t misses = 0;
+    uint32_t promotions = 0;
+};
+
 struct CachedExpertSlot {
     uint32_t expert_id = 0;
     float weight = 0.0f;
@@ -88,7 +101,10 @@ public:
         const std::vector<const TensorView*>& gate_exps,
         const std::vector<const TensorView*>& up_exps,
         const std::vector<const TensorView*>& down_exps,
-        uint64_t requested_cache_mib = 0);
+        uint64_t requested_cache_mib = 0,
+        uint32_t mtp_layer_idx = 0xffffffffu,
+        uint32_t mtp_slot_floor = 20u,
+        uint64_t extra_vram_reserve_bytes = 0);
 
     ~VkExpertCache();
 
@@ -159,14 +175,63 @@ public:
 
     // Optional GPU-visible [n_layers * 256] cache map mirror stored in ReBAR (-1 = miss, >= 0 = slot)
     void attach_gpu_map(int32_t* mapped_cache_map);
+    // Optional GPU-visible [n_layers * slots_per_layer] VRAM slot base BDA table stored in ReBAR
+    void attach_slot_bda_table(uint64_t* mapped_slot_bda_table);
     LayerCacheMeta layer_meta(uint32_t layer) const;
+
+    bool has_host_bda() const { return has_host_bda_; }
+    const std::vector<HostExpertBda>& host_expert_bda() const { return host_expert_bda_; }
+    uint64_t max_pending_transfer_val() const;
+    uint64_t publish_completed_transfers();
+    void flush_pending_promotions();
+
+    // End-of-token batched LRU/LFU update + SDMA promotion across trunk layers or explicit layer list.
+    TokenExpertStats record_token_batch_and_promote(
+        const uint32_t* chosen_ids_per_layer,
+        uint32_t n_layers,
+        uint64_t compute_done_val,
+        const std::vector<const TensorView*>& gate_exps,
+        const std::vector<const TensorView*>& up_exps,
+        const std::vector<const TensorView*>& down_exps);
+
+    TokenExpertStats record_layers_batch_and_promote(
+        const uint32_t* layer_indices,
+        const uint32_t* chosen_ids_flat,
+        uint32_t count,
+        uint64_t compute_done_val,
+        const std::vector<const TensorView*>& gate_exps,
+        const std::vector<const TensorView*>& up_exps,
+        const std::vector<const TensorView*>& down_exps);
 
     ExpertCacheStats stats() const;
     uint32_t slots_per_layer() const { return slots_per_layer_; }
+    uint32_t layer_slots(uint32_t layer) const { return layers_.at(layer).slot_count; }
+    uint32_t layer_slot_base(uint32_t layer) const { return layers_.at(layer).slot_base_idx; }
+    uint32_t total_slots() const { return total_slots_; }
     uint64_t reserved_bytes() const { return reserved_bytes_; }
 
+    struct StreamPrepProf {
+        double wait_compute_ms = 0.0;
+        double wait_transfer_ms = 0.0;
+        double cmd_record_ms = 0.0;
+        double submit_ms = 0.0;
+        uint64_t calls = 0;
+        uint64_t copies = 0;
+    };
+    void reset_stream_prep_prof() const { stream_prep_prof_ = StreamPrepProf{}; }
+    const StreamPrepProf& stream_prep_prof() const { return stream_prep_prof_; }
+
 private:
+    mutable StreamPrepProf stream_prep_prof_{};
     struct Slab {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceAddress base_addr = 0;
+        uint64_t capacity = 0;
+    };
+
+    struct HostSlab {
+        void* host_ptr = nullptr;
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceAddress base_addr = 0;
@@ -178,6 +243,11 @@ private:
         VkDeviceAddress base_addr = 0;
         uint64_t buffer_offset = 0;
 
+        VkBuffer host_buf = VK_NULL_HANDLE;
+        uint64_t host_g_off = 0;
+        uint64_t host_u_off = 0;
+        uint64_t host_d_off = 0;
+
         uint64_t gate_bytes = 0;
         uint64_t up_bytes = 0;
         uint64_t down_bytes = 0;
@@ -185,6 +255,8 @@ private:
         uint64_t up_stride = 0;   // aligned 256
         uint64_t down_stride = 0; // aligned 256
         uint64_t slot_stride = 0;
+        uint32_t slot_count = 0;
+        uint32_t slot_base_idx = 0;
 
         int32_t expert_to_slot[256] = {};
         uint32_t freq[256] = {};
@@ -194,6 +266,14 @@ private:
         std::vector<uint64_t> slot_last_tick;
         std::vector<uint64_t> slot_ready_val;
         std::vector<uint64_t> slot_compute_val;
+        std::vector<uint8_t> slot_promoting;
+    };
+
+    struct PendingPub {
+        uint32_t layer = 0;
+        uint32_t eid = 0;
+        uint32_t slot = 0;
+        uint64_t ready_val = 0;
     };
 
     VkExpertCache() = default;
@@ -205,11 +285,17 @@ private:
 
     VkContext* ctx_ = nullptr;
     uint32_t slots_per_layer_ = 0;
+    uint32_t total_slots_ = 0;
     uint64_t reserved_bytes_ = 0;
     uint64_t global_tick_ = 0;
     int32_t* gpu_cache_map_ = nullptr;
+    uint64_t* gpu_slot_bda_table_ = nullptr;
+    bool has_host_bda_ = false;
 
     std::vector<Slab> cache_slabs_;
+    std::vector<HostSlab> host_slabs_;
+    std::vector<HostExpertBda> host_expert_bda_;
+    std::vector<PendingPub> pending_pubs_;
     std::vector<LayerPool> layers_;
 
     // ForceGpuStream scratch (12 MiB DeviceLocal, concurrent)

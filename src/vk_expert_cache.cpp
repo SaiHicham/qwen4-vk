@@ -91,7 +91,8 @@ VkExpertCache VkExpertCache::create(
     const std::vector<const TensorView*>& down_exps,
     uint64_t requested_cache_mib,
     uint32_t mtp_layer_idx,
-    uint32_t mtp_slot_floor) {
+    uint32_t mtp_slot_floor,
+    uint64_t extra_vram_reserve_bytes) {
     const size_t n_layers = gate_exps.size();
     if (n_layers == 0 || up_exps.size() != n_layers || down_exps.size() != n_layers) {
         throw std::runtime_error("VkExpertCache: mismatched expert layer vector lengths");
@@ -115,10 +116,16 @@ VkExpertCache VkExpertCache::create(
         constexpr uint64_t kWddmHardCap = 6550ull << 20;      // strictly <= 6,550 MiB (< 6.6 GiB)
         const uint64_t kSafetyReserve = (has_mtp_pool ? 1200ull : 850ull) << 20; // stay below ~5.80 GiB Windows physical thrashing cliff + lazy prefill/verify snap
         constexpr uint64_t kForceScratchBytes = 48ull << 20;  // 4 x 12 MiB quad-buffered scratch ring
-        const uint64_t kDefaultTargetCache = (has_mtp_pool ? 3495ull : 3750ull) << 20;
+        const uint64_t kDefaultTargetCacheRaw = (has_mtp_pool ? 3495ull : 3750ull) << 20;
+        const uint64_t kDefaultTargetCache = (kDefaultTargetCacheRaw > extra_vram_reserve_bytes)
+                                                 ? (kDefaultTargetCacheRaw - extra_vram_reserve_bytes)
+                                                 : 0ull;
 
         const uint64_t live_safe = (live_budget > kSafetyReserve) ? (live_budget - kSafetyReserve) : 0;
-        const uint64_t ceiling = std::min(kWddmHardCap, live_safe);
+        const uint64_t cap_after_kv = (kWddmHardCap > extra_vram_reserve_bytes)
+                                          ? (kWddmHardCap - extra_vram_reserve_bytes)
+                                          : 0ull;
+        const uint64_t ceiling = std::min(cap_after_kv, live_safe);
         const uint64_t headroom = (ceiling > cur_usage + kForceScratchBytes)
                                       ? (ceiling - cur_usage - kForceScratchBytes)
                                       : 0;

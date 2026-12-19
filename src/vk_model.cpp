@@ -1,6 +1,8 @@
 ﻿#include "qwen4/vk_model.hpp"
 #include "qwen4/quant.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -28,6 +30,44 @@ struct GemvPC {
     uint32_t out_stride = 0;
 };
 static_assert(sizeof(GemvPC) == 48);
+
+struct Q6KGemvPC {
+    uint64_t a_ptr = 0;
+    uint64_t x_ptr = 0;
+    uint64_t y_ptr = 0;
+    uint32_t K = 0;
+    uint32_t N = 0;
+    uint32_t flags = 0;
+    uint32_t batch_m = 1;
+    uint32_t in_stride = 0;
+    uint32_t out_stride = 0;
+    uint64_t row_ids_bda = 0;
+};
+static_assert(sizeof(Q6KGemvPC) == 56);
+
+struct DraftStepResult {
+    uint32_t token_id = 0;
+    float prob = 0.0f;
+};
+static_assert(sizeof(DraftStepResult) == 8);
+
+struct ArgmaxF32PC {
+    uint64_t logits_ptr = 0;
+    uint64_t row_ids_bda = 0;
+    uint64_t out_ptr = 0;
+    uint32_t N = 0;
+    uint32_t step_idx = 0;
+};
+static_assert(sizeof(ArgmaxF32PC) == 32);
+
+struct EmbLookupBf16PC {
+    uint64_t embd_ptr = 0;
+    uint64_t out_ptr = 0;
+    uint64_t tok_id_ptr = 0;
+    uint32_t N = 0;
+    uint32_t fixed_tok_id = 0;
+};
+static_assert(sizeof(EmbLookupBf16PC) == 32);
 
 struct IqMoePC {
     uint64_t a_ptr = 0;
@@ -77,6 +117,101 @@ struct HcWritePC {
 };
 static_assert(sizeof(HcWritePC) == 40);
 
+struct HcWriteRmsNormPC {
+    uint64_t r_ptr = 0;
+    uint64_t block_out_ptr = 0;
+    uint64_t inject_ptr = 0;
+    uint64_t w_ptr = 0;
+    uint64_t y_ptr = 0;
+    uint32_t cols = 0;
+    uint32_t groups = 0;
+    float eps = 1e-6f;
+    uint32_t inject_stride = 0;
+};
+static_assert(sizeof(HcWriteRmsNormPC) == 56);
+
+struct Bf16GemvPack4PC {
+    uint64_t a0_ptr = 0;
+    uint64_t a1_ptr = 0;
+    uint64_t a2_ptr = 0;
+    uint64_t a3_ptr = 0;
+    uint64_t y0_ptr = 0;
+    uint64_t y1_ptr = 0;
+    uint64_t y2_ptr = 0;
+    uint64_t y3_ptr = 0;
+    uint64_t x_ptr = 0;
+    uint32_t K = 0;
+    uint32_t N0 = 0;
+    uint32_t N1 = 0;
+    uint32_t N2 = 0;
+    uint32_t N3 = 0;
+    uint32_t batch_m = 1;
+    uint32_t in_stride = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(Bf16GemvPack4PC) == 104);
+
+struct F32GemvPack2PC {
+    uint64_t a0_ptr = 0;
+    uint64_t a1_ptr = 0;
+    uint64_t y0_ptr = 0;
+    uint64_t y1_ptr = 0;
+    uint64_t x_ptr = 0;
+    uint32_t K = 0;
+    uint32_t N0 = 0;
+    uint32_t N1 = 0;
+    uint32_t batch_m = 1;
+    uint32_t in_stride = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(F32GemvPack2PC) == 64);
+
+struct Q8GateUpSiluPC {
+    uint64_t a_gate_ptr = 0;
+    uint64_t a_up_ptr = 0;
+    uint64_t x_ptr = 0;
+    uint64_t y_ptr = 0;
+    uint32_t K = 0;
+    uint32_t N = 0;
+    uint32_t batch_m = 1;
+    uint32_t in_stride = 0;
+    uint32_t out_stride = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(Q8GateUpSiluPC) == 56);
+
+struct HcDownSiluPC {
+    uint64_t a_ptr = 0;
+    uint64_t x_ptr = 0;
+    uint64_t lo_ptr = 0;
+    uint64_t raw_ptr = 0;
+    uint32_t K = 0;
+    uint32_t N = 0;
+    uint32_t LR = 0;
+    uint32_t HC = 0;
+    uint32_t batch_m = 0;
+    uint32_t in_stride = 0;
+    uint32_t lo_stride = 0;
+    uint32_t raw_stride = 0;
+};
+static_assert(sizeof(HcDownSiluPC) == 64);
+
+struct HcUpMixPC {
+    uint64_t a_ptr = 0;
+    uint64_t hc_lo_ptr = 0;
+    uint64_t xn_ptr = 0;
+    uint64_t out_ptr = 0;
+    uint32_t K = 0;
+    uint32_t N_embd = 0;
+    uint32_t HC = 0;
+    uint32_t batch_m = 0;
+    uint32_t lo_stride = 0;
+    uint32_t xn_stride = 0;
+    uint32_t out_stride = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(HcUpMixPC) == 64);
+
 struct PleLayer1PC {
     uint64_t p0 = 0;
     uint64_t p1 = 0;
@@ -87,8 +222,10 @@ struct PleLayer1PC {
     uint32_t HC = 0;
     uint32_t mode = 0;
     uint32_t pad = 0;
+    uint64_t hist_snap_ptr = 0;
+    uint64_t hist_snap_stride = 0;
 };
-static_assert(sizeof(PleLayer1PC) == 56);
+static_assert(sizeof(PleLayer1PC) == 72);
 
 struct SiluMulPC {
     uint64_t a_ptr = 0;
@@ -109,12 +246,17 @@ struct SoftmaxTopK8PC {
     uint64_t moe_table_ptr = 0;
     uint64_t mixed_dev_ptr = 0;
     uint64_t mixed_hc_ptr = 0;
+    uint64_t slot_bda_ptr = 0;
+    uint64_t host_bda_ptr = 0;
+    uint64_t chosen_out_ptr = 0;
     uint32_t n_expert = 0;
     uint32_t k_used = 0;
     uint32_t hidden_n = 0;
     uint32_t flags = 0;
+    uint32_t slot_base_idx = 0;
+    uint32_t _pad0 = 0;
 };
-static_assert(sizeof(SoftmaxTopK8PC) == 72);
+static_assert(sizeof(SoftmaxTopK8PC) == 104);
 
 struct GdnStepPC {
     uint64_t qkv_z_ptr = 0;
@@ -168,8 +310,10 @@ struct QsaIndexPC {
     uint32_t mode = 0;
     float eps = 1e-6f;
     uint32_t pad = 0;
+    uint64_t tail_snap_ptr = 0;
+    uint64_t tail_snap_stride = 0;
 };
-static_assert(sizeof(QsaIndexPC) == 112);
+static_assert(sizeof(QsaIndexPC) == 128);
 
 struct F32ToF16PC {
     uint64_t src_ptr = 0;
@@ -216,6 +360,34 @@ struct CoopGemmPC {
 };
 static_assert(sizeof(CoopGemmPC) == 56);
 
+struct CoopGemmDensePC {
+    uint64_t a_ptr = 0;
+    uint64_t b_ptr = 0;
+    uint64_t c_ptr = 0;
+    uint32_t M = 0;
+    uint32_t N = 0;
+    uint32_t K = 0;
+    uint32_t lda = 0;
+    uint32_t ldc = 0;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(CoopGemmDensePC) == 48);
+
+struct CoopGemmIqPC {
+    uint64_t a_ptr = 0;
+    uint64_t b_ptr = 0;
+    uint64_t c_ptr = 0;
+    uint64_t grid_ptr = 0;
+    uint64_t signs_ptr = 0;
+    uint32_t M = 0;
+    uint32_t N = 0;
+    uint32_t K = 0;
+    uint32_t lda = 0;
+    uint32_t ldc = 0;
+    uint32_t flags = 0;
+};
+static_assert(sizeof(CoopGemmIqPC) == 64);
+
 struct MoeBatchOpsPC {
     uint64_t a_ptr = 0;
     uint64_t b_ptr = 0;
@@ -235,6 +407,42 @@ struct alignas(4) TokScatterEntry {
 };
 static_assert(sizeof(TokScatterEntry) == 72);
 
+struct alignas(8) VerifyMoeEntry {
+    uint64_t gate_ptr = 0;
+    uint64_t up_ptr = 0;
+    uint64_t down_ptr = 0;
+    float    weights[4] = {};
+    uint32_t tok_mask = 0;
+    uint32_t _pad = 0;
+};
+static_assert(sizeof(VerifyMoeEntry) == 48);
+
+struct alignas(8) VerifyMoeTable {
+    VerifyMoeEntry entries[32];
+    uint32_t count = 0;
+    uint32_t batch_m = 0;
+    uint32_t k_used = 0;
+    uint32_t _pad = 0;
+    uint32_t tok_idx[32] = {};
+    float    tok_w[32] = {};
+};
+static_assert(sizeof(VerifyMoeTable) == 1808);
+
+struct VerifyGroupPC {
+    uint64_t router_out_ptr = 0;
+    uint64_t cache_map_ptr = 0;
+    uint64_t slot_bda_ptr = 0;
+    uint64_t host_bda_ptr = 0;
+    uint64_t layer_meta_ptr = 0;
+    uint64_t verify_table_ptr = 0;
+    uint64_t chosen_out_ptr = 0;
+    uint32_t B = 0;
+    uint32_t k_used = 0;
+    uint32_t slot_base_idx = 0;
+    uint32_t chosen_tok_stride = 0;
+};
+static_assert(sizeof(VerifyGroupPC) == 72);
+
 struct GdnPrefillPC {
     uint64_t qkv_z_ptr = 0;
     uint64_t conv_w_ptr = 0;
@@ -251,8 +459,36 @@ struct GdnPrefillPC {
     uint32_t mode = 0;
     float eps = 1e-6f;
     uint32_t pad = 0;
+    uint64_t snap_ptr = 0;
+    uint64_t snap_stride = 0;
 };
-static_assert(sizeof(GdnPrefillPC) == 104);
+static_assert(sizeof(GdnPrefillPC) == 120);
+
+struct EmbBcastPC {
+    uint64_t src_ptr = 0;
+    uint64_t dst_ptr = 0;
+    uint32_t N = 0;
+    uint32_t HC = 0;
+    uint32_t B = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(EmbBcastPC) == 32);
+
+struct HcPrefillOpsPC {
+    uint64_t a_ptr = 0;
+    uint64_t b_ptr = 0;
+    uint64_t out0_ptr = 0;
+    uint64_t out1_ptr = 0;
+    uint32_t N = 0;
+    uint32_t HC = 0;
+    uint32_t mode = 0;
+    uint32_t stride_a = 0;
+    float eps = 1e-6f;
+    uint32_t pad = 0;
+    uint64_t c_ptr = 0;
+    uint64_t d_ptr = 0;
+};
+static_assert(sizeof(HcPrefillOpsPC) == 72);
 
 struct QsaPrefillPC {
     uint64_t q_full_ptr = 0;
@@ -280,15 +516,16 @@ uint64_t align_up_256_u64(uint64_t v) {
 
 constexpr uint64_t kPfKiB = 1024ull;
 constexpr uint64_t kPfMiB = 1024ull * 1024ull;
-constexpr uint64_t kPfWorkPoolBytes = 30ull * kPfMiB + 512ull * kPfKiB;
+constexpr uint64_t kPfChunkScale    = VkQwen4Model::kPrefillChunk / 256u;
+constexpr uint64_t kPfWorkPoolBytes = kPfChunkScale * (30ull * kPfMiB + 512ull * kPfKiB);
 constexpr uint64_t kPfShGateOff     = 0ull;
-constexpr uint64_t kPfShUpOff       = 512ull * kPfKiB;
-constexpr uint64_t kPfShGateF16Off  = 1024ull * kPfKiB;
-constexpr uint64_t kPfShOutOff      = 1280ull * kPfKiB;
-constexpr uint64_t kPfShScalarOff   = 3328ull * kPfKiB;
-constexpr uint64_t kPfRouterOff     = 3328ull * kPfKiB + 1024ull;
-constexpr uint64_t kPfGpuMoeSumOff  = 4ull * kPfMiB;
-constexpr uint64_t kPfMoeDownOff    = 6ull * kPfMiB;
+constexpr uint64_t kPfShUpOff       = kPfChunkScale * 512ull * kPfKiB;
+constexpr uint64_t kPfShGateF16Off  = kPfChunkScale * 1024ull * kPfKiB;
+constexpr uint64_t kPfShOutOff      = kPfChunkScale * 1280ull * kPfKiB;
+constexpr uint64_t kPfShScalarOff   = kPfChunkScale * 3328ull * kPfKiB;
+constexpr uint64_t kPfRouterOff     = kPfChunkScale * 3328ull * kPfKiB + kPfChunkScale * 1024ull;
+constexpr uint64_t kPfGpuMoeSumOff  = kPfChunkScale * 4ull * kPfMiB;
+constexpr uint64_t kPfMoeDownOff    = kPfChunkScale * 6ull * kPfMiB;
 
 struct AsyncCpuRunner {
     struct Job {
@@ -419,6 +656,28 @@ struct VkQwen4Model::CmdState {
     TimestampQueryPool tpool;
 };
 
+enum class DenseProfKind : uint8_t {
+    F32 = 0, BF16, Q8_0, Q4_K, Q5_K, Q6_K_Trunk, Q6_K_Head, IQ4_XS,
+    RMSNorm, HC, HC_WriteRN, HC_Down, HC_Up, PLE, GDN, GDN_Scan, GDN_Norm, QSA, RouterSiLU, Transfer, Count
+};
+
+struct VkQwen4Model::DenseProfiler {
+    TimestampQueryPool* tpool = nullptr;
+    uint32_t next_q = 200;
+    struct Span { uint32_t q0; uint32_t q1; DenseProfKind kind; };
+    std::vector<Span> spans;
+
+    uint32_t mark(VkCommandBuffer cmd) {
+        if (next_q >= 2048u) return 2047u;
+        const uint32_t q = next_q++;
+        tpool->write(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, q);
+        return q;
+    }
+    void add(uint32_t q0, uint32_t q1, DenseProfKind k) {
+        if (q1 > q0 && q1 < 2048u) spans.push_back({q0, q1, k});
+    }
+};
+
 void VkQwen4Model::CmdDeleter::operator()(CmdState* p) const {
     delete p;
 }
@@ -432,19 +691,78 @@ void VkQwen4Model::Pipelines::destroy(const VkContext& ctx) {
     ctx.destroy_pipeline(q6_k_gemv);
     ctx.destroy_pipeline(iq4_xs_gemv);
 
+    ctx.destroy_pipeline(f32_gemv_multi);
+    ctx.destroy_pipeline(bf16_gemv_multi);
+    ctx.destroy_pipeline(q8_0_gemv_multi);
+    ctx.destroy_pipeline(q4_k_gemv_multi);
+    ctx.destroy_pipeline(q5_k_gemv_multi);
+    ctx.destroy_pipeline(q6_k_gemv_multi);
+    ctx.destroy_pipeline(q4_k_gemv_m2);
+    ctx.destroy_pipeline(q5_k_gemv_m2);
+    ctx.destroy_pipeline(q6_k_gemv_m2);
+    ctx.destroy_pipeline(iq4_xs_gemv_m2);
+    ctx.destroy_pipeline(q4_k_gemv_m3);
+    ctx.destroy_pipeline(q5_k_gemv_m3);
+    ctx.destroy_pipeline(q6_k_gemv_m3);
+    ctx.destroy_pipeline(iq4_xs_gemv_m3);
+    ctx.destroy_pipeline(q4_k_gemv_m4);
+    ctx.destroy_pipeline(q5_k_gemv_m4);
+    ctx.destroy_pipeline(q6_k_gemv_m4);
+    ctx.destroy_pipeline(iq4_xs_gemv_m4);
+
+    ctx.destroy_pipeline(iq4_xs_gemv_multi);
+
+    ctx.destroy_pipeline(bf16_gemv_pack4);
+    ctx.destroy_pipeline(bf16_gemv_pack4_m2);
+    ctx.destroy_pipeline(bf16_gemv_pack4_m3);
+    ctx.destroy_pipeline(bf16_gemv_pack4_m4);
+    ctx.destroy_pipeline(bf16_gemv_pack4_multi);
+    ctx.destroy_pipeline(f32_gemv_pack2);
+    ctx.destroy_pipeline(f32_gemv_pack2_m2);
+    ctx.destroy_pipeline(f32_gemv_pack2_m3);
+    ctx.destroy_pipeline(f32_gemv_pack2_m4);
+    ctx.destroy_pipeline(f32_gemv_pack2_multi);
+    ctx.destroy_pipeline(q8_0_gate_up_silu);
+    ctx.destroy_pipeline(q8_0_gate_up_silu_m2);
+    ctx.destroy_pipeline(q8_0_gate_up_silu_m3);
+    ctx.destroy_pipeline(q8_0_gate_up_silu_m4);
+    ctx.destroy_pipeline(q8_0_gate_up_silu_multi);
+
     ctx.destroy_pipeline(iq1_m_moe);
     ctx.destroy_pipeline(iq2_xxs_moe);
     ctx.destroy_pipeline(iq2_xs_moe);
     ctx.destroy_pipeline(iq2_s_moe);
     ctx.destroy_pipeline(iq3_xxs_moe);
     ctx.destroy_pipeline(iq3_s_moe);
+    ctx.destroy_pipeline(q4_k_moe);
+
+    ctx.destroy_pipeline(iq1_m_moe_multi);
+    ctx.destroy_pipeline(iq2_xxs_moe_multi);
+    ctx.destroy_pipeline(iq2_xs_moe_multi);
+    ctx.destroy_pipeline(iq2_s_moe_multi);
+    ctx.destroy_pipeline(iq3_xxs_moe_multi);
+    ctx.destroy_pipeline(iq3_s_moe_multi);
+    ctx.destroy_pipeline(verify_moe_group);
 
     ctx.destroy_pipeline(rms_norm);
     ctx.destroy_pipeline(hc_mix_gate);
     ctx.destroy_pipeline(hc_write);
+    ctx.destroy_pipeline(hc_write_rms_norm);
+    ctx.destroy_pipeline(hc_down_silu);
+    ctx.destroy_pipeline(hc_down_silu_m2);
+    ctx.destroy_pipeline(hc_down_silu_m3);
+    ctx.destroy_pipeline(hc_down_silu_m4);
+    ctx.destroy_pipeline(hc_down_silu_multi);
+    ctx.destroy_pipeline(hc_up_mix);
+    ctx.destroy_pipeline(hc_up_mix_m2);
+    ctx.destroy_pipeline(hc_up_mix_m3);
+    ctx.destroy_pipeline(hc_up_mix_m4);
+    ctx.destroy_pipeline(hc_up_mix_multi);
     ctx.destroy_pipeline(ple_layer1);
     ctx.destroy_pipeline(silu_mul);
     ctx.destroy_pipeline(softmax_topk8);
+    ctx.destroy_pipeline(argmax_f32);
+    ctx.destroy_pipeline(emb_lookup_bf16);
     ctx.destroy_pipeline(gdn_step);
     ctx.destroy_pipeline(qsa_decode);
     ctx.destroy_pipeline(qsa_index);
@@ -453,9 +771,52 @@ void VkQwen4Model::Pipelines::destroy(const VkContext& ctx) {
     ctx.destroy_pipeline(dequant_dense_f16);
     ctx.destroy_pipeline(dequant_iq_f16);
     ctx.destroy_pipeline(coop_gemm);
+    ctx.destroy_pipeline(coop_gemm_f32);
+    ctx.destroy_pipeline(coop_gemm_bf16);
+    ctx.destroy_pipeline(coop_gemm_q8_0);
+    ctx.destroy_pipeline(coop_gemm_q4_k);
+    ctx.destroy_pipeline(coop_gemm_q5_k);
+    ctx.destroy_pipeline(coop_gemm_q6_k);
+    ctx.destroy_pipeline(coop_gemm_iq4_xs);
+    ctx.destroy_pipeline(coop_gemm_iq2_xxs);
+    ctx.destroy_pipeline(coop_gemm_iq2_xs);
+    ctx.destroy_pipeline(coop_gemm_iq2_s);
+    ctx.destroy_pipeline(coop_gemm_iq3_xxs);
+    ctx.destroy_pipeline(coop_gemm_iq3_s);
+    ctx.destroy_pipeline(coop_gemm_iq1_m);
+    ctx.destroy_pipeline(coop_gemm_iq2_s_nolut);
+    ctx.destroy_pipeline(coop_gemm_iq1_m_nolut);
+    ctx.destroy_pipeline(coop_gemm_f32_bm64);
+    ctx.destroy_pipeline(coop_gemm_bf16_bm64);
+    ctx.destroy_pipeline(coop_gemm_q8_0_bm64);
+    ctx.destroy_pipeline(coop_gemm_q4_k_bm64);
+    ctx.destroy_pipeline(coop_gemm_q5_k_bm64);
+    ctx.destroy_pipeline(coop_gemm_q6_k_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq4_xs_bm64);
+    for (int i = 0; i < 7; ++i) {
+        ctx.destroy_pipeline(coop_gemm_dense_bm128[i]);
+        ctx.destroy_pipeline(coop_gemm_dense_bm128_bn128[i]);
+        ctx.destroy_pipeline(coop_gemm_dense_bm64_bn128[i]);
+    }
+    ctx.destroy_pipeline(coop_gemm_iq2_xxs_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq2_xs_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq2_s_nolut_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq3_xxs_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq3_s_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq1_m_nolut_bm64);
+    ctx.destroy_pipeline(coop_gemm_iq2_xxs_bm128);
+    ctx.destroy_pipeline(coop_gemm_iq2_xs_bm128);
+    ctx.destroy_pipeline(coop_gemm_iq2_s_nolut_bm128);
+    ctx.destroy_pipeline(coop_gemm_iq3_xxs_bm128);
+    ctx.destroy_pipeline(coop_gemm_iq3_s_bm128);
+    ctx.destroy_pipeline(coop_gemm_iq1_m_nolut_bm128);
     ctx.destroy_pipeline(moe_batch_ops);
     ctx.destroy_pipeline(gdn_prefill);
+    ctx.destroy_pipeline(gdn_prefill_zbar_c4);
+    ctx.destroy_pipeline(hc_prefill_ops);
     ctx.destroy_pipeline(qsa_prefill);
+    ctx.destroy_pipeline(qsa_prefill_fa);
+    ctx.destroy_pipeline(emb_bcast);
 }
 
 VkQwen4Model VkQwen4Model::load(
@@ -463,8 +824,9 @@ VkQwen4Model VkQwen4Model::load(
     const GgufArchive& archive,
     const std::string& shader_dir,
     uint32_t max_seq_len,
-    uint64_t requested_cache_mib) {
-    return VkQwen4Model(ctx, archive, shader_dir, max_seq_len, requested_cache_mib);
+    uint64_t requested_cache_mib,
+    bool enable_mtp) {
+    return VkQwen4Model(ctx, archive, shader_dir, max_seq_len, requested_cache_mib, enable_mtp);
 }
 
 VkQwen4Model::VkQwen4Model(
@@ -472,11 +834,13 @@ VkQwen4Model::VkQwen4Model(
     const GgufArchive& archive,
     const std::string& shader_dir,
     uint32_t max_seq_len,
-    uint64_t requested_cache_mib)
+    uint64_t requested_cache_mib,
+    bool enable_mtp)
     : ctx_(&ctx),
       cfg_(Qwen4Config::from_gguf(archive)),
       max_seq_len_(std::min<uint32_t>(std::max<uint32_t>(1u, max_seq_len), kKvMaxPages * kKvPageTokens)),
-      max_kv_pages_(std::min<uint32_t>(kKvMaxPages, div_ceil(max_seq_len_, kKvPageTokens))) {
+      max_kv_pages_(std::min<uint32_t>(kKvMaxPages, div_ceil(max_seq_len_, kKvPageTokens))),
+      enable_mtp_(enable_mtp) {
     try {
         VkAllocatorConfig acfg;
         acfg.device_slab_bytes = 256ull * 1024ull * 1024ull;
@@ -488,28 +852,104 @@ VkQwen4Model::VkQwen4Model(
             return (std::filesystem::path(shader_dir) / (std::string(stem) + ".spv")).string();
         };
 
-        pipes_.f32_gemv     = ctx_->create_compute_pipeline(spv("f32_gemv"),     sizeof(GemvPC));
-        pipes_.bf16_gemv    = ctx_->create_compute_pipeline(spv("bf16_gemv"),    sizeof(GemvPC));
-        pipes_.q8_0_gemv    = ctx_->create_compute_pipeline(spv("q8_0_gemv"),    sizeof(GemvPC));
-        pipes_.q4_k_gemv    = ctx_->create_compute_pipeline(spv("q4_k_gemv"),    sizeof(GemvPC));
-        pipes_.q5_k_gemv    = ctx_->create_compute_pipeline(spv("q5_k_gemv"),    sizeof(GemvPC));
-        pipes_.q6_k_gemv    = ctx_->create_compute_pipeline(spv("q6_k_gemv"),    sizeof(GemvPC));
-        pipes_.iq4_xs_gemv  = ctx_->create_compute_pipeline(spv("iq4_xs_gemv"),  sizeof(GemvPC));
+        const uint32_t spec_m1 = 0u;
+        const uint32_t spec_mm = 1u;
+        const uint32_t spec_m2 = 2u;
+        const uint32_t spec_m3 = 3u;
+        const uint32_t spec_m4 = 4u;
+        VkSpecializationMapEntry spec_entry{};
+        spec_entry.constantID = 0;
+        spec_entry.offset = 0;
+        spec_entry.size = sizeof(uint32_t);
+        VkSpecializationInfo spec_info_m1{1, &spec_entry, sizeof(uint32_t), &spec_m1};
+        VkSpecializationInfo spec_info_mm{1, &spec_entry, sizeof(uint32_t), &spec_mm};
+        VkSpecializationInfo spec_info_m2{1, &spec_entry, sizeof(uint32_t), &spec_m2};
+        VkSpecializationInfo spec_info_m3{1, &spec_entry, sizeof(uint32_t), &spec_m3};
+        VkSpecializationInfo spec_info_m4{1, &spec_entry, sizeof(uint32_t), &spec_m4};
 
-        pipes_.iq1_m_moe    = ctx_->create_compute_pipeline(spv("iq1_m_moe"),    sizeof(IqMoePC));
-        pipes_.iq2_xxs_moe  = ctx_->create_compute_pipeline(spv("iq2_xxs_moe"),  sizeof(IqMoePC));
-        pipes_.iq2_xs_moe   = ctx_->create_compute_pipeline(spv("iq2_xs_moe"),   sizeof(IqMoePC));
-        pipes_.iq2_s_moe    = ctx_->create_compute_pipeline(spv("iq2_s_moe"),    sizeof(IqMoePC));
-        pipes_.iq3_xxs_moe  = ctx_->create_compute_pipeline(spv("iq3_xxs_moe"),  sizeof(IqMoePC));
-        pipes_.iq3_s_moe    = ctx_->create_compute_pipeline(spv("iq3_s_moe"),    sizeof(IqMoePC));
+        pipes_.f32_gemv     = ctx_->create_compute_pipeline(spv("f32_gemv"),     sizeof(GemvPC), &spec_info_m1);
+        pipes_.bf16_gemv    = ctx_->create_compute_pipeline(spv("bf16_gemv"),    sizeof(GemvPC), &spec_info_m1);
+        pipes_.q8_0_gemv    = ctx_->create_compute_pipeline(spv("q8_0_gemv"),    sizeof(GemvPC), &spec_info_m1);
+        pipes_.q4_k_gemv    = ctx_->create_compute_pipeline(spv("q4_k_gemv"),    sizeof(GemvPC), &spec_info_m1);
+        pipes_.q5_k_gemv    = ctx_->create_compute_pipeline(spv("q5_k_gemv"),    sizeof(GemvPC), &spec_info_m1);
+        pipes_.q6_k_gemv    = ctx_->create_compute_pipeline(spv("q6_k_gemv"),    sizeof(Q6KGemvPC), &spec_info_m1);
+        pipes_.iq4_xs_gemv  = ctx_->create_compute_pipeline(spv("iq4_xs_gemv"),  sizeof(GemvPC), &spec_info_m1);
+
+        pipes_.q4_k_gemv_m2    = ctx_->create_compute_pipeline(spv("q4_k_gemv"),    sizeof(GemvPC), &spec_info_m2);
+        pipes_.q5_k_gemv_m2    = ctx_->create_compute_pipeline(spv("q5_k_gemv"),    sizeof(GemvPC), &spec_info_m2);
+        pipes_.q6_k_gemv_m2    = ctx_->create_compute_pipeline(spv("q6_k_gemv"),    sizeof(Q6KGemvPC), &spec_info_m2);
+        pipes_.iq4_xs_gemv_m2  = ctx_->create_compute_pipeline(spv("iq4_xs_gemv"),  sizeof(GemvPC), &spec_info_m2);
+
+        pipes_.q4_k_gemv_m3    = ctx_->create_compute_pipeline(spv("q4_k_gemv"),    sizeof(GemvPC), &spec_info_m3);
+        pipes_.q5_k_gemv_m3    = ctx_->create_compute_pipeline(spv("q5_k_gemv"),    sizeof(GemvPC), &spec_info_m3);
+        pipes_.q6_k_gemv_m3    = ctx_->create_compute_pipeline(spv("q6_k_gemv"),    sizeof(Q6KGemvPC), &spec_info_m3);
+        pipes_.iq4_xs_gemv_m3  = ctx_->create_compute_pipeline(spv("iq4_xs_gemv"),  sizeof(GemvPC), &spec_info_m3);
+
+        pipes_.q4_k_gemv_m4    = ctx_->create_compute_pipeline(spv("q4_k_gemv"),    sizeof(GemvPC), &spec_info_m4);
+        pipes_.q5_k_gemv_m4    = ctx_->create_compute_pipeline(spv("q5_k_gemv"),    sizeof(GemvPC), &spec_info_m4);
+        pipes_.q6_k_gemv_m4    = ctx_->create_compute_pipeline(spv("q6_k_gemv"),    sizeof(Q6KGemvPC), &spec_info_m4);
+        pipes_.iq4_xs_gemv_m4  = ctx_->create_compute_pipeline(spv("iq4_xs_gemv"),  sizeof(GemvPC), &spec_info_m4);
+
+        pipes_.f32_gemv_multi     = ctx_->create_compute_pipeline(spv("f32_gemv"),     sizeof(GemvPC), &spec_info_mm);
+        pipes_.bf16_gemv_multi    = ctx_->create_compute_pipeline(spv("bf16_gemv"),    sizeof(GemvPC), &spec_info_mm);
+        pipes_.q8_0_gemv_multi    = ctx_->create_compute_pipeline(spv("q8_0_gemv"),    sizeof(GemvPC), &spec_info_mm);
+        pipes_.q4_k_gemv_multi    = ctx_->create_compute_pipeline(spv("q4_k_gemv"),    sizeof(GemvPC), &spec_info_mm);
+        pipes_.q5_k_gemv_multi    = ctx_->create_compute_pipeline(spv("q5_k_gemv"),    sizeof(GemvPC), &spec_info_mm);
+        pipes_.q6_k_gemv_multi    = ctx_->create_compute_pipeline(spv("q6_k_gemv"),    sizeof(Q6KGemvPC), &spec_info_mm);
+        pipes_.iq4_xs_gemv_multi  = ctx_->create_compute_pipeline(spv("iq4_xs_gemv"),  sizeof(GemvPC), &spec_info_mm);
+
+        pipes_.bf16_gemv_pack4       = ctx_->create_compute_pipeline(spv("bf16_gemv_pack4"),   sizeof(Bf16GemvPack4PC), &spec_info_m1);
+        pipes_.bf16_gemv_pack4_m2    = ctx_->create_compute_pipeline(spv("bf16_gemv_pack4"),   sizeof(Bf16GemvPack4PC), &spec_info_m2);
+        pipes_.bf16_gemv_pack4_m3    = ctx_->create_compute_pipeline(spv("bf16_gemv_pack4"),   sizeof(Bf16GemvPack4PC), &spec_info_m3);
+        pipes_.bf16_gemv_pack4_m4    = ctx_->create_compute_pipeline(spv("bf16_gemv_pack4"),   sizeof(Bf16GemvPack4PC), &spec_info_m4);
+        pipes_.bf16_gemv_pack4_multi = ctx_->create_compute_pipeline(spv("bf16_gemv_pack4"),   sizeof(Bf16GemvPack4PC), &spec_info_mm);
+        pipes_.f32_gemv_pack2        = ctx_->create_compute_pipeline(spv("f32_gemv_pack2"),    sizeof(F32GemvPack2PC),  &spec_info_m1);
+        pipes_.f32_gemv_pack2_m2     = ctx_->create_compute_pipeline(spv("f32_gemv_pack2"),    sizeof(F32GemvPack2PC),  &spec_info_m2);
+        pipes_.f32_gemv_pack2_m3     = ctx_->create_compute_pipeline(spv("f32_gemv_pack2"),    sizeof(F32GemvPack2PC),  &spec_info_m3);
+        pipes_.f32_gemv_pack2_m4     = ctx_->create_compute_pipeline(spv("f32_gemv_pack2"),    sizeof(F32GemvPack2PC),  &spec_info_m4);
+        pipes_.f32_gemv_pack2_multi  = ctx_->create_compute_pipeline(spv("f32_gemv_pack2"),    sizeof(F32GemvPack2PC),  &spec_info_mm);
+        pipes_.q8_0_gate_up_silu       = ctx_->create_compute_pipeline(spv("q8_0_gate_up_silu"), sizeof(Q8GateUpSiluPC), &spec_info_m1);
+        pipes_.q8_0_gate_up_silu_m2    = ctx_->create_compute_pipeline(spv("q8_0_gate_up_silu"), sizeof(Q8GateUpSiluPC), &spec_info_m2);
+        pipes_.q8_0_gate_up_silu_m3    = ctx_->create_compute_pipeline(spv("q8_0_gate_up_silu"), sizeof(Q8GateUpSiluPC), &spec_info_m3);
+        pipes_.q8_0_gate_up_silu_m4    = ctx_->create_compute_pipeline(spv("q8_0_gate_up_silu"), sizeof(Q8GateUpSiluPC), &spec_info_m4);
+        pipes_.q8_0_gate_up_silu_multi = ctx_->create_compute_pipeline(spv("q8_0_gate_up_silu"), sizeof(Q8GateUpSiluPC), &spec_info_mm);
+
+        pipes_.iq1_m_moe    = ctx_->create_compute_pipeline(spv("iq1_m_moe"),    sizeof(IqMoePC), &spec_info_m1);
+        pipes_.iq2_xxs_moe  = ctx_->create_compute_pipeline(spv("iq2_xxs_moe"),  sizeof(IqMoePC), &spec_info_m1);
+        pipes_.iq2_xs_moe   = ctx_->create_compute_pipeline(spv("iq2_xs_moe"),   sizeof(IqMoePC), &spec_info_m1);
+        pipes_.iq2_s_moe    = ctx_->create_compute_pipeline(spv("iq2_s_moe"),    sizeof(IqMoePC), &spec_info_m1);
+        pipes_.iq3_xxs_moe  = ctx_->create_compute_pipeline(spv("iq3_xxs_moe"),  sizeof(IqMoePC), &spec_info_m1);
+        pipes_.iq3_s_moe    = ctx_->create_compute_pipeline(spv("iq3_s_moe"),    sizeof(IqMoePC), &spec_info_m1);
+        pipes_.q4_k_moe     = ctx_->create_compute_pipeline(spv("q4_k_moe"),     sizeof(IqMoePC), &spec_info_m1);
+
+        pipes_.iq1_m_moe_multi    = ctx_->create_compute_pipeline(spv("iq1_m_moe"),    sizeof(IqMoePC), &spec_info_mm);
+        pipes_.iq2_xxs_moe_multi  = ctx_->create_compute_pipeline(spv("iq2_xxs_moe"),  sizeof(IqMoePC), &spec_info_mm);
+        pipes_.iq2_xs_moe_multi   = ctx_->create_compute_pipeline(spv("iq2_xs_moe"),   sizeof(IqMoePC), &spec_info_mm);
+        pipes_.iq2_s_moe_multi    = ctx_->create_compute_pipeline(spv("iq2_s_moe"),    sizeof(IqMoePC), &spec_info_mm);
+        pipes_.iq3_xxs_moe_multi  = ctx_->create_compute_pipeline(spv("iq3_xxs_moe"),  sizeof(IqMoePC), &spec_info_mm);
+        pipes_.iq3_s_moe_multi    = ctx_->create_compute_pipeline(spv("iq3_s_moe"),    sizeof(IqMoePC), &spec_info_mm);
+        pipes_.verify_moe_group   = ctx_->create_compute_pipeline(spv("verify_moe_group"), sizeof(VerifyGroupPC));
 
         pipes_.rms_norm      = ctx_->create_compute_pipeline(spv("rms_norm"),      sizeof(RmsNormPC));
         pipes_.hc_mix_gate   = ctx_->create_compute_pipeline(spv("hc_mix_gate"),   sizeof(HcMixGatePC));
         pipes_.hc_write      = ctx_->create_compute_pipeline(spv("hc_write"),      sizeof(HcWritePC));
+        pipes_.hc_write_rms_norm = ctx_->create_compute_pipeline(spv("hc_write_rms_norm"), sizeof(HcWriteRmsNormPC));
+        pipes_.hc_down_silu       = ctx_->create_compute_pipeline(spv("hc_down_silu"), sizeof(HcDownSiluPC), &spec_info_m1);
+        pipes_.hc_down_silu_m2    = ctx_->create_compute_pipeline(spv("hc_down_silu"), sizeof(HcDownSiluPC), &spec_info_m2);
+        pipes_.hc_down_silu_m3    = ctx_->create_compute_pipeline(spv("hc_down_silu"), sizeof(HcDownSiluPC), &spec_info_m3);
+        pipes_.hc_down_silu_m4    = ctx_->create_compute_pipeline(spv("hc_down_silu"), sizeof(HcDownSiluPC), &spec_info_m4);
+        pipes_.hc_down_silu_multi = ctx_->create_compute_pipeline(spv("hc_down_silu"), sizeof(HcDownSiluPC), &spec_info_mm);
+        pipes_.hc_up_mix          = ctx_->create_compute_pipeline(spv("hc_up_mix"),    sizeof(HcUpMixPC),    &spec_info_m1);
+        pipes_.hc_up_mix_m2       = ctx_->create_compute_pipeline(spv("hc_up_mix"),    sizeof(HcUpMixPC),    &spec_info_m2);
+        pipes_.hc_up_mix_m3       = ctx_->create_compute_pipeline(spv("hc_up_mix"),    sizeof(HcUpMixPC),    &spec_info_m3);
+        pipes_.hc_up_mix_m4       = ctx_->create_compute_pipeline(spv("hc_up_mix"),    sizeof(HcUpMixPC),    &spec_info_m4);
+        pipes_.hc_up_mix_multi    = ctx_->create_compute_pipeline(spv("hc_up_mix"),    sizeof(HcUpMixPC),    &spec_info_mm);
         pipes_.ple_layer1    = ctx_->create_compute_pipeline(spv("ple_layer1"),    sizeof(PleLayer1PC));
-        pipes_.silu_mul      = ctx_->create_compute_pipeline(spv("silu_mul"),      sizeof(SiluMulPC));
-        pipes_.softmax_topk8 = ctx_->create_compute_pipeline(spv("softmax_topk8"), sizeof(SoftmaxTopK8PC));
-        pipes_.gdn_step      = ctx_->create_compute_pipeline(spv("gdn_step"),      sizeof(GdnStepPC));
+        pipes_.silu_mul        = ctx_->create_compute_pipeline(spv("silu_mul"),        sizeof(SiluMulPC));
+        pipes_.softmax_topk8   = ctx_->create_compute_pipeline(spv("softmax_topk8"),   sizeof(SoftmaxTopK8PC));
+        pipes_.argmax_f32      = ctx_->create_compute_pipeline(spv("argmax_f32"),      sizeof(ArgmaxF32PC));
+        pipes_.emb_lookup_bf16 = ctx_->create_compute_pipeline(spv("emb_lookup_bf16"), sizeof(EmbLookupBf16PC));
+        pipes_.gdn_step        = ctx_->create_compute_pipeline(spv("gdn_step"),        sizeof(GdnStepPC));
         pipes_.qsa_decode    = ctx_->create_compute_pipeline(spv("qsa_decode"),    sizeof(QsaDecodePC));
         pipes_.qsa_index     = ctx_->create_compute_pipeline(spv("qsa_index"),     sizeof(QsaIndexPC));
 
@@ -517,16 +957,90 @@ VkQwen4Model::VkQwen4Model(
         pipes_.dequant_dense_f16 = ctx_->create_compute_pipeline(spv("dequant_dense_f16"), sizeof(DequantDensePC));
         pipes_.dequant_iq_f16    = ctx_->create_compute_pipeline(spv("dequant_iq_f16"),    sizeof(DequantIqPC));
         pipes_.moe_batch_ops     = ctx_->create_compute_pipeline(spv("moe_batch_ops"),     sizeof(MoeBatchOpsPC));
-        pipes_.gdn_prefill       = ctx_->create_compute_pipeline(spv("gdn_prefill"),       sizeof(GdnPrefillPC));
+        pipes_.gdn_prefill         = ctx_->create_compute_pipeline(spv("gdn_prefill"),         sizeof(GdnPrefillPC));
+        pipes_.gdn_prefill_zbar_c4 = ctx_->create_compute_pipeline(spv("gdn_prefill_zbar_c4"), sizeof(GdnPrefillPC));
+        pipes_.hc_prefill_ops      = ctx_->create_compute_pipeline(spv("hc_prefill_ops"),      sizeof(HcPrefillOpsPC));
         pipes_.qsa_prefill       = ctx_->create_compute_pipeline(spv("qsa_prefill"),       sizeof(QsaPrefillPC));
         if (ctx_->has_cooperative_matrix()) {
-            pipes_.coop_gemm     = ctx_->create_compute_pipeline(spv("coop_gemm"),         sizeof(CoopGemmPC));
+            pipes_.qsa_prefill_fa = ctx_->create_compute_pipeline(spv("qsa_prefill_fa"), sizeof(QsaPrefillPC));
+        }
+        pipes_.emb_bcast = ctx_->create_compute_pipeline(spv("emb_bcast"), sizeof(EmbBcastPC));
+        if (ctx_->has_cooperative_matrix()) {
+            pipes_.coop_gemm = ctx_->create_compute_pipeline(spv("coop_gemm"), sizeof(CoopGemmPC));
+            auto make_dense_coop = [&](uint32_t qtype_val) -> ComputePipeline {
+                VkSpecializationMapEntry se{0, 0, sizeof(uint32_t)};
+                VkSpecializationInfo si{1, &se, sizeof(uint32_t), &qtype_val};
+                return ctx_->create_compute_pipeline(spv("coop_gemm_dense"), sizeof(CoopGemmDensePC), &si);
+            };
+            pipes_.coop_gemm_f32    = make_dense_coop(0u);
+            pipes_.coop_gemm_bf16   = make_dense_coop(30u);
+            pipes_.coop_gemm_q8_0   = make_dense_coop(8u);
+            pipes_.coop_gemm_q4_k   = make_dense_coop(12u);
+            pipes_.coop_gemm_q5_k   = make_dense_coop(13u);
+            pipes_.coop_gemm_q6_k   = make_dense_coop(14u);
+            pipes_.coop_gemm_iq4_xs = make_dense_coop(23u);
+
+            auto make_iq_coop = [&](const char* stem, uint32_t qtype_val, uint32_t lds_lut) -> ComputePipeline {
+                const uint32_t data[2] = {qtype_val, lds_lut};
+                const VkSpecializationMapEntry entries[2] = {
+                    {0, 0, sizeof(uint32_t)},
+                    {1, sizeof(uint32_t), sizeof(uint32_t)},
+                };
+                VkSpecializationInfo si{2, entries, sizeof(data), data};
+                return ctx_->create_compute_pipeline(spv(stem), sizeof(CoopGemmIqPC), &si);
+            };
+            pipes_.coop_gemm_iq2_xxs     = make_iq_coop("coop_gemm_iq2_xxs", 16u, 1u);
+            pipes_.coop_gemm_iq2_xs      = make_iq_coop("coop_gemm_iq2_xs",  17u, 1u);
+            pipes_.coop_gemm_iq2_s       = make_iq_coop("coop_gemm_iq2_s",   22u, 1u);
+            pipes_.coop_gemm_iq3_xxs     = make_iq_coop("coop_gemm_iq3_xxs", 18u, 1u);
+            pipes_.coop_gemm_iq3_s       = make_iq_coop("coop_gemm_iq3_s",   21u, 1u);
+            pipes_.coop_gemm_iq1_m       = make_iq_coop("coop_gemm_iq1_m",   29u, 1u);
+            pipes_.coop_gemm_iq2_s_nolut = make_iq_coop("coop_gemm_iq2_s",   22u, 0u);
+            pipes_.coop_gemm_iq1_m_nolut = make_iq_coop("coop_gemm_iq1_m",   29u, 0u);
+
+            auto make_dense_coop_bm64 = [&](uint32_t qtype_val) -> ComputePipeline {
+                VkSpecializationMapEntry se{0, 0, sizeof(uint32_t)};
+                VkSpecializationInfo si{1, &se, sizeof(uint32_t), &qtype_val};
+                return ctx_->create_compute_pipeline(spv("coop_gemm_dense_bm64"), sizeof(CoopGemmDensePC), &si);
+            };
+            pipes_.coop_gemm_f32_bm64    = make_dense_coop_bm64(0u);
+            pipes_.coop_gemm_bf16_bm64   = make_dense_coop_bm64(30u);
+            pipes_.coop_gemm_q8_0_bm64   = make_dense_coop_bm64(8u);
+            pipes_.coop_gemm_q4_k_bm64   = make_dense_coop_bm64(12u);
+            pipes_.coop_gemm_q5_k_bm64   = make_dense_coop_bm64(13u);
+            pipes_.coop_gemm_q6_k_bm64   = make_dense_coop_bm64(14u);
+            pipes_.coop_gemm_iq4_xs_bm64 = make_dense_coop_bm64(23u);
+            static constexpr uint32_t kDenseQtypes[7] = {0u, 30u, 8u, 12u, 13u, 14u, 23u};
+            auto make_dense_variant = [&](const char* stem, uint32_t qtype_val) -> ComputePipeline {
+                VkSpecializationMapEntry se{0, 0, sizeof(uint32_t)};
+                VkSpecializationInfo si{1, &se, sizeof(uint32_t), &qtype_val};
+                return ctx_->create_compute_pipeline(spv(stem), sizeof(CoopGemmDensePC), &si);
+            };
+            for (int i = 0; i < 7; ++i) {
+                pipes_.coop_gemm_dense_bm128[i]       = make_dense_variant("coop_gemm_dense_bm128",       kDenseQtypes[i]);
+                pipes_.coop_gemm_dense_bm128_bn128[i] = make_dense_variant("coop_gemm_dense_bm128_bn128", kDenseQtypes[i]);
+                pipes_.coop_gemm_dense_bm64_bn128[i] = make_dense_variant("coop_gemm_dense_bm64_bn128", kDenseQtypes[i]);
+            }
+
+            pipes_.coop_gemm_iq2_xxs_bm64     = make_iq_coop("coop_gemm_iq2_xxs_bm64", 16u, 1u);
+            pipes_.coop_gemm_iq2_xs_bm64      = make_iq_coop("coop_gemm_iq2_xs_bm64",  17u, 1u);
+            pipes_.coop_gemm_iq2_s_nolut_bm64 = make_iq_coop("coop_gemm_iq2_s_bm64",   22u, 0u);
+            pipes_.coop_gemm_iq3_xxs_bm64     = make_iq_coop("coop_gemm_iq3_xxs_bm64", 18u, 1u);
+            pipes_.coop_gemm_iq3_s_bm64       = make_iq_coop("coop_gemm_iq3_s_bm64",   21u, 1u);
+            pipes_.coop_gemm_iq1_m_nolut_bm64 = make_iq_coop("coop_gemm_iq1_m_bm64",   29u, 0u);
+            pipes_.coop_gemm_iq2_xxs_bm128     = make_iq_coop("coop_gemm_iq2_xxs_bm128", 16u, 1u);
+            pipes_.coop_gemm_iq2_xs_bm128      = make_iq_coop("coop_gemm_iq2_xs_bm128",  17u, 1u);
+            pipes_.coop_gemm_iq2_s_nolut_bm128 = make_iq_coop("coop_gemm_iq2_s_bm128",   22u, 0u);
+            pipes_.coop_gemm_iq3_xxs_bm128     = make_iq_coop("coop_gemm_iq3_xxs_bm128", 18u, 1u);
+            pipes_.coop_gemm_iq3_s_bm128       = make_iq_coop("coop_gemm_iq3_s_bm128",   21u, 1u);
+            pipes_.coop_gemm_iq1_m_nolut_bm128 = make_iq_coop("coop_gemm_iq1_m_bm128",   29u, 0u);
         }
 
         token_embd_ = &archive.require_tensor("token_embd.weight");
         ple_table_  = &archive.require_tensor("per_layer_token_embd.weight");
 
         const auto t_up0 = std::chrono::steady_clock::now();
+        alloc_->begin_upload_batch();
 
         iq_luts_ = upload_iq_luts(*alloc_);
 
@@ -550,9 +1064,11 @@ VkQwen4Model::VkQwen4Model(
         output_hc_up_   = upload_req("output_hc_up.weight");
         output_         = upload_req("output.weight");
 
-        layers_.resize(cfg_.n_trunk_layers + cfg_.n_mtp_layers);
-        states_.resize(cfg_.n_trunk_layers + cfg_.n_mtp_layers);
-        if (cfg_.n_mtp_layers > 0) mtp_layer_index_ = cfg_.n_trunk_layers;
+        const bool has_mtp = enable_mtp_ && (cfg_.n_mtp_layers > 0);
+        const uint32_t total_model_layers = cfg_.n_trunk_layers + (has_mtp ? cfg_.n_mtp_layers : 0u);
+        layers_.resize(total_model_layers);
+        states_.resize(total_model_layers);
+        if (has_mtp) mtp_layer_index_ = cfg_.n_trunk_layers;
 
         const uint64_t gdn_S_bytes = static_cast<uint64_t>(cfg_.ssm_v_heads) *
                                      cfg_.ssm_state_size * cfg_.ssm_state_size * sizeof(float);
@@ -562,11 +1078,11 @@ VkQwen4Model::VkQwen4Model(
         std::vector<const TensorView*> gate_views;
         std::vector<const TensorView*> up_views;
         std::vector<const TensorView*> down_views;
-        gate_views.reserve(cfg_.n_trunk_layers);
-        up_views.reserve(cfg_.n_trunk_layers);
-        down_views.reserve(cfg_.n_trunk_layers);
+        gate_views.reserve(total_model_layers);
+        up_views.reserve(total_model_layers);
+        down_views.reserve(total_model_layers);
 
-        for (uint32_t l = 0; l < cfg_.n_trunk_layers + cfg_.n_mtp_layers; ++l) {
+        for (uint32_t l = 0; l < total_model_layers; ++l) {
             VkLayerWeights& lw = layers_[l];
             VkLayerState& st = states_[l];
             const std::string p = "blk." + std::to_string(l) + ".";
@@ -653,11 +1169,9 @@ VkQwen4Model::VkQwen4Model(
             if (lw.ffn_gate_exps->type != lw.ffn_up_exps->type) {
                 throw std::runtime_error("Mismatched gate/up expert quant type in layer " + std::to_string(l));
             }
-            if (!is_mtp) {
-                gate_views.push_back(lw.ffn_gate_exps);
-                up_views.push_back(lw.ffn_up_exps);
-                down_views.push_back(lw.ffn_down_exps);
-            }
+            gate_views.push_back(lw.ffn_gate_exps);
+            up_views.push_back(lw.ffn_up_exps);
+            down_views.push_back(lw.ffn_down_exps);
         }
 
         // NextN MTP head extras (blk.<n_trunk>.nextn.*)
@@ -687,6 +1201,7 @@ VkQwen4Model::VkQwen4Model(
         d_rope_inv_freq_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, half_rot * sizeof(float), GgmlType::F32);
         alloc_->upload_to_device(d_rope_inv_freq_, h_inv_freq.data(), half_rot * sizeof(float));
 
+        alloc_->end_upload_batch();
         const auto t_up1 = std::chrono::steady_clock::now();
         weight_upload_ms_ = std::chrono::duration<double, std::milli>(t_up1 - t_up0).count();
 
@@ -747,7 +1262,9 @@ VkQwen4Model::VkQwen4Model(
         d_sh_scalar_logit_ = alloc_f32_dev(1);
         d_moe_inter_       = alloc_f32_dev(static_cast<uint64_t>(cfg_.n_expert_used) * cfg_.n_ff);
         d_gpu_moe_sum_     = alloc_f32_dev(N);
-        d_moe_table_       = alloc_->alloc(MemoryPoolKind::DeviceLocal, sizeof(GpuMoeTable), GgmlType::I8);
+        const uint32_t n_exp_layers = static_cast<uint32_t>(gate_views.size());
+        d_moe_table_       = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                           static_cast<uint64_t>(n_exp_layers) * sizeof(GpuMoeTable), GgmlType::I8);
         d_final_hidden_    = alloc_f32_dev(N);
         d_logits_          = alloc_f32_dev(cfg_.vocab_size);
 
@@ -755,25 +1272,52 @@ VkQwen4Model::VkQwen4Model(
         rb_ple_emb_          = alloc_bytes_rb(static_cast<uint64_t>(N) * sizeof(float));
         rb_moe_table_        = alloc_bytes_rb(sizeof(GpuMoeTable), GgmlType::I8);
         rb_routed_sum_       = alloc_bytes_rb(static_cast<uint64_t>(N) * sizeof(float));
-        rb_cache_map_        = alloc_bytes_rb(static_cast<uint64_t>(cfg_.n_trunk_layers) * 256ull * sizeof(int32_t), GgmlType::I32);
-        rb_layer_cache_meta_ = alloc_bytes_rb(static_cast<uint64_t>(cfg_.n_trunk_layers) * sizeof(LayerCacheMeta), GgmlType::I8);
+        rb_cache_map_        = alloc_bytes_rb(static_cast<uint64_t>(n_exp_layers) * 256ull * sizeof(int32_t), GgmlType::I32);
+        rb_layer_cache_meta_ = alloc_bytes_rb(static_cast<uint64_t>(n_exp_layers) * sizeof(LayerCacheMeta), GgmlType::I8);
 
         hc_router_out_       = alloc_bytes_hc(sizeof(RouterReadback), GgmlType::I8);
+        hc_chosen_experts_   = alloc_bytes_hc(static_cast<uint64_t>(n_exp_layers) * 8ull * sizeof(uint32_t), GgmlType::I32);
         hc_mixed_            = alloc_bytes_hc(static_cast<uint64_t>(N) * sizeof(float));
         hc_logits_           = alloc_bytes_hc(static_cast<uint64_t>(cfg_.vocab_size) * sizeof(float));
 
         if (mtp_layer_index_ != kNoMtpLayer) {
-            d_mtp_x_     = alloc_f32_dev(N);
-            d_mtp_en_    = alloc_f32_dev(N);
-            d_mtp_cat_   = alloc_f32_dev(static_cast<uint64_t>(2) * N);
-            rb_mtp_seed_ = alloc_bytes_rb(static_cast<uint64_t>(D) * sizeof(float));
-            hc_row_logits_ = alloc_bytes_hc(static_cast<uint64_t>(kSpecMaxRows) * cfg_.vocab_size * sizeof(float));
+            d_mtp_x_         = alloc_f32_dev(N);
+            d_mtp_en_        = alloc_f32_dev(N);
+            d_mtp_cat_       = alloc_f32_dev(static_cast<uint64_t>(2) * HC * N);
+            rb_mtp_seed_     = alloc_bytes_rb(static_cast<uint64_t>(D) * sizeof(float));
+            d_draft_out_     = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                             static_cast<uint64_t>(kSpecMaxRows) * sizeof(DraftStepResult), GgmlType::I8);
+            hc_draft_out_    = alloc_bytes_hc(static_cast<uint64_t>(kSpecMaxRows) * sizeof(DraftStepResult), GgmlType::I8);
+            d_draft_chosen_  = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                             static_cast<uint64_t>(kSpecMaxRows) * 8ull * sizeof(uint32_t), GgmlType::I32);
+            hc_draft_chosen_ = alloc_bytes_hc(static_cast<uint64_t>(kSpecMaxRows) * 8ull * sizeof(uint32_t), GgmlType::I32);
+            hc_row_logits_   = alloc_bytes_hc(static_cast<uint64_t>(kSpecMaxRows) * cfg_.vocab_size * sizeof(float));
+
+            if (ctx_->has_external_memory_host() && token_embd_->type == GgmlType::BF16 &&
+                requested_cache_mib != 1) {
+                const uint64_t eb_cap = (token_embd_->nbytes + 4095ull) & ~4095ull;
+                host_embd_ptr_ = VirtualAlloc(nullptr, static_cast<SIZE_T>(eb_cap),
+                                              MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (host_embd_ptr_ != nullptr) {
+                    std::memcpy(host_embd_ptr_, token_embd_->data, static_cast<size_t>(token_embd_->nbytes));
+                    if (!ctx_->import_host_buffer(host_embd_ptr_, eb_cap, host_embd_buf_, host_embd_mem_, host_embd_addr_)) {
+                        VirtualFree(host_embd_ptr_, 0, MEM_RELEASE);
+                        host_embd_ptr_ = nullptr;
+                        host_embd_buf_ = VK_NULL_HANDLE;
+                        host_embd_mem_ = VK_NULL_HANDLE;
+                        host_embd_addr_ = 0;
+                    }
+                }
+            }
 
             // Rollback snapshot: GDN S/conv, PLE history and indexer tails of every layer.
-            rebuild_snap_regions();
-            uint64_t snap_total = 0;
-            for (auto& r : snap_regions_) { r.offset = snap_total; snap_total += r.bytes; }
+            const uint64_t snap_total = rebuild_snap_regions();
+            snap_total_bytes_ = snap_total;
             d_snap_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, snap_total, GgmlType::I8);
+            verify_snap_stride_ = align_up_256_u64(snap_total);
+        } else {
+            // Still build snap_regions_ so Host-RAM prefix reuse works identically under --spec 0.
+            snap_total_bytes_ = rebuild_snap_regions();
         }
 
         h_emb_.resize(N);
@@ -781,20 +1325,59 @@ VkQwen4Model::VkQwen4Model(
         h_mixed_.resize(N);
         h_routed_sum_.resize(N);
 
+        expert_gate_views_ = gate_views;
+        expert_up_views_   = up_views;
+        expert_down_views_ = down_views;
+
+        // Compute exact lazy QSA KV page size and reserve pages 1..max_kv_pages_-1 from expert cache
+        // so full max_seq_len_ stays cleanly below the WDDM hard cap (6,550-6,600 MiB).
+        {
+            uint32_t n_qsa_layers = 0;
+            for (const auto& lw_i : layers_) {
+                if (!lw_i.is_recurrent) ++n_qsa_layers;
+            }
+            const uint64_t kq_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
+            const uint64_t vq_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
+            const uint64_t ks_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                                   (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
+            const uint64_t vs_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                                   (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+            const uint64_t idx_b = static_cast<uint64_t>(kKvPageTokens / cfg_.idx_block) *
+                                   cfg_.idx_dim * sizeof(float);
+            kv_page_bytes_ = static_cast<uint64_t>(n_qsa_layers) * (kq_b + vq_b + ks_b + vs_b + idx_b);
+            kv_reserve_bytes_ = (max_kv_pages_ > 1u)
+                                    ? static_cast<uint64_t>(max_kv_pages_ - 1u) * kv_page_bytes_
+                                    : 0ull;
+        }
+
         cpu_pool_ = std::make_unique<CpuMoePool>(0);
         expert_cache_ = std::make_unique<VkExpertCache>(
-            VkExpertCache::create(*ctx_, *alloc_, gate_views, up_views, down_views, requested_cache_mib));
+            VkExpertCache::create(*ctx_, *alloc_, gate_views, up_views, down_views,
+                                  requested_cache_mib, mtp_layer_index_,
+                                  mtp_available() ? 96u : 0u,
+                                  kv_reserve_bytes_));
 
         expert_cache_->attach_gpu_map(static_cast<int32_t*>(rb_cache_map_.mapped));
+        if (expert_cache_->total_slots() > 0) {
+            rb_slot_bda_table_ = alloc_bytes_rb(
+                static_cast<uint64_t>(expert_cache_->total_slots()) * sizeof(uint64_t));
+            expert_cache_->attach_slot_bda_table(static_cast<uint64_t*>(rb_slot_bda_table_.mapped));
+        }
+        if (expert_cache_->has_host_bda()) {
+            const uint64_t hb_bytes =
+                static_cast<uint64_t>(expert_cache_->host_expert_bda().size()) * sizeof(HostExpertBda);
+            d_host_expert_bda_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, hb_bytes, GgmlType::I8);
+            alloc_->upload_to_device(d_host_expert_bda_, expert_cache_->host_expert_bda().data(), hb_bytes);
+        }
         auto* meta_dst = static_cast<LayerCacheMeta*>(rb_layer_cache_meta_.mapped);
-        for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+        for (uint32_t l = 0; l < n_exp_layers; ++l) {
             meta_dst[l] = expert_cache_->layer_meta(l);
         }
 
         cmd_state_.reset(new CmdState{
             ctx_->allocate_cmd_buffer(),
             ctx_->allocate_cmd_buffer(),
-            ctx_->create_timestamp_pool(512)
+            ctx_->create_timestamp_pool(2048)
         });
         reset_state();
     } catch (...) {
@@ -804,6 +1387,9 @@ VkQwen4Model::VkQwen4Model(
                 if (cmd_state_->cmd_b != VK_NULL_HANDLE) ctx_->free_cmd_buffer(cmd_state_->cmd_b);
                 cmd_state_.reset();
             }
+            if (host_embd_buf_ != VK_NULL_HANDLE) vkDestroyBuffer(ctx_->device(), host_embd_buf_, nullptr);
+            if (host_embd_mem_ != VK_NULL_HANDLE) vkFreeMemory(ctx_->device(), host_embd_mem_, nullptr);
+            if (host_embd_ptr_ != nullptr) VirtualFree(host_embd_ptr_, 0, MEM_RELEASE);
             expert_cache_.reset();
             cpu_pool_.reset();
             pipes_.destroy(*ctx_);
@@ -819,6 +1405,7 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       cfg_(std::move(other.cfg_)),
       max_seq_len_(other.max_seq_len_),
       moe_mode_(other.moe_mode_),
+      profile_timestamps_(other.profile_timestamps_),
       pipes_(other.pipes_),
       iq_luts_(other.iq_luts_),
       cpu_pool_(std::move(other.cpu_pool_)),
@@ -871,6 +1458,7 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       d_moe_inter_(other.d_moe_inter_),
       d_gpu_moe_sum_(other.d_gpu_moe_sum_),
       d_moe_table_(other.d_moe_table_),
+      d_host_expert_bda_(other.d_host_expert_bda_),
       d_final_hidden_(other.d_final_hidden_),
       d_logits_(other.d_logits_),
       rb_init_R_(other.rb_init_R_),
@@ -879,7 +1467,9 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       rb_routed_sum_(other.rb_routed_sum_),
       rb_cache_map_(other.rb_cache_map_),
       rb_layer_cache_meta_(other.rb_layer_cache_meta_),
+      rb_slot_bda_table_(other.rb_slot_bda_table_),
       hc_router_out_(other.hc_router_out_),
+      hc_chosen_experts_(other.hc_chosen_experts_),
       hc_mixed_(other.hc_mixed_),
       hc_logits_(other.hc_logits_),
       prefill_ready_(other.prefill_ready_),
@@ -906,11 +1496,19 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       rb_pf_mb_scatter_(other.rb_pf_mb_scatter_),
       hc_pf_router_(other.hc_pf_router_),
       hc_pf_mixed_(other.hc_pf_mixed_),
-      pf_half_compute_val_{other.pf_half_compute_val_[0], other.pf_half_compute_val_[1]},
+      d_verify_moe_table_(other.d_verify_moe_table_),
+      d_verify_moe_inter_(other.d_verify_moe_inter_),
+      d_verify_router_out_(other.d_verify_router_out_),
+      hc_verify_chosen_(other.hc_verify_chosen_),
+      pf_half_compute_val_{other.pf_half_compute_val_[0], other.pf_half_compute_val_[1],
+                           other.pf_half_compute_val_[2], other.pf_half_compute_val_[3]},
       h_emb_(std::move(other.h_emb_)),
       h_ple_emb_(std::move(other.h_ple_emb_)),
       h_mixed_(std::move(other.h_mixed_)),
       h_routed_sum_(std::move(other.h_routed_sum_)),
+      expert_gate_views_(std::move(other.expert_gate_views_)),
+      expert_up_views_(std::move(other.expert_up_views_)),
+      expert_down_views_(std::move(other.expert_down_views_)),
       cmd_state_(std::move(other.cmd_state_)),
       dense_weight_bytes_(other.dense_weight_bytes_),
       dense_tensor_count_(other.dense_tensor_count_),
@@ -930,9 +1528,32 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       d_mtp_en_(other.d_mtp_en_),
       d_mtp_cat_(other.d_mtp_cat_),
       rb_mtp_seed_(other.rb_mtp_seed_),
+      enable_mtp_(other.enable_mtp_),
+      d_draft_out_(other.d_draft_out_),
+      hc_draft_out_(other.hc_draft_out_),
+      d_draft_chosen_(other.d_draft_chosen_),
+      hc_draft_chosen_(other.hc_draft_chosen_),
+      d_draft_vocab_ids_(other.d_draft_vocab_ids_),
+      draft_vocab_count_(other.draft_vocab_count_),
+      host_embd_ptr_(other.host_embd_ptr_),
+      host_embd_buf_(other.host_embd_buf_),
+      host_embd_mem_(other.host_embd_mem_),
+      host_embd_addr_(other.host_embd_addr_),
       hc_row_logits_(other.hc_row_logits_),
       snap_regions_(std::move(other.snap_regions_)),
       d_snap_(other.d_snap_),
+      hc_host_snap_(other.hc_host_snap_),
+      snap_total_bytes_(other.snap_total_bytes_),
+      kv_page_bytes_(other.kv_page_bytes_),
+      kv_reserve_bytes_(other.kv_reserve_bytes_),
+      d_verify_row_snap_(other.d_verify_row_snap_),
+      verify_snap_stride_(other.verify_snap_stride_),
+      ple_hist_snap_off_(other.ple_hist_snap_off_),
+      verify_last_B_(other.verify_last_B_),
+      verify_prev_tokens_{
+          {other.verify_prev_tokens_[0][0], other.verify_prev_tokens_[0][1]},
+          {other.verify_prev_tokens_[1][0], other.verify_prev_tokens_[1][1]},
+          {other.verify_prev_tokens_[2][0], other.verify_prev_tokens_[2][1]}},
       snap_pos_(other.snap_pos_),
       snap_prev_tokens_{other.snap_prev_tokens_[0], other.snap_prev_tokens_[1]},
       mtp_pos_(other.mtp_pos_),
@@ -941,30 +1562,41 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
     other.pipes_ = {};
     other.prefill_ready_ = false;
     other.pf_R_buf_ = VK_NULL_HANDLE;
+    other.host_embd_ptr_ = nullptr;
+    other.host_embd_buf_ = VK_NULL_HANDLE;
+    other.host_embd_mem_ = VK_NULL_HANDLE;
+    other.host_embd_addr_ = 0;
     // snap_regions_ holds pointers into members that moved: rebuild them against this object.
     rebuild_snap_regions();
 }
 
-void VkQwen4Model::rebuild_snap_regions() {
+uint64_t VkQwen4Model::rebuild_snap_regions() {
     snap_regions_.clear();
-    auto add_region = [&](GpuTensor* t) {
+    uint64_t total = 0;
+    auto add_region = [&](GpuTensor* t, bool is_mtp, uint64_t* out_off) {
         if (t->buffer == VK_NULL_HANDLE) return;
-        snap_regions_.push_back(SnapRegion{t, 0, t->bytes});
+        if (out_off != nullptr) *out_off = total;
+        snap_regions_.push_back(SnapRegion{t, total, t->bytes, is_mtp});
+        total += t->bytes;
     };
-    for (auto& st : states_) {
-        add_region(&st.gdn_S);
-        add_region(&st.gdn_conv);
-        add_region(&st.qsa_idx_tail);
-        add_region(&st.qsa_idx_dead);
+    for (size_t l = 0; l < states_.size(); ++l) {
+        const bool is_mtp = (l >= cfg_.n_trunk_layers);
+        auto& st = states_[l];
+        add_region(&st.gdn_S, is_mtp, &st.snap_S_off);
+        add_region(&st.gdn_conv, is_mtp, &st.snap_conv_off);
+        add_region(&st.qsa_idx_tail, is_mtp, &st.snap_idx_tail_off);
+        add_region(&st.qsa_idx_dead, is_mtp, nullptr);
     }
-    add_region(&d_ple_hist_);
+    add_region(&d_ple_hist_, false, &ple_hist_snap_off_);
+    return total;
 }
 
 VkQwen4Model::~VkQwen4Model() {
     if (ctx_ != nullptr) {
         const uint64_t max_pending = std::max(
             last_scratch_compute_val_,
-            std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]));
+            std::max(std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]),
+                     std::max(pf_half_compute_val_[2], pf_half_compute_val_[3])));
         if (max_pending > 0) {
             ctx_->wait_compute(max_pending);
         }
@@ -972,6 +1604,18 @@ VkQwen4Model::~VkQwen4Model() {
             if (cmd_state_->cmd_a != VK_NULL_HANDLE) ctx_->free_cmd_buffer(cmd_state_->cmd_a);
             if (cmd_state_->cmd_b != VK_NULL_HANDLE) ctx_->free_cmd_buffer(cmd_state_->cmd_b);
             cmd_state_.reset();
+        }
+        if (host_embd_buf_ != VK_NULL_HANDLE) {
+            vkDestroyBuffer(ctx_->device(), host_embd_buf_, nullptr);
+            host_embd_buf_ = VK_NULL_HANDLE;
+        }
+        if (host_embd_mem_ != VK_NULL_HANDLE) {
+            vkFreeMemory(ctx_->device(), host_embd_mem_, nullptr);
+            host_embd_mem_ = VK_NULL_HANDLE;
+        }
+        if (host_embd_ptr_ != nullptr) {
+            VirtualFree(host_embd_ptr_, 0, MEM_RELEASE);
+            host_embd_ptr_ = nullptr;
         }
         expert_cache_.reset();
         cpu_pool_.reset();
@@ -1010,6 +1654,20 @@ const ComputePipeline& VkQwen4Model::gemv_pipeline_for(GgmlType type) const {
     }
 }
 
+const ComputePipeline& VkQwen4Model::gemv_pipeline_multi_for(GgmlType type, uint32_t batch_m) const {
+    switch (type) {
+        case GgmlType::F32:    return pipes_.f32_gemv_multi;
+        case GgmlType::BF16:   return pipes_.bf16_gemv_multi;
+        case GgmlType::Q8_0:   return pipes_.q8_0_gemv_multi;
+        case GgmlType::Q4_K:   return (batch_m == 2u) ? pipes_.q4_k_gemv_m2 : ((batch_m == 3u) ? pipes_.q4_k_gemv_m3 : ((batch_m == 4u) ? pipes_.q4_k_gemv_m4 : pipes_.q4_k_gemv_multi));
+        case GgmlType::Q5_K:   return (batch_m == 2u) ? pipes_.q5_k_gemv_m2 : ((batch_m == 3u) ? pipes_.q5_k_gemv_m3 : ((batch_m == 4u) ? pipes_.q5_k_gemv_m4 : pipes_.q5_k_gemv_multi));
+        case GgmlType::Q6_K:   return (batch_m == 2u) ? pipes_.q6_k_gemv_m2 : ((batch_m == 3u) ? pipes_.q6_k_gemv_m3 : ((batch_m == 4u) ? pipes_.q6_k_gemv_m4 : pipes_.q6_k_gemv_multi));
+        case GgmlType::IQ4_XS: return (batch_m == 2u) ? pipes_.iq4_xs_gemv_m2 : ((batch_m == 3u) ? pipes_.iq4_xs_gemv_m3 : ((batch_m == 4u) ? pipes_.iq4_xs_gemv_m4 : pipes_.iq4_xs_gemv_multi));
+        default:
+            throw std::runtime_error(std::string("Unsupported dense GPU weight quant type: ") + ggml_type_name(type));
+    }
+}
+
 const ComputePipeline& VkQwen4Model::moe_pipeline_for(GgmlType type) const {
     switch (type) {
         case GgmlType::IQ1_M:   return pipes_.iq1_m_moe;
@@ -1018,6 +1676,20 @@ const ComputePipeline& VkQwen4Model::moe_pipeline_for(GgmlType type) const {
         case GgmlType::IQ2_S:   return pipes_.iq2_s_moe;
         case GgmlType::IQ3_XXS: return pipes_.iq3_xxs_moe;
         case GgmlType::IQ3_S:   return pipes_.iq3_s_moe;
+        case GgmlType::Q4_K:    return pipes_.q4_k_moe;
+        default:
+            throw std::runtime_error(std::string("Unsupported routed expert quant type: ") + ggml_type_name(type));
+    }
+}
+
+const ComputePipeline& VkQwen4Model::moe_pipeline_multi_for(GgmlType type) const {
+    switch (type) {
+        case GgmlType::IQ1_M:   return pipes_.iq1_m_moe_multi;
+        case GgmlType::IQ2_XXS: return pipes_.iq2_xxs_moe_multi;
+        case GgmlType::IQ2_XS:  return pipes_.iq2_xs_moe_multi;
+        case GgmlType::IQ2_S:   return pipes_.iq2_s_moe_multi;
+        case GgmlType::IQ3_XXS: return pipes_.iq3_xxs_moe_multi;
+        case GgmlType::IQ3_S:   return pipes_.iq3_s_moe_multi;
         default:
             throw std::runtime_error(std::string("Unsupported routed expert quant type: ") + ggml_type_name(type));
     }
@@ -1029,18 +1701,47 @@ void VkQwen4Model::cmd_gemv(
     uint32_t K,
     uint32_t N,
     VkDeviceAddress x_addr,
-    VkDeviceAddress y_addr) const {
+    VkDeviceAddress y_addr,
+    VkDeviceAddress row_ids_bda) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     const ComputePipeline& pipe = gemv_pipeline_for(w.type);
-    GemvPC pc;
-    pc.a_ptr = w.addr;
-    pc.x_ptr = x_addr;
-    pc.y_ptr = y_addr;
-    pc.K = K;
-    pc.N = N;
-    pc.flags = 0u;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-    vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    if (w.type == GgmlType::Q6_K) {
+        Q6KGemvPC pc{};
+        pc.a_ptr = w.addr;
+        pc.x_ptr = x_addr;
+        pc.y_ptr = y_addr;
+        pc.K = K;
+        pc.N = N;
+        pc.flags = 0u;
+        pc.row_ids_bda = row_ids_bda;
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    } else {
+        GemvPC pc{};
+        pc.a_ptr = w.addr;
+        pc.x_ptr = x_addr;
+        pc.y_ptr = y_addr;
+        pc.K = K;
+        pc.N = N;
+        pc.flags = 0u;
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    }
     vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+    if (active_prof_) {
+        const uint32_t pq1 = active_prof_->mark(cmd);
+        DenseProfKind k = DenseProfKind::F32;
+        switch (w.type) {
+            case GgmlType::F32:    k = DenseProfKind::F32; break;
+            case GgmlType::BF16:   k = DenseProfKind::BF16; break;
+            case GgmlType::Q8_0:   k = DenseProfKind::Q8_0; break;
+            case GgmlType::Q4_K:   k = DenseProfKind::Q4_K; break;
+            case GgmlType::Q5_K:   k = DenseProfKind::Q5_K; break;
+            case GgmlType::Q6_K:   k = (w.addr == output_.addr) ? DenseProfKind::Q6_K_Head : DenseProfKind::Q6_K_Trunk; break;
+            case GgmlType::IQ4_XS: k = DenseProfKind::IQ4_XS; break;
+            default: break;
+        }
+        active_prof_->add(pq0, pq1, k);
+    }
 }
 
 void VkQwen4Model::cmd_rms_norm(
@@ -1051,6 +1752,7 @@ void VkQwen4Model::cmd_rms_norm(
     uint32_t cols,
     uint32_t groups,
     bool shared_weight) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     RmsNormPC pc;
     pc.x_ptr = x_addr;
     pc.w_ptr = w_addr;
@@ -1062,6 +1764,7 @@ void VkQwen4Model::cmd_rms_norm(
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
     vkCmdPushConstants(cmd, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, groups, 1, 1);
+    if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::RMSNorm);
 }
 
 void VkQwen4Model::cmd_hc_read(
@@ -1071,43 +1774,93 @@ void VkQwen4Model::cmd_hc_read(
     const GpuTensor& w_down,
     const GpuTensor& w_up,
     bool has_inject,
-    VkDeviceAddress mixed_out) const {
+    VkDeviceAddress mixed_out,
+    bool skip_rms_norm) const {
     const uint32_t N = cfg_.n_embd;
     const uint32_t HC = cfg_.hc;
     const uint32_t LR = cfg_.hc_lr;
     const uint32_t D = cfg_.hc_dim;
 
-    cmd_rms_norm(cmd, r_addr, w_norm.addr, d_xn_.addr, N, HC, false);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+    if (!skip_rms_norm) {
+        cmd_rms_norm(cmd, r_addr, w_norm.addr, d_xn_.addr, N, HC, false);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
 
-    cmd_gemv(cmd, w_down, D, has_inject ? (LR + HC) : LR, d_xn_.addr, d_hc_down_out_.addr);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+    const uint32_t down_n = has_inject ? (LR + HC) : LR;
+    if (w_down.type == GgmlType::Q8_0 && (D & 31u) == 0u) {
+        const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        HcDownSiluPC pc{};
+        pc.a_ptr = w_down.addr;
+        pc.x_ptr = d_xn_.addr;
+        pc.lo_ptr = d_hc_lo_.addr;
+        pc.raw_ptr = has_inject ? d_hc_down_out_.addr : 0ull;
+        pc.K = D;
+        pc.N = down_n;
+        pc.LR = LR;
+        pc.HC = HC;
+        pc.batch_m = 1u;
+        pc.in_stride = D;
+        pc.lo_stride = LR;
+        pc.raw_stride = down_n;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_down_silu.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_down_silu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, down_n, 1, 1);
+        if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Down);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        cmd_gemv(cmd, w_down, D, down_n, d_xn_.addr, d_hc_down_out_.addr);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
 
-    HcMixGatePC pc0;
-    pc0.a_ptr = d_hc_down_out_.addr;
-    pc0.b_ptr = 0;
-    pc0.out_ptr = d_hc_lo_.addr;
-    pc0.N = LR;
-    pc0.HC = HC;
-    pc0.mode = 0u;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
-    vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc0), &pc0);
-    vkCmdDispatch(cmd, div_ceil(LR, 128u), 1, 1);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+        HcMixGatePC pc0;
+        pc0.a_ptr = d_hc_down_out_.addr;
+        pc0.b_ptr = 0;
+        pc0.out_ptr = d_hc_lo_.addr;
+        pc0.N = LR;
+        pc0.HC = HC;
+        pc0.mode = 0u;
+        const uint32_t pq_hc0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc0), &pc0);
+        vkCmdDispatch(cmd, div_ceil(LR, 128u), 1, 1);
+        if (active_prof_) active_prof_->add(pq_hc0, active_prof_->mark(cmd), DenseProfKind::HC);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
 
-    cmd_gemv(cmd, w_up, LR, D, d_hc_lo_.addr, d_hc_gate_raw_.addr);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+    if (w_up.type == GgmlType::Q8_0 && (LR & 31u) == 0u) {
+        const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        HcUpMixPC pc{};
+        pc.a_ptr = w_up.addr;
+        pc.hc_lo_ptr = d_hc_lo_.addr;
+        pc.xn_ptr = d_xn_.addr;
+        pc.out_ptr = mixed_out;
+        pc.K = LR;
+        pc.N_embd = N;
+        pc.HC = HC;
+        pc.batch_m = 1u;
+        pc.lo_stride = LR;
+        pc.xn_stride = D;
+        pc.out_stride = N;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_up_mix.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_up_mix.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+        if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Up);
+    } else {
+        cmd_gemv(cmd, w_up, LR, D, d_hc_lo_.addr, d_hc_gate_raw_.addr);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
 
-    HcMixGatePC pc1;
-    pc1.a_ptr = d_xn_.addr;
-    pc1.b_ptr = d_hc_gate_raw_.addr;
-    pc1.out_ptr = mixed_out;
-    pc1.N = N;
-    pc1.HC = HC;
-    pc1.mode = 1u;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
-    vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
-    vkCmdDispatch(cmd, div_ceil(N, 128u), 1, 1);
+        HcMixGatePC pc1;
+        pc1.a_ptr = d_xn_.addr;
+        pc1.b_ptr = d_hc_gate_raw_.addr;
+        pc1.out_ptr = mixed_out;
+        pc1.N = N;
+        pc1.HC = HC;
+        pc1.mode = 1u;
+        const uint32_t pq_hc1 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+        vkCmdDispatch(cmd, div_ceil(N, 128u), 1, 1);
+        if (active_prof_) active_prof_->add(pq_hc1, active_prof_->mark(cmd), DenseProfKind::HC);
+    }
 }
 
 void VkQwen4Model::cmd_hc_write(
@@ -1115,6 +1868,7 @@ void VkQwen4Model::cmd_hc_write(
     VkDeviceAddress r_addr,
     VkDeviceAddress block_out,
     VkDeviceAddress inject_addr) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     HcWritePC pc;
     pc.r_ptr = r_addr;
     pc.block_out_ptr = block_out;
@@ -1123,10 +1877,37 @@ void VkQwen4Model::cmd_hc_write(
     pc.HC = cfg_.hc;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write.pipeline);
     vkCmdPushConstants(cmd, pipes_.hc_write.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(cmd, div_ceil(cfg_.n_embd, 128u), 1, 1);
+    vkCmdDispatch(cmd, ((cfg_.n_embd & 3u) == 0u) ? div_ceil(cfg_.n_embd, 512u) : div_ceil(cfg_.n_embd, 128u), 1, 1);
+    if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC);
+}
+
+void VkQwen4Model::cmd_hc_write_rms_norm(
+    VkCommandBuffer cmd,
+    VkDeviceAddress r_addr,
+    VkDeviceAddress block_out,
+    VkDeviceAddress inject_addr,
+    VkDeviceAddress w_norm_addr,
+    VkDeviceAddress y_addr,
+    uint32_t inject_stride) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+    HcWriteRmsNormPC pc{};
+    pc.r_ptr         = r_addr;
+    pc.block_out_ptr = block_out;
+    pc.inject_ptr    = inject_addr;
+    pc.w_ptr         = w_norm_addr;
+    pc.y_ptr         = y_addr;
+    pc.cols          = cfg_.n_embd;
+    pc.groups        = cfg_.hc;
+    pc.eps           = cfg_.rms_eps;
+    pc.inject_stride = inject_stride;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write_rms_norm.pipeline);
+    vkCmdPushConstants(cmd, pipes_.hc_write_rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, cfg_.hc, 1, 1);
+    if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_WriteRN);
 }
 
 void VkQwen4Model::cmd_split_moe_merge(VkCommandBuffer cmd, bool has_gpu, bool has_cpu) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     SiluMulPC pc;
     pc.a_ptr = d_gpu_moe_sum_.addr;
     pc.b_ptr = rb_routed_sum_.addr;
@@ -1138,6 +1919,7 @@ void VkQwen4Model::cmd_split_moe_merge(VkCommandBuffer cmd, bool has_gpu, bool h
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
     vkCmdPushConstants(cmd, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, div_ceil(cfg_.n_embd, 128u), 1, 1);
+    if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::RouterSiLU);
 }
 
 void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
@@ -1222,10 +2004,40 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
                                     const VkLayerState& st, int64_t pos) {
     const uint32_t N = cfg_.n_embd;
         cmd_gemv(cmd, lw.attn_q, N, cfg_.n_head * 2u * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_q_full_.addr);
-        cmd_gemv(cmd, lw.attn_k, N, cfg_.n_head_kv * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_k_cur_.addr);
-        cmd_gemv(cmd, lw.attn_v, N, cfg_.n_head_kv * cfg_.v_head_dim, d_mixed_dev_.addr, d_qsa_v_cur_.addr);
-        cmd_gemv(cmd, lw.indexer_q_proj, N, cfg_.idx_n_head * cfg_.idx_dim, d_mixed_dev_.addr, d_idx_q_raw_.addr);
-        cmd_gemv(cmd, lw.indexer_k_proj, N, cfg_.idx_dim, d_mixed_dev_.addr, d_idx_k_raw_.addr);
+        if (lw.attn_k.type == GgmlType::BF16 && lw.attn_v.type == GgmlType::BF16 &&
+            lw.indexer_q_proj.type == GgmlType::BF16 && lw.indexer_k_proj.type == GgmlType::BF16) {
+            const uint32_t n0 = cfg_.n_head_kv * cfg_.head_dim;
+            const uint32_t n1 = cfg_.n_head_kv * cfg_.v_head_dim;
+            const uint32_t n2 = cfg_.idx_n_head * cfg_.idx_dim;
+            const uint32_t n3 = cfg_.idx_dim;
+            const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+            Bf16GemvPack4PC bpc{};
+            bpc.a0_ptr = lw.attn_k.addr;
+            bpc.a1_ptr = lw.attn_v.addr;
+            bpc.a2_ptr = lw.indexer_q_proj.addr;
+            bpc.a3_ptr = lw.indexer_k_proj.addr;
+            bpc.y0_ptr = d_qsa_k_cur_.addr;
+            bpc.y1_ptr = d_qsa_v_cur_.addr;
+            bpc.y2_ptr = d_idx_q_raw_.addr;
+            bpc.y3_ptr = d_idx_k_raw_.addr;
+            bpc.x_ptr  = d_mixed_dev_.addr;
+            bpc.K = N;
+            bpc.N0 = n0;
+            bpc.N1 = n1;
+            bpc.N2 = n2;
+            bpc.N3 = n3;
+            bpc.batch_m = 1u;
+            bpc.in_stride = N;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.bf16_gemv_pack4.pipeline);
+            vkCmdPushConstants(cmd, pipes_.bf16_gemv_pack4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
+            vkCmdDispatch(cmd, div_ceil(n0 + n1 + n2 + n3, 4u), 1, 1);
+            if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::BF16);
+        } else {
+            cmd_gemv(cmd, lw.attn_k, N, cfg_.n_head_kv * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_k_cur_.addr);
+            cmd_gemv(cmd, lw.attn_v, N, cfg_.n_head_kv * cfg_.v_head_dim, d_mixed_dev_.addr, d_qsa_v_cur_.addr);
+            cmd_gemv(cmd, lw.indexer_q_proj, N, cfg_.idx_n_head * cfg_.idx_dim, d_mixed_dev_.addr, d_idx_q_raw_.addr);
+            cmd_gemv(cmd, lw.indexer_k_proj, N, cfg_.idx_dim, d_mixed_dev_.addr, d_idx_k_raw_.addr);
+        }
         ctx_->cmd_barrier_compute_to_compute(cmd);
 
         QsaDecodePC qp{};
@@ -1243,6 +2055,7 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         qp.mode              = 0u;
         qp.eps               = cfg_.rms_eps;
         qp.use_sparse        = 0u;
+        const uint32_t pq_qsa0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
         vkCmdDispatch(cmd, cfg_.n_head + cfg_.n_head_kv, 1, 1);
@@ -1288,6 +2101,7 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
         vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+        if (active_prof_) active_prof_->add(pq_qsa0, active_prof_->mark(cmd), DenseProfKind::QSA);
         ctx_->cmd_barrier_compute_to_compute(cmd);
 
         cmd_gemv(cmd, lw.attn_output, cfg_.n_head * cfg_.v_head_dim, N, d_qsa_attn_out_.addr, d_block_out_.addr);
@@ -1401,55 +2215,24 @@ void VkQwen4Model::forward_token(
     uint64_t pending_transfer_wait = 0;
     uint64_t active_cmd_b_val = 0;
 
-    for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+    const bool emit_ts = (profile_timestamps_ || trace);
+    DenseProfiler prof{};
+    if (trace) {
+        prof.tpool = &tpool;
+        prof.spans.reserve(1024);
+        active_prof_ = &prof;
+    }
+
+    auto record_layer_trunk = [&](uint32_t l, const SoftmaxTopK8PC& stpc, bool skip_first_rms_norm) {
         const VkLayerWeights& lw = layers_[l];
         const VkLayerState& st = states_[l];
-
-        vk_check(vkResetCommandBuffer(cmd_a, 0), "vkResetCommandBuffer(batch_a)");
-        VkCommandBufferBeginInfo cbbi{};
-        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(batch_a)");
-
-        if (l == 0) {
-            tpool.reset(cmd_a, 0, 176);
-        }
-
-        if (pending_gpu_moe) {
-            const uint32_t mq0 = q_cur++;
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq0);
-            record_iq_moe(cmd_a, pending_moe_layer, d_moe_table_.addr, pending_moe_plan.hit_count);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-            const uint32_t mq1 = q_cur++;
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
-            q_spans[n_spans++] = {mq0, mq1, true};
-        }
-
-        const uint32_t dq0 = q_cur++;
-        tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq0);
-
-        if (l == 0) {
-            VkBufferCopy copy_r{};
-            copy_r.srcOffset = rb_init_R_.buffer_offset;
-            copy_r.dstOffset = d_R_.buffer_offset;
-            copy_r.size = static_cast<uint64_t>(D) * sizeof(float);
-            vkCmdCopyBuffer(cmd_a, rb_init_R_.buffer, d_R_.buffer, 1, &copy_r);
-            ctx_->cmd_barrier_transfer_to_compute(cmd_a);
-        } else {
-            if (!pending_gpu_moe) {
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
-            }
-            cmd_split_moe_merge(cmd_a, prev_has_gpu, prev_has_cpu);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-            cmd_hc_write(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-        }
 
         if (lw.has_ple) {
             cmd_gemv(cmd_a, lw.ple_key, N, D, rb_ple_emb_.addr, d_ple_key_raw_.addr);
             cmd_gemv(cmd_a, lw.ple_value, N, N, rb_ple_emb_.addr, d_ple_value_.addr);
-            cmd_rms_norm(cmd_a, d_R_.addr, lw.ple_norm_query.addr, d_ple_query_.addr, N, HC, false);
+            if (!skip_first_rms_norm) {
+                cmd_rms_norm(cmd_a, d_R_.addr, lw.ple_norm_query.addr, d_ple_query_.addr, N, HC, false);
+            }
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
             cmd_rms_norm(cmd_a, d_ple_key_raw_.addr, lw.ple_norm_key.addr, d_ple_key_.addr, N, HC, false);
@@ -1486,7 +2269,8 @@ void VkQwen4Model::forward_token(
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
         }
 
-        cmd_hc_read(cmd_a, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, d_mixed_dev_.addr);
+        cmd_hc_read(cmd_a, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, true, d_mixed_dev_.addr,
+                    lw.has_ple ? false : skip_first_rms_norm);
         ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
         if (lw.is_recurrent) {
@@ -1509,14 +2293,18 @@ void VkQwen4Model::forward_token(
             gp.y_out_ptr       = d_gdn_y_.addr;
             gp.mode            = 0u;
             gp.eps             = cfg_.rms_eps;
+            const uint32_t pq_gdn0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
             vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.gdn_step.pipeline);
             vkCmdPushConstants(cmd_a, pipes_.gdn_step.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
             vkCmdDispatch(cmd_a, cfg_.ssm_conv_channels / 128u, 1, 1);
+            if (active_prof_) active_prof_->add(pq_gdn0, active_prof_->mark(cmd_a), DenseProfKind::GDN);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
+            const uint32_t pq_gdn1 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
             gp.mode = 1u;
             vkCmdPushConstants(cmd_a, pipes_.gdn_step.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
             vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, 1, 1);
+            if (active_prof_) active_prof_->add(pq_gdn1, active_prof_->mark(cmd_a), DenseProfKind::GDN_Scan);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
             cmd_gemv(cmd_a, lw.ssm_out, cfg_.ssm_inner, N, d_gdn_y_.addr, d_block_out_.addr);
@@ -1525,239 +2313,89 @@ void VkQwen4Model::forward_token(
         }
 
         ctx_->cmd_barrier_compute_to_compute(cmd_a);
-        cmd_hc_write(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr);
+        cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr,
+                              lw.hc_ffn_norm.addr, d_xn_.addr, 0u);
         ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
-        cmd_hc_read(cmd_a, d_R_.addr, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, d_mixed_dev_.addr);
+        cmd_hc_read(cmd_a, d_R_.addr, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, true, d_mixed_dev_.addr, true);
         ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
-        cmd_gemv(cmd_a, lw.ffn_gate_inp, N, cfg_.n_expert, d_mixed_dev_.addr, d_router_logits_.addr);
-        cmd_gemv(cmd_a, lw.ffn_gate_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_gate_.addr);
-        cmd_gemv(cmd_a, lw.ffn_up_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_up_.addr);
-        cmd_gemv(cmd_a, lw.ffn_gate_inp_shexp, N, 1u, d_mixed_dev_.addr, d_sh_scalar_logit_.addr);
-        ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-        SoftmaxTopK8PC stpc{};
-        stpc.logits_ptr     = d_router_logits_.addr;
-        stpc.router_out_ptr = hc_router_out_.addr;
-        if (moe_mode_ == MoeExecMode::HybridSplitCache) {
-            stpc.cache_map_ptr  = rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t);
-            stpc.layer_meta_ptr = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
-            stpc.moe_table_ptr  = d_moe_table_.addr;
-            stpc.mixed_hc_ptr   = hc_mixed_.addr;
-            stpc.flags          = 0u;
-        } else if (moe_mode_ == MoeExecMode::CpuAvx2Only) {
-            stpc.cache_map_ptr  = 0;
-            stpc.layer_meta_ptr = 0;
-            stpc.moe_table_ptr  = 0;
-            stpc.mixed_hc_ptr   = hc_mixed_.addr;
-            stpc.flags          = 2u;
+        if (lw.ffn_gate_inp.type == GgmlType::F32 && lw.ffn_gate_inp_shexp.type == GgmlType::F32) {
+            const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            F32GemvPack2PC fpc{};
+            fpc.a0_ptr = lw.ffn_gate_inp.addr;
+            fpc.a1_ptr = lw.ffn_gate_inp_shexp.addr;
+            fpc.y0_ptr = d_router_logits_.addr;
+            fpc.y1_ptr = d_sh_scalar_logit_.addr;
+            fpc.x_ptr  = d_mixed_dev_.addr;
+            fpc.K = N;
+            fpc.N0 = cfg_.n_expert;
+            fpc.N1 = 1u;
+            fpc.batch_m = 1u;
+            fpc.in_stride = N;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.f32_gemv_pack2.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.f32_gemv_pack2.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_expert + 1u, 4u), 1, 1);
+            if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd_a), DenseProfKind::F32);
         } else {
-            stpc.cache_map_ptr  = 0;
-            stpc.layer_meta_ptr = 0;
-            stpc.moe_table_ptr  = 0;
-            stpc.mixed_hc_ptr   = 0;
-            stpc.flags          = 0u;
+            cmd_gemv(cmd_a, lw.ffn_gate_inp, N, cfg_.n_expert, d_mixed_dev_.addr, d_router_logits_.addr);
+            cmd_gemv(cmd_a, lw.ffn_gate_inp_shexp, N, 1u, d_mixed_dev_.addr, d_sh_scalar_logit_.addr);
         }
-        stpc.mixed_dev_ptr = d_mixed_dev_.addr;
-        stpc.n_expert      = cfg_.n_expert;
-        stpc.k_used        = cfg_.n_expert_used;
-        stpc.hidden_n      = N;
+        const bool fused_shexp =
+            (lw.ffn_gate_shexp.type == GgmlType::Q8_0 && lw.ffn_up_shexp.type == GgmlType::Q8_0 && (N & 31u) == 0u);
+        if (fused_shexp) {
+            const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            Q8GateUpSiluPC qpc{};
+            qpc.a_gate_ptr = lw.ffn_gate_shexp.addr;
+            qpc.a_up_ptr   = lw.ffn_up_shexp.addr;
+            qpc.x_ptr      = d_mixed_dev_.addr;
+            qpc.y_ptr      = d_sh_gate_.addr;
+            qpc.K          = N;
+            qpc.N          = cfg_.n_ff_shexp;
+            qpc.batch_m    = 1u;
+            qpc.in_stride  = N;
+            qpc.out_stride = cfg_.n_ff_shexp;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.q8_0_gate_up_silu.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.q8_0_gate_up_silu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 4u), 1, 1);
+            if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd_a), DenseProfKind::Q8_0);
+        } else {
+            cmd_gemv(cmd_a, lw.ffn_gate_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_gate_.addr);
+            cmd_gemv(cmd_a, lw.ffn_up_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_up_.addr);
+        }
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        const uint32_t pq_rs0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
         vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.softmax_topk8.pipeline);
         vkCmdPushConstants(cmd_a, pipes_.softmax_topk8.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stpc), &stpc);
         vkCmdDispatch(cmd_a, 1, 1, 1);
 
-        SiluMulPC sm0{};
-        sm0.a_ptr   = d_sh_gate_.addr;
-        sm0.b_ptr   = d_sh_up_.addr;
-        sm0.c_ptr   = 0;
-        sm0.d_ptr   = 0;
-        sm0.out_ptr = d_sh_gate_.addr;
-        sm0.N       = cfg_.n_ff_shexp;
-        sm0.mode    = 0u;
-        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
-        vkCmdPushConstants(cmd_a, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
-        vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 128u), 1, 1);
-        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+        if (!fused_shexp) {
+            SiluMulPC sm0{};
+            sm0.a_ptr   = d_sh_gate_.addr;
+            sm0.b_ptr   = d_sh_up_.addr;
+            sm0.c_ptr   = 0;
+            sm0.d_ptr   = 0;
+            sm0.out_ptr = d_sh_gate_.addr;
+            sm0.N       = cfg_.n_ff_shexp;
+            sm0.mode    = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
+            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 128u), 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+        }
+        if (active_prof_) active_prof_->add(pq_rs0, active_prof_->mark(cmd_a), DenseProfKind::RouterSiLU);
 
         cmd_gemv(cmd_a, lw.ffn_down_shexp, cfg_.n_ff_shexp, N, d_sh_gate_.addr, d_sh_out_.addr);
-        ctx_->cmd_barrier_compute_to_host(cmd_a);
+    };
 
-        const uint32_t dq1 = q_cur++;
-        tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
-        q_spans[n_spans++] = {dq0, dq1, false};
-
-        vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(batch_a)");
-        const auto tw0 = clk::now();
-        const uint64_t wait_tval = pending_gpu_moe ? pending_transfer_wait : 0ull;
-        const uint64_t done_a = ctx_->submit_compute_async(
-            cmd_a,
-            ctx_->transfer_timeline_sem(),
-            wait_tval,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-        ctx_->wait_compute(done_a);
-        const auto tw1 = clk::now();
-        gpu_wall_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
-
-        if (pending_gpu_moe) {
-            expert_cache_->mark_hits_compute_fence(pending_moe_layer, pending_moe_plan, done_a);
-            pending_gpu_moe = false;
-            pending_transfer_wait = 0;
-        }
-        if (active_cmd_b_val > 0) {
-            ctx_->wait_compute(active_cmd_b_val);
-            active_cmd_b_val = 0;
-        }
-
-        // Read RouterReadback from HostCached RAM
-        RouterReadback rb{};
-        std::memcpy(&rb, hc_router_out_.mapped, sizeof(rb));
-
-        // Plan GPU hits vs CPU misses according to active MoeExecMode
-        ExpertLookupPlan plan{};
-        if (moe_mode_ == MoeExecMode::ForceGpuStream) {
-            plan = expert_cache_->stream_all_to_scratch_async(
-                l, *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps,
-                rb.top_ids, rb.top_weights, last_scratch_compute_val_);
-        } else if (moe_mode_ == MoeExecMode::CpuAvx2Only) {
-            plan.miss_count = cfg_.n_expert_used;
-            for (uint32_t k = 0; k < cfg_.n_expert_used; ++k) {
-                plan.misses[k] = {rb.top_ids[k], rb.top_weights[k], -1};
-            }
-        } else {
-            plan = expert_cache_->lookup_and_plan(l, rb.top_ids, rb.top_weights, true);
-            if (plan.hit_count != rb.hit_count || plan.miss_count != rb.miss_count) {
-                throw std::runtime_error("VkQwen4Model: GPU cache map mismatch on layer " + std::to_string(l));
-            }
-        }
-
-        tok_hits += plan.hit_count;
-        tok_misses += plan.miss_count;
-        for (uint32_t m = 0; m < plan.miss_count; ++m) {
-            if (plan.misses[m].promo_slot >= 0) ++tok_promos;
-        }
-
-        if (moe_mode_ == MoeExecMode::HybridSplitCache && plan.miss_count == 0) {
-            // Defer zero-miss GPU MoE to fuse into the start of Layer l+1 cmd_a (or final batch)
-            pending_gpu_moe = true;
-            pending_moe_layer = l;
-            pending_moe_plan = plan;
-            pending_transfer_wait = plan.max_ready_transfer_val;
-            prev_has_gpu = true;
-            prev_has_cpu = false;
-        } else {
-            if (plan.hit_count > 0) {
-                VkDeviceAddress table_addr = d_moe_table_.addr;
-                if (moe_mode_ == MoeExecMode::ForceGpuStream) {
-                    GpuMoeTable tbl{};
-                    tbl.count = plan.hit_count;
-                    for (uint32_t h = 0; h < plan.hit_count; ++h) {
-                        tbl.gate_ptrs[h] = plan.hits[h].gate_addr;
-                        tbl.up_ptrs[h]   = plan.hits[h].up_addr;
-                        tbl.down_ptrs[h] = plan.hits[h].down_addr;
-                        tbl.weights[h]   = plan.hits[h].weight;
-                    }
-                    std::memcpy(rb_moe_table_.mapped, &tbl, sizeof(tbl));
-                    table_addr = rb_moe_table_.addr;
-                }
-
-                vk_check(vkResetCommandBuffer(cmd_b, 0), "vkResetCommandBuffer(batch_b)");
-                VkCommandBufferBeginInfo cbbi_b{};
-                cbbi_b.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                cbbi_b.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vk_check(vkBeginCommandBuffer(cmd_b, &cbbi_b), "vkBeginCommandBuffer(batch_b)");
-
-                const uint32_t mq0 = q_cur++;
-                tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq0);
-                record_iq_moe(cmd_b, l, table_addr, plan.hit_count);
-                ctx_->cmd_barrier_compute_to_compute(cmd_b);
-                const uint32_t mq1 = q_cur++;
-                tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
-                q_spans[n_spans++] = {mq0, mq1, true};
-
-                vk_check(vkEndCommandBuffer(cmd_b), "vkEndCommandBuffer(batch_b)");
-
-                const uint64_t done_b = ctx_->submit_compute_async(
-                    cmd_b,
-                    ctx_->transfer_timeline_sem(),
-                    plan.max_ready_transfer_val,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-                active_cmd_b_val = done_b;
-
-                if (moe_mode_ == MoeExecMode::ForceGpuStream) {
-                    last_scratch_compute_val_ = done_b;
-                } else {
-                    expert_cache_->mark_hits_compute_fence(l, plan, done_b);
-                }
-            }
-
-            if (plan.miss_count > 0) {
-                const auto tm0 = clk::now();
-                uint32_t miss_ids[8] = {};
-                float miss_weights[8] = {};
-                for (uint32_t m = 0; m < plan.miss_count; ++m) {
-                    miss_ids[m] = plan.misses[m].expert_id;
-                    miss_weights[m] = plan.misses[m].weight;
-                }
-                cpu_pool_->run_experts(
-                    *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps,
-                    miss_ids, miss_weights, plan.miss_count,
-                    static_cast<const float*>(hc_mixed_.mapped),
-                    h_routed_sum_.data());
-                std::memcpy(rb_routed_sum_.mapped, h_routed_sum_.data(), N * sizeof(float));
-                const auto tm1 = clk::now();
-                cpu_moe_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
-            }
-
-            if (moe_mode_ == MoeExecMode::HybridSplitCache) {
-                expert_cache_->promote_planned_async(
-                    l, plan, *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps);
-            }
-
-            prev_has_gpu = (plan.hit_count > 0);
-            prev_has_cpu = (plan.miss_count > 0);
-        }
-
-        if (trace && (l == 0 || l == 1 || l == 3 || l == cfg_.n_trunk_layers - 1)) {
-            std::printf("[vk-trace pos=%u L=%u (%s)] hits=%u misses=%u top0=%u(%.4f)\n",
-                        pos_, l, lw.is_recurrent ? "GDN" : "QSA",
-                        plan.hit_count, plan.miss_count, rb.top_ids[0], rb.top_weights[0]);
-        }
-    }
-
-    // Final batch: optional Layer 39 zero-miss MoE + post-MoE merge + optional output_hc + output.weight
-    vk_check(vkResetCommandBuffer(cmd_a, 0), "vkResetCommandBuffer(final_batch)");
-    {
-        VkCommandBufferBeginInfo cbbi{};
-        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(final_batch)");
-
-        if (pending_gpu_moe) {
-            const uint32_t mq0 = q_cur++;
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq0);
-            record_iq_moe(cmd_a, pending_moe_layer, d_moe_table_.addr, pending_moe_plan.hit_count);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-            const uint32_t mq1 = q_cur++;
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
-            q_spans[n_spans++] = {mq0, mq1, true};
-        }
-
-        const uint32_t dq0 = q_cur++;
-        tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq0);
-
-        if (!pending_gpu_moe) {
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-        }
-        cmd_split_moe_merge(cmd_a, prev_has_gpu, prev_has_cpu);
-        ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-        cmd_hc_write(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr);
-
+    auto record_final_head = [&](bool flush_compute_with_logits) {
         if (compute_logits && logits_out != nullptr) {
+            cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr,
+                                  output_hc_norm_.addr, d_xn_.addr, 0u);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
             cmd_hc_read(cmd_a, d_R_.addr, output_hc_norm_, output_hc_down_, output_hc_up_,
-                        false, d_final_hidden_.addr);
+                        false, d_final_hidden_.addr, true);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
             cmd_gemv(cmd_a, output_, N, cfg_.vocab_size, d_final_hidden_.addr, d_logits_.addr);
             {
@@ -1781,35 +2419,450 @@ void VkQwen4Model::forward_token(
                 vkCmdCopyBuffer(cmd_a, d_logits_.buffer, hc_logits_.buffer, 1, &copy_lg);
             }
             ctx_->cmd_barrier_transfer_to_host(cmd_a);
+            if (flush_compute_with_logits) {
+                ctx_->cmd_barrier_compute_to_host(cmd_a);
+            }
         } else {
+            cmd_hc_write(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr);
             ctx_->cmd_barrier_compute_to_host(cmd_a);
         }
+    };
 
-        const uint32_t dq1 = q_cur++;
-        tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
-        q_spans[n_spans++] = {dq0, dq1, false};
+    const bool use_single_cb = (moe_mode_ == MoeExecMode::HybridSplitCache) && expert_cache_->has_host_bda();
+    if (use_single_cb) {
+        const uint64_t pub_val = expert_cache_->publish_completed_transfers();
+        vk_check(vkResetCommandBuffer(cmd_a, 0), "vkResetCommandBuffer(single_cb)");
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(single_cb)");
 
-        vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(final_batch)");
-    }
+        if (emit_ts) {
+            tpool.reset(cmd_a, 0, trace ? 2048u : 88u);
 
-    {
+            uint32_t prev_q = q_cur++;
+            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prev_q);
+
+            for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+                const uint32_t l_slots = expert_cache_->layer_slots(l);
+                if (l == 0) {
+                    VkBufferCopy copy_r{};
+                    copy_r.srcOffset = rb_init_R_.buffer_offset;
+                    copy_r.dstOffset = d_R_.buffer_offset;
+                    copy_r.size = static_cast<uint64_t>(D) * sizeof(float);
+                    vkCmdCopyBuffer(cmd_a, rb_init_R_.buffer, d_R_.buffer, 1, &copy_r);
+                    ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+                } else {
+                    cmd_split_moe_merge(cmd_a, true, false);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    const VkDeviceAddress next_norm =
+                        layers_[l].has_ple ? layers_[l].ple_norm_query.addr : layers_[l].hc_attn_norm.addr;
+                    const VkDeviceAddress next_y =
+                        layers_[l].has_ple ? d_ple_query_.addr : d_xn_.addr;
+                    cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr, next_norm, next_y, 0u);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                }
+
+                const VkDeviceAddress tbl_addr = d_moe_table_.addr + static_cast<uint64_t>(l) * sizeof(GpuMoeTable);
+                SoftmaxTopK8PC stpc{};
+                stpc.logits_ptr     = d_router_logits_.addr;
+                stpc.router_out_ptr = 0;
+                stpc.cache_map_ptr  = (l_slots > 0)
+                                          ? (rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t))
+                                          : 0ull;
+                stpc.layer_meta_ptr = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
+                stpc.moe_table_ptr  = tbl_addr;
+                stpc.mixed_dev_ptr  = d_mixed_dev_.addr;
+                stpc.mixed_hc_ptr   = 0;
+                stpc.slot_bda_ptr   = (l_slots > 0) ? rb_slot_bda_table_.addr : 0ull;
+                stpc.host_bda_ptr   = d_host_expert_bda_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(HostExpertBda);
+                stpc.chosen_out_ptr = hc_chosen_experts_.addr + static_cast<uint64_t>(l) * 8ull * sizeof(uint32_t);
+                stpc.n_expert       = cfg_.n_expert;
+                stpc.k_used         = cfg_.n_expert_used;
+                stpc.hidden_n       = N;
+                stpc.flags          = 4u;
+                stpc.slot_base_idx  = expert_cache_->layer_slot_base(l);
+
+                record_layer_trunk(l, stpc, l > 0u);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+                const uint32_t dq1 = q_cur++;
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
+                q_spans[n_spans++] = {prev_q, dq1, false};
+
+                record_iq_moe(cmd_a, l, tbl_addr, cfg_.n_expert_used);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                const uint32_t mq1 = q_cur++;
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
+                q_spans[n_spans++] = {dq1, mq1, true};
+                prev_q = mq1;
+            }
+
+            cmd_split_moe_merge(cmd_a, true, false);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            record_final_head(true);
+
+            const uint32_t dq1 = q_cur++;
+            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
+            q_spans[n_spans++] = {prev_q, dq1, false};
+        } else {
+            for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+                const uint32_t l_slots = expert_cache_->layer_slots(l);
+                if (l == 0) {
+                    VkBufferCopy copy_r{};
+                    copy_r.srcOffset = rb_init_R_.buffer_offset;
+                    copy_r.dstOffset = d_R_.buffer_offset;
+                    copy_r.size = static_cast<uint64_t>(D) * sizeof(float);
+                    vkCmdCopyBuffer(cmd_a, rb_init_R_.buffer, d_R_.buffer, 1, &copy_r);
+                    ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+                } else {
+                    cmd_split_moe_merge(cmd_a, true, false);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    const VkDeviceAddress next_norm =
+                        layers_[l].has_ple ? layers_[l].ple_norm_query.addr : layers_[l].hc_attn_norm.addr;
+                    const VkDeviceAddress next_y =
+                        layers_[l].has_ple ? d_ple_query_.addr : d_xn_.addr;
+                    cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr, next_norm, next_y, 0u);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                }
+
+                const VkDeviceAddress tbl_addr = d_moe_table_.addr + static_cast<uint64_t>(l) * sizeof(GpuMoeTable);
+                SoftmaxTopK8PC stpc{};
+                stpc.logits_ptr     = d_router_logits_.addr;
+                stpc.router_out_ptr = 0;
+                stpc.cache_map_ptr  = (l_slots > 0)
+                                          ? (rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t))
+                                          : 0ull;
+                stpc.layer_meta_ptr = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
+                stpc.moe_table_ptr  = tbl_addr;
+                stpc.mixed_dev_ptr  = d_mixed_dev_.addr;
+                stpc.mixed_hc_ptr   = 0;
+                stpc.slot_bda_ptr   = (l_slots > 0) ? rb_slot_bda_table_.addr : 0ull;
+                stpc.host_bda_ptr   = d_host_expert_bda_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(HostExpertBda);
+                stpc.chosen_out_ptr = hc_chosen_experts_.addr + static_cast<uint64_t>(l) * 8ull * sizeof(uint32_t);
+                stpc.n_expert       = cfg_.n_expert;
+                stpc.k_used         = cfg_.n_expert_used;
+                stpc.hidden_n       = N;
+                stpc.flags          = 4u;
+                stpc.slot_base_idx  = expert_cache_->layer_slot_base(l);
+
+                record_layer_trunk(l, stpc, l > 0u);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                record_iq_moe(cmd_a, l, tbl_addr, cfg_.n_expert_used);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            }
+
+            cmd_split_moe_merge(cmd_a, true, false);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            record_final_head(true);
+        }
+
+        vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(single_cb)");
+
         const auto tw0 = clk::now();
-        const uint64_t wait_tval = pending_gpu_moe ? pending_transfer_wait : 0ull;
         const uint64_t done_a = ctx_->submit_compute_async(
             cmd_a,
-            ctx_->transfer_timeline_sem(),
-            wait_tval,
+            (pub_val > 0) ? ctx_->transfer_timeline_sem() : VK_NULL_HANDLE,
+            pub_val,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         ctx_->wait_compute(done_a);
         const auto tw1 = clk::now();
         gpu_wall_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
-        if (pending_gpu_moe) {
-            expert_cache_->mark_hits_compute_fence(pending_moe_layer, pending_moe_plan, done_a);
+        const auto* chosen_ptr = static_cast<const uint32_t*>(hc_chosen_experts_.mapped);
+        const TokenExpertStats es = expert_cache_->record_token_batch_and_promote(
+            chosen_ptr, cfg_.n_trunk_layers, done_a,
+            expert_gate_views_, expert_up_views_, expert_down_views_);
+        tok_hits   = es.hits;
+        tok_misses = es.misses;
+        tok_promos = es.promotions;
+        if (trace) {
+            std::printf("[vk-trace pos=%u single-cb] hits=%u misses=%u promos=%u l0_top0=%u\n",
+                        pos_, tok_hits, tok_misses, tok_promos, chosen_ptr[0]);
         }
-        if (active_cmd_b_val > 0) {
-            ctx_->wait_compute(active_cmd_b_val);
-            active_cmd_b_val = 0;
+    } else {
+        for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+            const VkLayerWeights& lw = layers_[l];
+
+            vk_check(vkResetCommandBuffer(cmd_a, 0), "vkResetCommandBuffer(batch_a)");
+            VkCommandBufferBeginInfo cbbi{};
+            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(batch_a)");
+
+            if (emit_ts && l == 0) {
+                tpool.reset(cmd_a, 0, trace ? 2048u : 176u);
+            }
+
+            if (pending_gpu_moe) {
+                const uint32_t mq0 = emit_ts ? q_cur++ : 0u;
+                if (emit_ts) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq0);
+                record_iq_moe(cmd_a, pending_moe_layer, d_moe_table_.addr, pending_moe_plan.hit_count);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (emit_ts) {
+                    const uint32_t mq1 = q_cur++;
+                    tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
+                    q_spans[n_spans++] = {mq0, mq1, true};
+                }
+            }
+
+            const uint32_t dq0 = emit_ts ? q_cur++ : 0u;
+            if (emit_ts) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq0);
+
+            if (l == 0) {
+                VkBufferCopy copy_r{};
+                copy_r.srcOffset = rb_init_R_.buffer_offset;
+                copy_r.dstOffset = d_R_.buffer_offset;
+                copy_r.size = static_cast<uint64_t>(D) * sizeof(float);
+                vkCmdCopyBuffer(cmd_a, rb_init_R_.buffer, d_R_.buffer, 1, &copy_r);
+                ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+            } else {
+                if (!pending_gpu_moe) {
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                }
+                cmd_split_moe_merge(cmd_a, prev_has_gpu, prev_has_cpu);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+                const VkDeviceAddress next_norm =
+                    lw.has_ple ? lw.ple_norm_query.addr : lw.hc_attn_norm.addr;
+                const VkDeviceAddress next_y =
+                    lw.has_ple ? d_ple_query_.addr : d_xn_.addr;
+                cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr, next_norm, next_y, 0u);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            }
+
+            SoftmaxTopK8PC stpc{};
+            stpc.logits_ptr     = d_router_logits_.addr;
+            stpc.router_out_ptr = hc_router_out_.addr;
+            if (moe_mode_ == MoeExecMode::HybridSplitCache) {
+                stpc.cache_map_ptr  = rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t);
+                stpc.layer_meta_ptr = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
+                stpc.moe_table_ptr  = d_moe_table_.addr;
+                stpc.mixed_hc_ptr   = hc_mixed_.addr;
+                stpc.flags          = 0u;
+            } else if (moe_mode_ == MoeExecMode::CpuAvx2Only) {
+                stpc.cache_map_ptr  = 0;
+                stpc.layer_meta_ptr = 0;
+                stpc.moe_table_ptr  = 0;
+                stpc.mixed_hc_ptr   = hc_mixed_.addr;
+                stpc.flags          = 2u;
+            } else {
+                stpc.cache_map_ptr  = 0;
+                stpc.layer_meta_ptr = 0;
+                stpc.moe_table_ptr  = 0;
+                stpc.mixed_hc_ptr   = 0;
+                stpc.flags          = 0u;
+            }
+            stpc.mixed_dev_ptr = d_mixed_dev_.addr;
+            stpc.n_expert      = cfg_.n_expert;
+            stpc.k_used        = cfg_.n_expert_used;
+            stpc.hidden_n      = N;
+
+            record_layer_trunk(l, stpc, l > 0u);
+            ctx_->cmd_barrier_compute_to_host(cmd_a);
+
+            if (emit_ts) {
+                const uint32_t dq1 = q_cur++;
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
+                q_spans[n_spans++] = {dq0, dq1, false};
+            }
+
+            vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(batch_a)");
+            const auto tw0 = clk::now();
+            const uint64_t wait_tval = pending_gpu_moe ? pending_transfer_wait : 0ull;
+            const uint64_t done_a = ctx_->submit_compute_async(
+                cmd_a,
+                ctx_->transfer_timeline_sem(),
+                wait_tval,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            ctx_->wait_compute(done_a);
+            const auto tw1 = clk::now();
+            gpu_wall_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+
+            if (pending_gpu_moe) {
+                expert_cache_->mark_hits_compute_fence(pending_moe_layer, pending_moe_plan, done_a);
+                pending_gpu_moe = false;
+                pending_transfer_wait = 0;
+            }
+            if (active_cmd_b_val > 0) {
+                ctx_->wait_compute(active_cmd_b_val);
+                active_cmd_b_val = 0;
+            }
+
+            RouterReadback rb{};
+            std::memcpy(&rb, hc_router_out_.mapped, sizeof(rb));
+
+            ExpertLookupPlan plan{};
+            if (moe_mode_ == MoeExecMode::ForceGpuStream) {
+                plan = expert_cache_->stream_all_to_scratch_async(
+                    l, *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps,
+                    rb.top_ids, rb.top_weights, last_scratch_compute_val_);
+            } else if (moe_mode_ == MoeExecMode::CpuAvx2Only) {
+                plan.miss_count = cfg_.n_expert_used;
+                for (uint32_t k = 0; k < cfg_.n_expert_used; ++k) {
+                    plan.misses[k] = {rb.top_ids[k], rb.top_weights[k], -1};
+                }
+            } else {
+                plan = expert_cache_->lookup_and_plan(l, rb.top_ids, rb.top_weights, true);
+                if (plan.hit_count != rb.hit_count || plan.miss_count != rb.miss_count) {
+                    throw std::runtime_error("VkQwen4Model: GPU cache map mismatch on layer " + std::to_string(l));
+                }
+            }
+
+            tok_hits += plan.hit_count;
+            tok_misses += plan.miss_count;
+            for (uint32_t m = 0; m < plan.miss_count; ++m) {
+                if (plan.misses[m].promo_slot >= 0) ++tok_promos;
+            }
+
+            if (moe_mode_ == MoeExecMode::HybridSplitCache && plan.miss_count == 0) {
+                pending_gpu_moe = true;
+                pending_moe_layer = l;
+                pending_moe_plan = plan;
+                pending_transfer_wait = plan.max_ready_transfer_val;
+                prev_has_gpu = true;
+                prev_has_cpu = false;
+            } else {
+                if (plan.hit_count > 0) {
+                    VkDeviceAddress table_addr = d_moe_table_.addr;
+                    if (moe_mode_ == MoeExecMode::ForceGpuStream) {
+                        GpuMoeTable tbl{};
+                        tbl.count = plan.hit_count;
+                        for (uint32_t h = 0; h < plan.hit_count; ++h) {
+                            tbl.gate_ptrs[h] = plan.hits[h].gate_addr;
+                            tbl.up_ptrs[h]   = plan.hits[h].up_addr;
+                            tbl.down_ptrs[h] = plan.hits[h].down_addr;
+                            tbl.weights[h]   = plan.hits[h].weight;
+                        }
+                        std::memcpy(rb_moe_table_.mapped, &tbl, sizeof(tbl));
+                        table_addr = rb_moe_table_.addr;
+                    }
+
+                    vk_check(vkResetCommandBuffer(cmd_b, 0), "vkResetCommandBuffer(batch_b)");
+                    VkCommandBufferBeginInfo cbbi_b{};
+                    cbbi_b.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    cbbi_b.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    vk_check(vkBeginCommandBuffer(cmd_b, &cbbi_b), "vkBeginCommandBuffer(batch_b)");
+
+                    const uint32_t mq0 = emit_ts ? q_cur++ : 0u;
+                    if (emit_ts) tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq0);
+                    record_iq_moe(cmd_b, l, table_addr, plan.hit_count);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_b);
+                    if (emit_ts) {
+                        const uint32_t mq1 = q_cur++;
+                        tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
+                        q_spans[n_spans++] = {mq0, mq1, true};
+                    }
+
+                    vk_check(vkEndCommandBuffer(cmd_b), "vkEndCommandBuffer(batch_b)");
+
+                    const uint64_t done_b = ctx_->submit_compute_async(
+                        cmd_b,
+                        ctx_->transfer_timeline_sem(),
+                        plan.max_ready_transfer_val,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+                    active_cmd_b_val = done_b;
+
+                    if (moe_mode_ == MoeExecMode::ForceGpuStream) {
+                        last_scratch_compute_val_ = done_b;
+                    } else {
+                        expert_cache_->mark_hits_compute_fence(l, plan, done_b);
+                    }
+                }
+
+                if (plan.miss_count > 0) {
+                    const auto tm0 = clk::now();
+                    uint32_t miss_ids[8] = {};
+                    float miss_weights[8] = {};
+                    for (uint32_t m = 0; m < plan.miss_count; ++m) {
+                        miss_ids[m] = plan.misses[m].expert_id;
+                        miss_weights[m] = plan.misses[m].weight;
+                    }
+                    cpu_pool_->run_experts(
+                        *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps,
+                        miss_ids, miss_weights, plan.miss_count,
+                        static_cast<const float*>(hc_mixed_.mapped),
+                        h_routed_sum_.data());
+                    std::memcpy(rb_routed_sum_.mapped, h_routed_sum_.data(), N * sizeof(float));
+                    const auto tm1 = clk::now();
+                    cpu_moe_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+                }
+
+                if (moe_mode_ == MoeExecMode::HybridSplitCache) {
+                    expert_cache_->promote_planned_async(
+                        l, plan, *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps);
+                }
+
+                prev_has_gpu = (plan.hit_count > 0);
+                prev_has_cpu = (plan.miss_count > 0);
+            }
+
+            if (trace && (l == 0 || l == 1 || l == 3 || l == cfg_.n_trunk_layers - 1)) {
+                std::printf("[vk-trace pos=%u L=%u (%s)] hits=%u misses=%u top0=%u(%.4f)\n",
+                            pos_, l, lw.is_recurrent ? "GDN" : "QSA",
+                            plan.hit_count, plan.miss_count, rb.top_ids[0], rb.top_weights[0]);
+            }
+        }
+
+        // Final batch: optional Layer 39 zero-miss MoE + post-MoE merge + optional output_hc + output.weight
+        vk_check(vkResetCommandBuffer(cmd_a, 0), "vkResetCommandBuffer(final_batch)");
+        {
+            VkCommandBufferBeginInfo cbbi{};
+            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(final_batch)");
+
+            if (pending_gpu_moe) {
+                const uint32_t mq0 = emit_ts ? q_cur++ : 0u;
+                if (emit_ts) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq0);
+                record_iq_moe(cmd_a, pending_moe_layer, d_moe_table_.addr, pending_moe_plan.hit_count);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (emit_ts) {
+                    const uint32_t mq1 = q_cur++;
+                    tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
+                    q_spans[n_spans++] = {mq0, mq1, true};
+                }
+            }
+
+            const uint32_t dq0 = emit_ts ? q_cur++ : 0u;
+            if (emit_ts) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq0);
+
+            if (!pending_gpu_moe) {
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            }
+            cmd_split_moe_merge(cmd_a, prev_has_gpu, prev_has_cpu);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            record_final_head(false);
+
+            if (emit_ts) {
+                const uint32_t dq1 = q_cur++;
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
+                q_spans[n_spans++] = {dq0, dq1, false};
+            }
+
+            vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(final_batch)");
+        }
+
+        {
+            const auto tw0 = clk::now();
+            const uint64_t wait_tval = pending_gpu_moe ? pending_transfer_wait : 0ull;
+            const uint64_t done_a = ctx_->submit_compute_async(
+                cmd_a,
+                ctx_->transfer_timeline_sem(),
+                wait_tval,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            ctx_->wait_compute(done_a);
+            const auto tw1 = clk::now();
+            gpu_wall_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+
+            if (pending_gpu_moe) {
+                expert_cache_->mark_hits_compute_fence(pending_moe_layer, pending_moe_plan, done_a);
+            }
+            if (active_cmd_b_val > 0) {
+                ctx_->wait_compute(active_cmd_b_val);
+                active_cmd_b_val = 0;
+            }
         }
     }
 
@@ -1826,6 +2879,46 @@ void VkQwen4Model::forward_token(
         }
     }
 
+    active_prof_ = nullptr;
+    if (trace && !prof.spans.empty()) {
+        const auto pticks = tpool.read_ticks(200, prof.next_q - 200u);
+        double totals[static_cast<size_t>(DenseProfKind::Count)] = {};
+        uint32_t counts[static_cast<size_t>(DenseProfKind::Count)] = {};
+        for (const auto& sp : prof.spans) {
+            const uint64_t t0 = pticks[sp.q0 - 200u];
+            const uint64_t t1 = pticks[sp.q1 - 200u];
+            if (t1 >= t0) {
+                const size_t idx = static_cast<size_t>(sp.kind);
+                totals[idx] += tpool.ticks_to_ms(t1 - t0);
+                ++counts[idx];
+            }
+        }
+        auto show = [&](DenseProfKind k, const char* lbl) {
+            const size_t i = static_cast<size_t>(k);
+            if (counts[i] > 0) std::printf(" %s=%.2f(%u)", lbl, totals[i], counts[i]);
+        };
+        std::printf("[dense-profile pos=%u compute_logits=%d total=%.2f ms]", pos_, compute_logits ? 1 : 0, gpu_dense_ms);
+        show(DenseProfKind::Q4_K, "Q4_K");
+        show(DenseProfKind::Q5_K, "Q5_K");
+        show(DenseProfKind::Q6_K_Trunk, "Q6_K_trunk");
+        show(DenseProfKind::Q6_K_Head, "Q6_K_head");
+        show(DenseProfKind::Q8_0, "Q8_0");
+        show(DenseProfKind::BF16, "BF16");
+        show(DenseProfKind::F32, "F32");
+        show(DenseProfKind::IQ4_XS, "IQ4_XS");
+        show(DenseProfKind::GDN, "GDN");
+        show(DenseProfKind::GDN_Scan, "GDN_s");
+        show(DenseProfKind::GDN_Norm, "GDN_n");
+        show(DenseProfKind::QSA, "QSA");
+        show(DenseProfKind::RMSNorm, "RMSNorm");
+        show(DenseProfKind::HC, "HC");
+        show(DenseProfKind::HC_WriteRN, "HC_wrn");
+        show(DenseProfKind::HC_Down, "HC_dn");
+        show(DenseProfKind::HC_Up, "HC_up");
+        show(DenseProfKind::RouterSiLU, "RouterSiLU");
+        std::printf("\n");
+    }
+
     if (compute_logits && logits_out != nullptr) {
         logits_out->resize(cfg_.vocab_size);
         std::memcpy(logits_out->data(), hc_logits_.mapped,
@@ -1833,6 +2926,7 @@ void VkQwen4Model::forward_token(
     }
 
     pos_ += 1;
+    pf_last_rows_ = 0;
 
     if (timings_out != nullptr) {
         const auto t_total1 = clk::now();
@@ -1841,7 +2935,9 @@ void VkQwen4Model::forward_token(
         timings_out->gpu_dense_ms      = gpu_dense_ms;
         timings_out->gpu_moe_ms        = gpu_moe_ms;
         timings_out->cpu_moe_ms        = cpu_moe_ms;
-        timings_out->sync_overhead_ms  = std::max(0.0, total_ms - host_embed_ms - gpu_dense_ms - gpu_moe_ms - cpu_moe_ms);
+        timings_out->sync_overhead_ms  = emit_ts
+                                             ? std::max(0.0, total_ms - host_embed_ms - gpu_dense_ms - gpu_moe_ms - cpu_moe_ms)
+                                             : std::max(0.0, total_ms - host_embed_ms - gpu_wall_ms - cpu_moe_ms);
         timings_out->gpu_wall_ms       = gpu_wall_ms;
         timings_out->total_ms          = total_ms;
         timings_out->moe_hits          = tok_hits;
@@ -2237,6 +3333,22 @@ void VkQwen4Model::ensure_prefill_buffers() {
     rb_pf_mb_scatter_  = alloc_->alloc(MemoryPoolKind::ReBar, static_cast<uint64_t>(kMaxPrefillMicroBatches) * scatter_stride, GgmlType::I8);
     hc_pf_router_      = alloc_->alloc(MemoryPoolKind::HostCached, static_cast<uint64_t>(kPrefillChunk) * sizeof(RouterReadback), GgmlType::I8);
     hc_pf_mixed_       = alloc_->alloc(MemoryPoolKind::HostCached, static_cast<uint64_t>(kPrefillChunk) * N * sizeof(float), GgmlType::F32);
+    d_verify_moe_table_  = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                         static_cast<uint64_t>(cfg_.n_trunk_layers) * sizeof(VerifyMoeTable), GgmlType::I8);
+    d_verify_moe_inter_  = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                         32ull * 4ull * cfg_.n_ff * sizeof(float), GgmlType::F32);
+    d_verify_router_out_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, 4ull * sizeof(RouterReadback), GgmlType::I8);
+    hc_verify_chosen_    = alloc_->alloc(MemoryPoolKind::HostCached,
+                                         4ull * cfg_.n_trunk_layers * 8ull * sizeof(uint32_t), GgmlType::I32);
+    if (verify_snap_stride_ > 0ull) {
+        d_verify_row_snap_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                           3ull * verify_snap_stride_, GgmlType::I8);
+    }
+    if (hc_row_logits_.buffer == VK_NULL_HANDLE) {
+        hc_row_logits_ = alloc_->alloc(MemoryPoolKind::HostCached,
+                                       static_cast<uint64_t>(kSpecMaxRows) * cfg_.vocab_size * sizeof(float),
+                                       GgmlType::F32);
+    }
 
     prefill_ready_ = true;
 }
@@ -2256,6 +3368,48 @@ void VkQwen4Model::cmd_f32_to_f16(
     vkCmdDispatch(cmd, div_ceil(count, 128u), 1, 1);
 }
 
+static uint32_t env_u32_hex_or_dec(const char* name, uint32_t default_val) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return default_val;
+    return static_cast<uint32_t>(std::strtoul(s, nullptr, 0));
+}
+
+const ComputePipeline* VkQwen4Model::coop_gemm_dense_for(GgmlType t, bool use_bm64) const {
+    // Bitmask bits: 0=F32, 1=BF16, 2=Q8_0, 3=Q4_K, 4=Q5_K, 5=Q6_K, 6=IQ4_XS (default all enabled: 0x7F)
+    static const uint32_t mask = env_u32_hex_or_dec("QWEN4_FUSED_DENSE_COOP", 0x7Fu);
+    switch (t) {
+        case GgmlType::F32:    return (mask & (1u << 0)) ? (use_bm64 ? &pipes_.coop_gemm_f32_bm64    : &pipes_.coop_gemm_f32)    : nullptr;
+        case GgmlType::BF16:   return (mask & (1u << 1)) ? (use_bm64 ? &pipes_.coop_gemm_bf16_bm64   : &pipes_.coop_gemm_bf16)   : nullptr;
+        case GgmlType::Q8_0:   return (mask & (1u << 2)) ? (use_bm64 ? &pipes_.coop_gemm_q8_0_bm64   : &pipes_.coop_gemm_q8_0)   : nullptr;
+        case GgmlType::Q4_K:   return (mask & (1u << 3)) ? (use_bm64 ? &pipes_.coop_gemm_q4_k_bm64   : &pipes_.coop_gemm_q4_k)   : nullptr;
+        case GgmlType::Q5_K:   return (mask & (1u << 4)) ? (use_bm64 ? &pipes_.coop_gemm_q5_k_bm64   : &pipes_.coop_gemm_q5_k)   : nullptr;
+        case GgmlType::Q6_K:   return (mask & (1u << 5)) ? (use_bm64 ? &pipes_.coop_gemm_q6_k_bm64   : &pipes_.coop_gemm_q6_k)   : nullptr;
+        case GgmlType::IQ4_XS: return (mask & (1u << 6)) ? (use_bm64 ? &pipes_.coop_gemm_iq4_xs_bm64 : &pipes_.coop_gemm_iq4_xs) : nullptr;
+        default:               return nullptr;
+    }
+}
+
+const ComputePipeline* VkQwen4Model::coop_gemm_iq_for(GgmlType t, bool use_bm64) const {
+    // Bitmask bits: 0=IQ3_S, 1=IQ3_XXS, 2=IQ2_XXS, 3=IQ2_XS, 4=IQ2_S, 5=IQ1_M (default all enabled: 0x3F)
+    static const uint32_t mask = env_u32_hex_or_dec("QWEN4_FUSED_IQ_COOP", 0x3Fu);
+    static const uint32_t lds_mask = env_u32_hex_or_dec("QWEN4_IQ_LDS_LUT", 0x0Fu);
+    switch (t) {
+        case GgmlType::IQ3_S:   return (mask & (1u << 0)) ? (use_bm64 ? &pipes_.coop_gemm_iq3_s_bm64   : &pipes_.coop_gemm_iq3_s)   : nullptr;
+        case GgmlType::IQ3_XXS: return (mask & (1u << 1)) ? (use_bm64 ? &pipes_.coop_gemm_iq3_xxs_bm64 : &pipes_.coop_gemm_iq3_xxs) : nullptr;
+        case GgmlType::IQ2_XXS: return (mask & (1u << 2)) ? (use_bm64 ? &pipes_.coop_gemm_iq2_xxs_bm64 : &pipes_.coop_gemm_iq2_xxs) : nullptr;
+        case GgmlType::IQ2_XS:  return (mask & (1u << 3)) ? (use_bm64 ? &pipes_.coop_gemm_iq2_xs_bm64  : &pipes_.coop_gemm_iq2_xs)  : nullptr;
+        case GgmlType::IQ2_S:
+            if (!(mask & (1u << 4))) return nullptr;
+            if (use_bm64) return &pipes_.coop_gemm_iq2_s_nolut_bm64;
+            return (lds_mask & (1u << 4)) ? &pipes_.coop_gemm_iq2_s : &pipes_.coop_gemm_iq2_s_nolut;
+        case GgmlType::IQ1_M:
+            if (!(mask & (1u << 5))) return nullptr;
+            if (use_bm64) return &pipes_.coop_gemm_iq1_m_nolut_bm64;
+            return (lds_mask & (1u << 5)) ? &pipes_.coop_gemm_iq1_m : &pipes_.coop_gemm_iq1_m_nolut;
+        default: return nullptr;
+    }
+}
+
 void VkQwen4Model::cmd_coop_proj(
     VkCommandBuffer cmd,
     const GpuTensor& w,
@@ -2263,7 +3417,70 @@ void VkQwen4Model::cmd_coop_proj(
     uint32_t M,
     uint32_t K,
     uint32_t N,
-    VkDeviceAddress c_f32) const {
+    VkDeviceAddress c_f32,
+    bool emit_barrier,
+    bool out_f16) const {
+    static const bool allow_bm64 = (env_u32_hex_or_dec("QWEN4_COOP_BM64", 1u) != 0u);
+    static const uint32_t coop_variant = env_u32_hex_or_dec("QWEN4_COOP_VARIANT", 6u); // 0=bm64, 2=bm128, 5=bm128_bn128, 6=auto(128x128 for N>=4096 else 128x64)
+    const uint32_t wgs_bm64 = div_ceil(N, 64u) * div_ceil(M, 64u);
+    const uint32_t wgs_bm128 = div_ceil(N, 64u) * div_ceil(M, 128u);
+    const uint32_t wgs_128x128 = div_ceil(N, 128u) * div_ceil(M, 128u);
+    static const uint32_t hc_down_bn128 = env_u32_hex_or_dec("QWEN4_HC_DOWN_BN128", 3u); // 0=bm128, 1=bm128_bn128, 2=bm64, 3=bm64_bn128
+    const bool is_hc_down = (K >= 8192u) && (N <= 512u);
+    const bool small_n_hc_down = (hc_down_bn128 == 1u) && is_hc_down;
+    const bool use_64x128 = allow_bm64 && is_hc_down && (hc_down_bn128 == 3u) && (M > 32u) && (N >= 128u);
+    bool use_128x128 = allow_bm64 && !use_64x128 && (coop_variant == 5u || (coop_variant == 6u && (N >= 4096u || small_n_hc_down))) && (M > 64u) && (N >= 128u) && (wgs_128x128 >= 32u);
+    bool use_bm128 = allow_bm64 && !use_64x128 && !use_128x128 && (coop_variant >= 2u) && (M > 64u) && (wgs_bm128 >= 32u);
+    bool use_bm64 = allow_bm64 && !use_64x128 && !use_128x128 && !use_bm128 && (M > 32u) && (wgs_bm64 >= 32u);
+    if (is_hc_down && hc_down_bn128 == 2u && M > 32u && wgs_bm64 >= 32u) {
+        use_128x128 = false; use_bm128 = false; use_bm64 = true;
+    }
+    auto dense_idx = [](GgmlType t) -> int {
+        switch (t) {
+            case GgmlType::F32:    return 0;
+            case GgmlType::BF16:   return 1;
+            case GgmlType::Q8_0:   return 2;
+            case GgmlType::Q4_K:   return 3;
+            case GgmlType::Q5_K:   return 4;
+            case GgmlType::Q6_K:   return 5;
+            case GgmlType::IQ4_XS: return 6;
+            default:               return -1;
+        }
+    };
+    const ComputePipeline* fused = nullptr;
+    static const uint32_t mask = env_u32_hex_or_dec("QWEN4_FUSED_DENSE_COOP", 0x7Fu);
+    const int di = dense_idx(w.type);
+    if (use_64x128 && di >= 0 && (mask & (1u << di))) {
+        fused = &pipes_.coop_gemm_dense_bm64_bn128[di];
+    } else if (use_128x128 && di >= 0 && (mask & (1u << di))) {
+        fused = &pipes_.coop_gemm_dense_bm128_bn128[di];
+    } else if (use_bm128 && di >= 0 && (mask & (1u << di))) {
+        fused = &pipes_.coop_gemm_dense_bm128[di];
+    } else {
+        fused = coop_gemm_dense_for(w.type, use_bm64);
+    }
+    if (fused != nullptr && fused->pipeline != VK_NULL_HANDLE) {
+        CoopGemmDensePC fpc{};
+        fpc.a_ptr = a_f16;
+        fpc.b_ptr = w.addr;
+        fpc.c_ptr = c_f32;
+        fpc.M     = M;
+        fpc.N     = N;
+        fpc.K     = K;
+        fpc.lda   = K;
+        fpc.ldc   = N;
+        fpc.flags = out_f16 ? 2u : 0u;
+        const uint32_t tile_m = (use_bm128 || use_128x128) ? 128u : ((use_bm64 || use_64x128) ? 64u : 32u);
+        const uint32_t tile_n = (use_128x128 || use_64x128) ? 128u : 64u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fused->pipeline);
+        vkCmdPushConstants(cmd, fused->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+        vkCmdDispatch(cmd, div_ceil(N, tile_n), div_ceil(M, tile_m), 1);
+        if (emit_barrier) {
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+        return;
+    }
+
     const uint32_t raw_rows = static_cast<uint32_t>((16ull * 1024ull * 1024ull) / (static_cast<uint64_t>(K) * 2ull));
     const uint32_t tile_rows = std::max<uint32_t>(64u, raw_rows & ~63u);
 
@@ -2309,64 +3526,287 @@ void VkQwen4Model::cmd_hc_read_batch(
     const GpuTensor& w_up,
     bool has_inject,
     VkDeviceAddress mixed_out_f32,
-    VkDeviceAddress mixed_out_f16) const {
+    VkDeviceAddress mixed_out_f16,
+    int prof_slot_base,
+    bool skip_norm) const {
+    const uint32_t N = cfg_.n_embd;
+    const uint32_t HC = cfg_.hc;
+    const uint32_t LR = cfg_.hc_lr;
+    const uint32_t D = cfg_.hc_dim;
+    const bool do_prof = (prof_slot_base > 0 && cmd_state_ != nullptr);
+    auto prof_mark = [&](uint32_t idx) {
+        if (do_prof) {
+            cmd_state_->tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                    static_cast<uint32_t>(prof_slot_base) + idx);
+        }
+    };
+    if (!skip_norm) prof_mark(0u);
+
+    static const uint32_t mask = env_u32_hex_or_dec("QWEN4_HC_FUSED_PF", 7u);
+    const uint32_t down_n = has_inject ? (LR + HC) : LR;
+    const bool use_fused = ((N & 3u) == 0u) && (pipes_.hc_prefill_ops.pipeline != VK_NULL_HANDLE);
+    if (skip_norm) {
+        // Fused write+RMSNorm already produced pf_xn_addr_ / pf_xn_f16_addr_.
+    } else if (use_fused && (mask & 1u) != 0u) {
+        HcPrefillOpsPC hp0{};
+        hp0.a_ptr    = r_addr;
+        hp0.b_ptr    = w_norm.addr;
+        hp0.out0_ptr = pf_xn_addr_;
+        hp0.out1_ptr = pf_xn_f16_addr_;
+        hp0.N        = N;
+        hp0.HC       = HC;
+        hp0.mode     = 0u;
+        hp0.eps      = cfg_.rms_eps;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_prefill_ops.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_prefill_ops.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hp0), &hp0);
+        vkCmdDispatch(cmd, HC, B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        RmsNormPC rnpc{};
+        rnpc.x_ptr = r_addr;
+        rnpc.w_ptr = w_norm.addr;
+        rnpc.y_ptr = pf_xn_addr_;
+        rnpc.cols = N;
+        rnpc.groups = HC;
+        rnpc.eps = cfg_.rms_eps;
+        rnpc.shared_weight = 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
+        vkCmdPushConstants(cmd, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rnpc), &rnpc);
+        vkCmdDispatch(cmd, HC, B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+        cmd_f32_to_f16(cmd, pf_xn_addr_, pf_xn_f16_addr_, B * D);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
+    if (!skip_norm) prof_mark(1u);
+
+    cmd_coop_proj(cmd, w_down, pf_xn_f16_addr_, B, D, down_n, pf_hc_down_addr_);
+    prof_mark(2u);
+
+    if (use_fused && (mask & 2u) != 0u) {
+        HcPrefillOpsPC hp1{};
+        hp1.a_ptr    = pf_hc_down_addr_;
+        hp1.out0_ptr = pf_hc_lo_f16_addr_;
+        hp1.N        = LR;
+        hp1.HC       = HC;
+        hp1.mode     = 1u;
+        hp1.stride_a = down_n;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_prefill_ops.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_prefill_ops.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hp1), &hp1);
+        vkCmdDispatch(cmd, div_ceil(LR, 128u), B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        HcMixGatePC pc0{};
+        pc0.a_ptr   = pf_hc_down_addr_;
+        pc0.b_ptr   = 0;
+        pc0.out_ptr = pf_hc_lo_addr_;
+        pc0.N       = LR;
+        pc0.HC      = HC;
+        pc0.mode    = 0u;
+        pc0.pad     = down_n;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc0), &pc0);
+        vkCmdDispatch(cmd, div_ceil(LR, 128u), B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+        cmd_f32_to_f16(cmd, pf_hc_lo_addr_, pf_hc_lo_f16_addr_, B * LR);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
+    prof_mark(3u);
+
+    static const bool hc_gate_f16_env = (env_u32_hex_or_dec("QWEN4_HC_GATE_F16", 1u) != 0u);
+    const bool hc_gate_f16 = hc_gate_f16_env && use_fused && ((mask & 4u) != 0u) && (B >= 16u);
+    cmd_coop_proj(cmd, w_up, pf_hc_lo_f16_addr_, B, LR, D, pf_hc_gate_raw_addr_, true, hc_gate_f16);
+    prof_mark(4u);
+
+    if (use_fused && (mask & 4u) != 0u) {
+        HcPrefillOpsPC hp2{};
+        hp2.a_ptr    = pf_xn_addr_;
+        hp2.b_ptr    = pf_hc_gate_raw_addr_;
+        hp2.out0_ptr = mixed_out_f32;
+        hp2.out1_ptr = mixed_out_f16;
+        hp2.N        = N;
+        hp2.HC       = HC;
+        hp2.mode     = 2u;
+        hp2.pad      = hc_gate_f16 ? 1u : 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_prefill_ops.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_prefill_ops.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hp2), &hp2);
+        vkCmdDispatch(cmd, div_ceil(N, 512u), B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        HcMixGatePC pc1{};
+        pc1.a_ptr   = pf_xn_addr_;
+        pc1.b_ptr   = pf_hc_gate_raw_addr_;
+        pc1.out_ptr = mixed_out_f32;
+        pc1.N       = N;
+        pc1.HC      = HC;
+        pc1.mode    = 1u;
+        pc1.pad     = 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+        vkCmdDispatch(cmd, div_ceil(N, 128u), B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+        if (mixed_out_f16 != 0) {
+            cmd_f32_to_f16(cmd, mixed_out_f32, mixed_out_f16, B * N);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+    }
+    prof_mark(5u);
+}
+
+void VkQwen4Model::cmd_hc_write_read_norm_batch(
+    VkCommandBuffer cmd,
+    uint32_t B,
+    VkDeviceAddress r_addr,
+    VkDeviceAddress block_out_addr,
+    VkDeviceAddress inject_addr,
+    VkDeviceAddress w_norm_addr,
+    VkDeviceAddress xn_out_f32,
+    VkDeviceAddress xn_out_f16,
+    uint32_t inject_stride,
+    int prof_slot_base) const {
+    const uint32_t N = cfg_.n_embd;
+    const uint32_t HC = cfg_.hc;
+    const bool do_prof = (prof_slot_base > 0 && cmd_state_ != nullptr);
+    auto prof_mark = [&](uint32_t idx) {
+        if (do_prof) {
+            cmd_state_->tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                    static_cast<uint32_t>(prof_slot_base) + idx);
+        }
+    };
+    prof_mark(0u);
+    HcPrefillOpsPC hp{};
+    hp.a_ptr     = r_addr;
+    hp.b_ptr     = block_out_addr;
+    hp.out0_ptr  = xn_out_f32;
+    hp.out1_ptr  = xn_out_f16;
+    hp.N         = N;
+    hp.HC        = HC;
+    hp.mode      = 3u;
+    hp.stride_a  = inject_stride;
+    hp.eps       = cfg_.rms_eps;
+    hp.c_ptr     = inject_addr;
+    hp.d_ptr     = w_norm_addr;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_prefill_ops.pipeline);
+    vkCmdPushConstants(cmd, pipes_.hc_prefill_ops.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hp), &hp);
+    vkCmdDispatch(cmd, HC, B, 1);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    prof_mark(1u);
+}
+
+void VkQwen4Model::cmd_hc_read_batch_gemv(
+    VkCommandBuffer cmd,
+    uint32_t B,
+    VkDeviceAddress r_addr,
+    const GpuTensor& w_norm,
+    const GpuTensor& w_down,
+    const GpuTensor& w_up,
+    bool has_inject,
+    VkDeviceAddress mixed_out_f32,
+    bool skip_rms_norm) const {
     const uint32_t N = cfg_.n_embd;
     const uint32_t HC = cfg_.hc;
     const uint32_t LR = cfg_.hc_lr;
     const uint32_t D = cfg_.hc_dim;
 
-    RmsNormPC rnpc{};
-    rnpc.x_ptr = r_addr;
-    rnpc.w_ptr = w_norm.addr;
-    rnpc.y_ptr = pf_xn_addr_;
-    rnpc.cols = N;
-    rnpc.groups = HC;
-    rnpc.eps = cfg_.rms_eps;
-    rnpc.shared_weight = 0u;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
-    vkCmdPushConstants(cmd, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rnpc), &rnpc);
-    vkCmdDispatch(cmd, HC, B, 1);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
-
-    cmd_f32_to_f16(cmd, pf_xn_addr_, pf_xn_f16_addr_, B * D);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+    if (!skip_rms_norm) {
+        RmsNormPC rnpc{};
+        rnpc.x_ptr = r_addr;
+        rnpc.w_ptr = w_norm.addr;
+        rnpc.y_ptr = pf_xn_addr_;
+        rnpc.cols = N;
+        rnpc.groups = HC;
+        rnpc.eps = cfg_.rms_eps;
+        rnpc.shared_weight = 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
+        vkCmdPushConstants(cmd, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rnpc), &rnpc);
+        vkCmdDispatch(cmd, HC, B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
 
     const uint32_t down_n = has_inject ? (LR + HC) : LR;
-    cmd_coop_proj(cmd, w_down, pf_xn_f16_addr_, B, D, down_n, pf_hc_down_addr_);
+    if (w_down.type == GgmlType::Q8_0 && (D & 31u) == 0u && B <= 4u) {
+        const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        HcDownSiluPC pc{};
+        pc.a_ptr = w_down.addr;
+        pc.x_ptr = pf_xn_addr_;
+        pc.lo_ptr = pf_hc_lo_addr_;
+        pc.raw_ptr = has_inject ? pf_hc_down_addr_ : 0ull;
+        pc.K = D;
+        pc.N = down_n;
+        pc.LR = LR;
+        pc.HC = HC;
+        pc.batch_m = B;
+        pc.in_stride = D;
+        pc.lo_stride = LR;
+        pc.raw_stride = down_n;
+        const ComputePipeline& pipe =
+            (B <= 1u) ? pipes_.hc_down_silu :
+            (B == 2u) ? pipes_.hc_down_silu_m2 :
+            (B == 3u) ? pipes_.hc_down_silu_m3 :
+            (B == 4u) ? pipes_.hc_down_silu_m4 :
+                        pipes_.hc_down_silu_multi;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, down_n, 1, 1);
+        if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Down);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        cmd_gemv_multi(cmd, w_down, D, down_n, pf_xn_addr_, pf_hc_down_addr_, B, D, down_n);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
 
-    HcMixGatePC pc0{};
-    pc0.a_ptr   = pf_hc_down_addr_;
-    pc0.b_ptr   = 0;
-    pc0.out_ptr = pf_hc_lo_addr_;
-    pc0.N       = LR;
-    pc0.HC      = HC;
-    pc0.mode    = 0u;
-    pc0.pad     = down_n;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
-    vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc0), &pc0);
-    vkCmdDispatch(cmd, div_ceil(LR, 128u), B, 1);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+        HcMixGatePC pc0{};
+        pc0.a_ptr   = pf_hc_down_addr_;
+        pc0.b_ptr   = 0;
+        pc0.out_ptr = pf_hc_lo_addr_;
+        pc0.N       = LR;
+        pc0.HC      = HC;
+        pc0.mode    = 0u;
+        pc0.pad     = down_n;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc0), &pc0);
+        vkCmdDispatch(cmd, div_ceil(LR, 128u), B, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
 
-    cmd_f32_to_f16(cmd, pf_hc_lo_addr_, pf_hc_lo_f16_addr_, B * LR);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+    if (w_up.type == GgmlType::Q8_0 && (LR & 31u) == 0u && B <= 4u) {
+        const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        HcUpMixPC pc{};
+        pc.a_ptr = w_up.addr;
+        pc.hc_lo_ptr = pf_hc_lo_addr_;
+        pc.xn_ptr = pf_xn_addr_;
+        pc.out_ptr = mixed_out_f32;
+        pc.K = LR;
+        pc.N_embd = N;
+        pc.HC = HC;
+        pc.batch_m = B;
+        pc.lo_stride = LR;
+        pc.xn_stride = D;
+        pc.out_stride = N;
+        const ComputePipeline& pipe =
+            (B <= 1u) ? pipes_.hc_up_mix :
+            (B == 2u) ? pipes_.hc_up_mix_m2 :
+            (B == 3u) ? pipes_.hc_up_mix_m3 :
+            (B == 4u) ? pipes_.hc_up_mix_m4 :
+                        pipes_.hc_up_mix_multi;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+        if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Up);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        cmd_gemv_multi(cmd, w_up, LR, D, pf_hc_lo_addr_, pf_hc_gate_raw_addr_, B, LR, D);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
 
-    cmd_coop_proj(cmd, w_up, pf_hc_lo_f16_addr_, B, LR, D, pf_hc_gate_raw_addr_);
-
-    HcMixGatePC pc1{};
-    pc1.a_ptr   = pf_xn_addr_;
-    pc1.b_ptr   = pf_hc_gate_raw_addr_;
-    pc1.out_ptr = mixed_out_f32;
-    pc1.N       = N;
-    pc1.HC      = HC;
-    pc1.mode    = 1u;
-    pc1.pad     = 0u;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
-    vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
-    vkCmdDispatch(cmd, div_ceil(N, 128u), B, 1);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
-
-    if (mixed_out_f16 != 0) {
-        cmd_f32_to_f16(cmd, mixed_out_f32, mixed_out_f16, B * N);
+        HcMixGatePC pc1{};
+        pc1.a_ptr   = pf_xn_addr_;
+        pc1.b_ptr   = pf_hc_gate_raw_addr_;
+        pc1.out_ptr = mixed_out_f32;
+        pc1.N       = N;
+        pc1.HC      = HC;
+        pc1.mode    = 1u;
+        pc1.pad     = 0u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_mix_gate.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_mix_gate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+        vkCmdDispatch(cmd, div_ceil(N, 128u), B, 1);
         ctx_->cmd_barrier_compute_to_compute(cmd);
     }
 }
@@ -2388,7 +3828,33 @@ void VkQwen4Model::cmd_hc_write_batch(
     pc.pad1          = 0u;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write.pipeline);
     vkCmdPushConstants(cmd, pipes_.hc_write.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(cmd, div_ceil(cfg_.n_embd, 128u), B, 1);
+    vkCmdDispatch(cmd, ((cfg_.n_embd & 3u) == 0u) ? div_ceil(cfg_.n_embd, 512u) : div_ceil(cfg_.n_embd, 128u), B, 1);
+}
+
+void VkQwen4Model::cmd_hc_write_rms_norm_batch(
+    VkCommandBuffer cmd,
+    uint32_t B,
+    VkDeviceAddress r_addr,
+    VkDeviceAddress block_out,
+    VkDeviceAddress inject_addr,
+    VkDeviceAddress w_norm_addr,
+    VkDeviceAddress y_addr,
+    uint32_t inject_stride) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+    HcWriteRmsNormPC pc{};
+    pc.r_ptr         = r_addr;
+    pc.block_out_ptr = block_out;
+    pc.inject_ptr    = inject_addr;
+    pc.w_ptr         = w_norm_addr;
+    pc.y_ptr         = y_addr;
+    pc.cols          = cfg_.n_embd;
+    pc.groups        = cfg_.hc;
+    pc.eps           = cfg_.rms_eps;
+    pc.inject_stride = inject_stride;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write_rms_norm.pipeline);
+    vkCmdPushConstants(cmd, pipes_.hc_write_rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd, cfg_.hc, B, 1);
+    if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_WriteRN);
 }
 
 void VkQwen4Model::cmd_split_moe_merge_batch(
@@ -2396,6 +3862,7 @@ void VkQwen4Model::cmd_split_moe_merge_batch(
     uint32_t B,
     bool has_gpu,
     bool has_cpu) const {
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     const VkDeviceAddress pf_sh_out      = pf_work_pool_addr_ + kPfShOutOff;
     const VkDeviceAddress pf_sh_scalar   = pf_work_pool_addr_ + kPfShScalarOff;
     const VkDeviceAddress pf_gpu_moe_sum = pf_work_pool_addr_ + kPfGpuMoeSumOff;
@@ -2411,6 +3878,7 @@ void VkQwen4Model::cmd_split_moe_merge_batch(
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
     vkCmdPushConstants(cmd, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, div_ceil(cfg_.n_embd, 128u), B, 1);
+    if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::RouterSiLU);
 }
 
 void VkQwen4Model::forward_prefill(
@@ -2450,8 +3918,14 @@ void VkQwen4Model::forward_prefill(
         throw std::runtime_error("VkQwen4Model::forward_prefill exceeds max_seq_len");
     }
 
+    double pf_gap_ensure_ms = 0.0;
+    const auto t_ensure0 = clk::now();
     ensure_prefill_buffers();
     ensure_kv_capacity(pos_ + total_toks);
+    if (expert_cache_) {
+        expert_cache_->flush_pending_promotions();
+    }
+    pf_gap_ensure_ms += std::chrono::duration<double, std::milli>(clk::now() - t_ensure0).count();
 
     const uint32_t N  = cfg_.n_embd;
     const uint32_t HC = cfg_.hc;
@@ -2462,29 +3936,29 @@ void VkQwen4Model::forward_prefill(
     constexpr uint64_t kKiB = 1024ull;
     constexpr uint64_t kMiB = 1024ull * 1024ull;
 
-    // Work pool overlay offsets (strictly <= 30.50 MiB for B = 256)
+    // Work pool overlay offsets (scaled by kPfChunkScale = kPrefillChunk / 256)
     const VkDeviceAddress ple_key_raw = pf_work_pool_addr_ + 0ull;
-    const VkDeviceAddress ple_gated   = pf_work_pool_addr_ + 8ull * kMiB;
-    const VkDeviceAddress ple_normed  = pf_work_pool_addr_ + 16ull * kMiB;
+    const VkDeviceAddress ple_gated   = pf_work_pool_addr_ + kPfChunkScale * 8ull * kMiB;
+    const VkDeviceAddress ple_normed  = pf_work_pool_addr_ + kPfChunkScale * 16ull * kMiB;
 
     const VkDeviceAddress gdn_qkv_z = pf_work_pool_addr_ + 0ull;
-    const VkDeviceAddress gdn_h     = pf_work_pool_addr_ + 12ull * kMiB;
-    const VkDeviceAddress gdn_y_raw = pf_work_pool_addr_ + 20ull * kMiB;
-    const VkDeviceAddress gdn_y_out = pf_work_pool_addr_ + 24ull * kMiB;
-    const VkDeviceAddress gdn_y_f16 = pf_work_pool_addr_ + 28ull * kMiB;
-    const VkDeviceAddress gdn_ba    = pf_work_pool_addr_ + 30ull * kMiB;
+    const VkDeviceAddress gdn_h     = pf_work_pool_addr_ + kPfChunkScale * 12ull * kMiB;
+    const VkDeviceAddress gdn_y_raw = pf_work_pool_addr_ + kPfChunkScale * 20ull * kMiB;
+    const VkDeviceAddress gdn_y_out = pf_work_pool_addr_ + kPfChunkScale * 24ull * kMiB;
+    const VkDeviceAddress gdn_y_f16 = pf_work_pool_addr_ + kPfChunkScale * 28ull * kMiB;
+    const VkDeviceAddress gdn_ba    = pf_work_pool_addr_ + kPfChunkScale * 30ull * kMiB;
 
     const VkDeviceAddress qsa_q_full     = pf_work_pool_addr_ + 0ull;
-    const VkDeviceAddress qsa_k_cur      = pf_work_pool_addr_ + 8ull * kMiB;
-    const VkDeviceAddress qsa_v_cur      = pf_work_pool_addr_ + 8ull * kMiB + 512ull * kKiB;
-    const VkDeviceAddress qsa_q_cur      = pf_work_pool_addr_ + 9ull * kMiB;
-    const VkDeviceAddress qsa_attn_out   = pf_work_pool_addr_ + 13ull * kMiB;
-    const VkDeviceAddress qsa_attn_f16   = pf_work_pool_addr_ + 17ull * kMiB;
-    const VkDeviceAddress qsa_idx_q_raw  = pf_work_pool_addr_ + 19ull * kMiB;
-    const VkDeviceAddress qsa_idx_k_raw  = pf_work_pool_addr_ + 19ull * kMiB + 512ull * kKiB;
-    const VkDeviceAddress qsa_idx_q_cur  = pf_work_pool_addr_ + 19ull * kMiB + 640ull * kKiB;
-    const VkDeviceAddress qsa_idx_sel    = pf_work_pool_addr_ + 20ull * kMiB + 128ull * kKiB;
-    const VkDeviceAddress qsa_idx_scores = pf_work_pool_addr_ + 20ull * kMiB + 640ull * kKiB; // 8 MiB ([256, 8192])
+    const VkDeviceAddress qsa_k_cur      = pf_work_pool_addr_ + kPfChunkScale * 8ull * kMiB;
+    const VkDeviceAddress qsa_v_cur      = pf_work_pool_addr_ + kPfChunkScale * (8ull * kMiB + 512ull * kKiB);
+    const VkDeviceAddress qsa_q_cur      = pf_work_pool_addr_ + kPfChunkScale * 9ull * kMiB;
+    const VkDeviceAddress qsa_attn_out   = pf_work_pool_addr_ + kPfChunkScale * 13ull * kMiB;
+    const VkDeviceAddress qsa_attn_f16   = pf_work_pool_addr_ + kPfChunkScale * 17ull * kMiB;
+    const VkDeviceAddress qsa_idx_q_raw  = pf_work_pool_addr_ + kPfChunkScale * 19ull * kMiB;
+    const VkDeviceAddress qsa_idx_k_raw  = pf_work_pool_addr_ + kPfChunkScale * (19ull * kMiB + 512ull * kKiB);
+    const VkDeviceAddress qsa_idx_q_cur  = pf_work_pool_addr_ + kPfChunkScale * (19ull * kMiB + 640ull * kKiB);
+    const VkDeviceAddress qsa_idx_sel    = pf_work_pool_addr_ + kPfChunkScale * (20ull * kMiB + 128ull * kKiB);
+    const VkDeviceAddress qsa_idx_scores = pf_work_pool_addr_ + kPfChunkScale * (20ull * kMiB + 640ull * kKiB);
 
     const VkDeviceAddress pf_sh_gate       = pf_work_pool_addr_ + kPfShGateOff;
     const VkDeviceAddress pf_sh_up         = pf_work_pool_addr_ + kPfShUpOff;
@@ -2496,10 +3970,10 @@ void VkQwen4Model::forward_prefill(
     const VkDeviceAddress pf_moe_down      = pf_work_pool_addr_ + kPfMoeDownOff;
 
     // MoE GEMM scratch aliases (reusing dead HC buffers during MoE execution)
-    const VkDeviceAddress pf_moe_x_f16     = pf_xn_addr_;                          // 8 MiB ([2048, 2048] FP16)
-    const VkDeviceAddress pf_moe_inter_f16 = pf_xn_f16_addr_;                      // 4 MiB ([2048, 512] FP16 = 2 MiB)
-    const VkDeviceAddress pf_moe_gate      = pf_hc_gate_raw_addr_;                 // 4 MiB ([2048, 512] FP32)
-    const VkDeviceAddress pf_moe_up        = pf_hc_gate_raw_addr_ + 4ull * kMiB;   // 4 MiB ([2048, 512] FP32)
+    const VkDeviceAddress pf_moe_x_f16     = pf_xn_addr_;
+    const VkDeviceAddress pf_moe_inter_f16 = pf_xn_f16_addr_;
+    const VkDeviceAddress pf_moe_gate      = pf_hc_gate_raw_addr_;
+    const VkDeviceAddress pf_moe_up        = pf_hc_gate_raw_addr_ + kPfChunkScale * 4ull * kMiB;
 
     const VkDeviceAddress pf_inject_addr = pf_hc_down_addr_ + static_cast<uint64_t>(LR) * sizeof(float);
     const uint64_t scatter_stride = align_up_256_u64(static_cast<uint64_t>(kPrefillChunk) * sizeof(TokScatterEntry));
@@ -2508,9 +3982,10 @@ void VkQwen4Model::forward_prefill(
     VkCommandBuffer cmd_b = cmd_state_->cmd_b;
     TimestampQueryPool& tpool = cmd_state_->tpool;
 
-    std::vector<float> h_pf_cpu_out(static_cast<size_t>(kPrefillChunk) * N);
-    std::vector<float> h_mb_init_R(static_cast<size_t>(kPrefillChunk) * D);
-    std::vector<float> h_mb_ple_emb(static_cast<size_t>(kPrefillChunk) * N);
+    static std::vector<float> h_pf_cpu_out;
+    h_pf_cpu_out.resize(static_cast<size_t>(kPrefillChunk) * N);
+    static const uint32_t pf_host_threads =
+        std::max(1u, std::min(12u, env_u32_hex_or_dec("QWEN4_PF_HOST_THREADS", 8u)));
     AsyncCpuRunner cpu_runner;
 
     double host_embed_ms = 0.0;
@@ -2518,12 +3993,30 @@ void VkQwen4Model::forward_prefill(
     double gpu_moe_ms    = 0.0;
     double cpu_moe_ms    = 0.0;
     double moe_wall_ms   = 0.0;
+    double pf_gap_post_a_ms = 0.0;
+    double pf_gap_d2h_setup_ms = 0.0;
+    double pf_hc_ms[10] = {};
     uint32_t n_chunks        = 0;
     uint32_t total_hits      = 0;
     uint32_t total_misses    = 0;
     uint32_t total_stream    = 0;
     uint32_t total_cpu_miss  = 0;
     uint32_t total_promos    = 0;
+
+    const bool do_moe_lstats = (env_u32_hex_or_dec("QWEN4_MOE_LAYER_STATS", 0u) != 0u);
+    struct MoeLayerStat {
+        uint32_t layer = 0;
+        uint32_t chunk = 0;
+        double wall_ms = 0.0;
+        double hit_ms = 0.0;
+        double stream_ms = 0.0;
+        double cpu_ms = 0.0;
+        double cpu_wait_ms = 0.0;
+        double stream_gib = 0.0;
+        uint32_t stream_exp = 0;
+    };
+    std::vector<MoeLayerStat> moe_lstats;
+    if (do_moe_lstats) moe_lstats.reserve(128);
 
     struct TokWeight {
         uint32_t tok;
@@ -2543,44 +4036,122 @@ void VkQwen4Model::forward_prefill(
         uint32_t tok_cursor_base = 0;
     };
 
-    for (uint32_t chunk_start = 0; chunk_start < total_toks; chunk_start += kPrefillChunk) {
-        const uint32_t B = std::min(kPrefillChunk, total_toks - chunk_start);
+    double pf_sec_ms[10] = {};
+    double pf_sub_ms[8] = {}; // 0=gdn_m0, 1=gdn_m1, 2=gdn_m3+f16, 3=qsa_m0+idx34, 4=qsa_idx1, 5=qsa_idx2, 6=qsa_fa, 7=qsa_f16
+    double pf_aud_ms[10] = {}; // 0=moe_merge, 1=hc_w_prev, 2=ple_l1, 3=hc_w_mid, 4=hc_r_mid, 5=r_gemm, 6=sh_gu_sc, 7=topk, 8=silu_f16, 9=sh_dn
+    uint64_t pf_hit_p_hist[5] = {}; // <=32, 33..64, 65..128, 129..256, >256
+    uint64_t pf_str_p_hist[5] = {};
+    double pf_hit_gpu_ms = 0.0, pf_stream_gpu_ms = 0.0;
+    double pf_stream_prep_ms = 0.0, pf_busy_ref_ms = 0.0, pf_plan_ms = 0.0, pf_fill_ms = 0.0;
+    double pf_final_gpu_wait_ms = 0.0, pf_cpu_wait_ms = 0.0;
+    double pf_promo_ms = 0.0;
+    std::vector<TokScatterEntry> h_scatter(kPrefillChunk);
+    VkCommandBuffer cmd_ring[4] = {
+        ctx_->allocate_cmd_buffer(),
+        ctx_->allocate_cmd_buffer(),
+        ctx_->allocate_cmd_buffer(),
+        ctx_->allocate_cmd_buffer(),
+    };
+    VkCommandBuffer cmd_d2h = ctx_->allocate_transfer_cmd_buffer();
+    struct CmdRingGuard {
+        VkContext* ctx;
+        VkCommandBuffer* cmds;
+        VkCommandBuffer d2h;
+        ~CmdRingGuard() {
+            for (int i = 0; i < 4; ++i) {
+                if (cmds[i] != VK_NULL_HANDLE) ctx->free_cmd_buffer(cmds[i]);
+            }
+            if (d2h != VK_NULL_HANDLE) ctx->free_transfer_cmd_buffer(d2h);
+        }
+    } cmd_ring_guard{ctx_, cmd_ring, cmd_d2h};
+    uint64_t pf_hit_exp_cnt = 0, pf_hit_bytes = 0, pf_stream_bytes = 0, pf_cpu_exp_bytes = 0;
+    uint64_t pf_d2h_toks = 0, pf_d2h_regions = 0;
+    double pf_d2h_wait_ms = 0.0;
+    static const bool pf_prof = (env_u32_hex_or_dec("QWEN4_PREFILL_PROFILE", 0u) != 0u);
+    static const uint32_t pf_chunk_sz = std::max(1u, std::min(kPrefillChunk, env_u32_hex_or_dec("QWEN4_PF_CHUNK", kPrefillChunk)));
+    static const uint32_t pf_stream_min_env = env_u32_hex_or_dec("QWEN4_PF_STREAM_MIN_TOK", 0u);
+    const uint32_t pf_stream_min_tok = (pf_stream_min_env != 0u)
+        ? pf_stream_min_env
+        : ((pf_chunk_sz >= 2048u) ? ((total_toks >= 1024u) ? 5u : 4u) : 3u);
+    static const uint32_t pf_host_bda_mode = env_u32_hex_or_dec("QWEN4_PF_HOST_BDA", 0u);
+    static const bool pf_overlap_sh = (env_u32_hex_or_dec("QWEN4_PF_OVERLAP_SH", 1u) != 0u);
+    static const bool pf_async_mixed = (env_u32_hex_or_dec("QWEN4_PF_ASYNC_MIXED", 1u) != 0u);
+    const bool do_pf_prof = pf_prof && (total_toks >= 512u);
+    if (do_pf_prof && expert_cache_) expert_cache_->reset_stream_prep_prof();
+
+    for (uint32_t chunk_start = 0; chunk_start < total_toks; chunk_start += pf_chunk_sz) {
+        const uint32_t B = std::min(pf_chunk_sz, total_toks - chunk_start);
         const uint32_t pos0 = pos_;
         const bool is_last_chunk = (chunk_start + B == total_toks);
         ++n_chunks;
 
-        // 1. Host embed + PLE lookup into host staging, then bulk copy to ReBAR
+        // 1. Host embed + PLE lookup directly into ReBAR staging (parallel dequant, no host mirror)
         {
             const auto th0 = clk::now();
+            float* init_r_dst = static_cast<float*>(rb_pf_init_R_.mapped);
+            float* ple_dst_base = static_cast<float*>(rb_pf_ple_emb_.mapped);
+            static std::vector<int32_t> h_tok_ids;
+            static std::vector<uint32_t> h_ple_rows;
+            h_tok_ids.resize(B);
+            h_ple_rows.resize(static_cast<size_t>(B) * 32u);
             for (uint32_t t = 0; t < B; ++t) {
                 const int32_t tok_id = token_ids[chunk_start + t];
-                dequantize_row(token_embd_->type, token_embd_->row_ptr(static_cast<uint64_t>(tok_id)), h_emb_.data(), N);
-                float* r_dst = h_mb_init_R.data() + static_cast<size_t>(t) * D;
-                for (uint32_t c = 0; c < HC; ++c) {
-                    std::memcpy(r_dst + static_cast<size_t>(c) * N, h_emb_.data(), N * sizeof(float));
-                }
-
-                uint32_t ple_rows[32] = {};
-                compute_ngram_rows_vk(tok_id, prev_tokens_, cfg_, ple_rows);
-                float* p_dst = h_mb_ple_emb.data() + static_cast<size_t>(t) * N;
-                for (uint32_t h = 0; h < cfg_.ple_n_heads; ++h) {
-                    dequantize_row(
-                        ple_table_->type,
-                        ple_table_->row_ptr(ple_rows[h]),
-                        p_dst + static_cast<size_t>(h) * cfg_.ple_head_dim,
-                        cfg_.ple_head_dim);
-                }
+                h_tok_ids[t] = tok_id;
+                uint32_t* row = h_ple_rows.data() + static_cast<size_t>(t) * 32u;
+                std::fill(row, row + 32u, 0u);
+                compute_ngram_rows_vk(tok_id, prev_tokens_, cfg_, row);
                 prev_tokens_[0] = prev_tokens_[1];
                 prev_tokens_[1] = tok_id;
             }
-            std::memcpy(rb_pf_init_R_.mapped, h_mb_init_R.data(), static_cast<size_t>(B) * D * sizeof(float));
-            std::memcpy(rb_pf_ple_emb_.mapped, h_mb_ple_emb.data(), static_cast<size_t>(B) * N * sizeof(float));
+            auto embed_one = [&](uint32_t t, float* tmp_emb) {
+                const int32_t tok_id = h_tok_ids[t];
+                dequantize_row(token_embd_->type,
+                               token_embd_->row_ptr(static_cast<uint64_t>(tok_id)),
+                               tmp_emb, N);
+                float* r_dst = init_r_dst + static_cast<size_t>(t) * N;
+                std::memcpy(r_dst, tmp_emb, N * sizeof(float));
+                const uint32_t* rows = h_ple_rows.data() + static_cast<size_t>(t) * 32u;
+                float* p_dst = ple_dst_base + static_cast<size_t>(t) * N;
+                for (uint32_t h = 0; h < cfg_.ple_n_heads; ++h) {
+                    dequantize_row(
+                        ple_table_->type,
+                        ple_table_->row_ptr(rows[h]),
+                        p_dst + static_cast<size_t>(h) * cfg_.ple_head_dim,
+                        cfg_.ple_head_dim);
+                }
+            };
+            if (pf_host_threads > 1u && B >= 16u) {
+                const uint32_t nt = std::min<uint32_t>(pf_host_threads, B);
+                std::atomic<uint32_t> next_tok{0};
+                std::vector<std::thread> workers;
+                workers.reserve(nt - 1u);
+                for (uint32_t w = 0; w < nt; ++w) {
+                    auto fn = [&]() {
+                        std::vector<float> tmp_emb(N);
+                        for (;;) {
+                            const uint32_t t = next_tok.fetch_add(1u, std::memory_order_relaxed);
+                            if (t >= B) break;
+                            embed_one(t, tmp_emb.data());
+                        }
+                    };
+                    if (w + 1u < nt) workers.emplace_back(fn);
+                    else fn();
+                }
+                for (auto& th : workers) th.join();
+            } else {
+                for (uint32_t t = 0; t < B; ++t) embed_one(t, h_emb_.data());
+            }
             const auto th1 = clk::now();
             host_embed_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
         }
 
         bool prev_has_gpu = false;
         bool prev_has_cpu = false;
+        std::vector<TokWeight> exp_toks[256];
+        static const bool use_fused_wn =
+            (env_u32_hex_or_dec("QWEN4_HC_FUSE_WN", 1u) != 0u) &&
+            ((cfg_.n_embd & 3u) == 0u) &&
+            (pipes_.hc_prefill_ops.pipeline != VK_NULL_HANDLE);
 
         for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
             const VkLayerWeights& lw = layers_[l];
@@ -2593,30 +4164,52 @@ void VkQwen4Model::forward_prefill(
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(pf_cmd_a)");
 
-            tpool.reset(cmd_a, 0, 128);
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u);
+            const bool emit_ts = (profile_timestamps_ || trace || do_pf_prof);
+            if (emit_ts) {
+                tpool.reset(cmd_a, 0, 128);
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u);
+            }
 
+            bool attn_norm_done = false;
             if (l == 0) {
-                VkBufferCopy copy_r{};
-                copy_r.srcOffset = rb_pf_init_R_.buffer_offset;
-                copy_r.dstOffset = pf_R_buf_off_;
-                copy_r.size      = static_cast<uint64_t>(B) * D * sizeof(float);
-                vkCmdCopyBuffer(cmd_a, rb_pf_init_R_.buffer, pf_R_buf_, 1, &copy_r);
-                ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+                EmbBcastPC epc{};
+                epc.src_ptr = rb_pf_init_R_.addr;
+                epc.dst_ptr = pf_R_addr_;
+                epc.N = N;
+                epc.HC = HC;
+                epc.B = B;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.emb_bcast.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.emb_bcast.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(epc), &epc);
+                vkCmdDispatch(cmd_a, div_ceil(N >> 2u, 128u), B, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) {
+                    tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 20u);
+                    tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 21u);
+                }
             } else {
                 cmd_split_moe_merge_batch(cmd_a, B, prev_has_gpu, prev_has_cpu);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 20u);
 
-                cmd_hc_write_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr, LR + HC);
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (use_fused_wn && !lw.has_ple) {
+                    cmd_hc_write_read_norm_batch(
+                        cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr,
+                        lw.hc_attn_norm.addr, pf_xn_addr_, pf_xn_f16_addr_, LR + HC,
+                        do_pf_prof ? 30 : 0);
+                    attn_norm_done = true;
+                } else {
+                    cmd_hc_write_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr, LR + HC);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                }
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 21u);
             }
 
             if (lw.has_ple) {
                 cmd_f32_to_f16(cmd_a, rb_pf_ple_emb_.addr, pf_mixed_f16_addr_, B * N);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
-                cmd_coop_proj(cmd_a, lw.ple_key,   pf_mixed_f16_addr_, B, N, D, ple_key_raw);
-                cmd_coop_proj(cmd_a, lw.ple_value, pf_mixed_f16_addr_, B, N, N, pf_mixed_addr_);
+                cmd_coop_proj(cmd_a, lw.ple_key,   pf_mixed_f16_addr_, B, N, D, ple_key_raw, false);
+                cmd_coop_proj(cmd_a, lw.ple_value, pf_mixed_f16_addr_, B, N, N, pf_mixed_addr_, true);
 
                 RmsNormPC rnq{};
                 rnq.x_ptr = pf_R_addr_;
@@ -2684,14 +4277,17 @@ void VkQwen4Model::forward_prefill(
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
             }
 
+            if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 10u);
             cmd_hc_read_batch(cmd_a, B, pf_R_addr_, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
-                              true, pf_mixed_addr_, pf_mixed_f16_addr_);
+                              true, 0ull, pf_mixed_f16_addr_, do_pf_prof ? 30 : 0, attn_norm_done);
+            if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 11u);
 
             if (lw.is_recurrent) {
                 cmd_coop_proj(cmd_a, lw.attn_qkv_gate, pf_mixed_f16_addr_, B, N,
-                              cfg_.ssm_conv_channels + cfg_.ssm_inner, gdn_qkv_z);
+                              cfg_.ssm_conv_channels + cfg_.ssm_inner, gdn_qkv_z, false);
                 cmd_coop_proj(cmd_a, lw.ssm_beta_alpha, pf_mixed_f16_addr_, B, N,
-                              2u * cfg_.ssm_v_heads, gdn_ba);
+                              2u * cfg_.ssm_v_heads, gdn_ba, true);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 12u);
 
                 GdnPrefillPC gp{};
                 gp.qkv_z_ptr       = gdn_qkv_z;
@@ -2712,31 +4308,44 @@ void VkQwen4Model::forward_prefill(
                 vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
                 vkCmdDispatch(cmd_a, cfg_.ssm_conv_channels / 128u, B, 1);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 16u);
 
                 gp.mode = 2u;
                 vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
                 vkCmdDispatch(cmd_a, cfg_.ssm_conv_channels / 128u, 1, 1);
 
-                gp.mode = 1u;
-                vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
-                vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, 4, 1);
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                static const uint32_t gdn_zbar = env_u32_hex_or_dec("QWEN4_GDN_ZBAR", 2u); // 0=orig, !=0=c4 zero-barrier
+                if (gdn_zbar != 0u && B >= 4u) {
+                    gp.mode = 1u;
+                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.gdn_prefill_zbar_c4.pipeline);
+                    vkCmdPushConstants(cmd_a, pipes_.gdn_prefill_zbar_c4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+                    vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, 8u, 1);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.gdn_prefill.pipeline);
+                } else {
+                    gp.mode = 1u;
+                    vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+                    vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, 4, 1);
+                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                }
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 17u);
 
-                gp.mode = 3u;
+                gp.mode = 4u;
+                gp.y_out_ptr = gdn_y_f16;
                 vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
                 vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, B, 1);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-                cmd_f32_to_f16(cmd_a, gdn_y_out, gdn_y_f16, B * cfg_.ssm_inner);
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 13u);
 
                 cmd_coop_proj(cmd_a, lw.ssm_out, gdn_y_f16, B, cfg_.ssm_inner, N, pf_block_out_addr_);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 14u);
             } else {
-                cmd_coop_proj(cmd_a, lw.attn_q,         pf_mixed_f16_addr_, B, N, cfg_.n_head * 2u * cfg_.head_dim,   qsa_q_full);
-                cmd_coop_proj(cmd_a, lw.attn_k,         pf_mixed_f16_addr_, B, N, cfg_.n_head_kv * cfg_.head_dim,     qsa_k_cur);
-                cmd_coop_proj(cmd_a, lw.attn_v,         pf_mixed_f16_addr_, B, N, cfg_.n_head_kv * cfg_.v_head_dim,   qsa_v_cur);
-                cmd_coop_proj(cmd_a, lw.indexer_q_proj, pf_mixed_f16_addr_, B, N, cfg_.idx_n_head * cfg_.idx_dim,     qsa_idx_q_raw);
-                cmd_coop_proj(cmd_a, lw.indexer_k_proj, pf_mixed_f16_addr_, B, N, cfg_.idx_dim,                       qsa_idx_k_raw);
+                cmd_coop_proj(cmd_a, lw.attn_q,         pf_mixed_f16_addr_, B, N, cfg_.n_head * 2u * cfg_.head_dim,   qsa_q_full,    false);
+                cmd_coop_proj(cmd_a, lw.attn_k,         pf_mixed_f16_addr_, B, N, cfg_.n_head_kv * cfg_.head_dim,     qsa_k_cur,     false);
+                cmd_coop_proj(cmd_a, lw.attn_v,         pf_mixed_f16_addr_, B, N, cfg_.n_head_kv * cfg_.v_head_dim,   qsa_v_cur,     false);
+                cmd_coop_proj(cmd_a, lw.indexer_q_proj, pf_mixed_f16_addr_, B, N, cfg_.idx_n_head * cfg_.idx_dim,     qsa_idx_q_raw, false);
+                cmd_coop_proj(cmd_a, lw.indexer_k_proj, pf_mixed_f16_addr_, B, N, cfg_.idx_dim,                       qsa_idx_k_raw, true);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 12u);
 
                 QsaPrefillPC qp{};
                 qp.q_full_ptr        = qsa_q_full;
@@ -2783,6 +4392,7 @@ void VkQwen4Model::forward_prefill(
                 vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
                 vkCmdDispatch(cmd_a, 1, 1, 1);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 16u);
 
                 const uint32_t max_n_bid = (pos0 + B) >> 2u;
                 const bool use_sparse = (max_n_bid > kMaxSparseBlocks);
@@ -2791,37 +4401,98 @@ void VkQwen4Model::forward_prefill(
                     vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
                     vkCmdDispatch(cmd_a, div_ceil(max_n_bid, 4u), B, 1);
                     ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 17u);
 
                     ip.mode = 2u;
                     vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
                     vkCmdDispatch(cmd_a, B, 1, 1);
                     ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 18u);
+                } else if (do_pf_prof) {
+                    tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 17u);
+                    tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 18u);
                 }
 
-                qp.mode = 1u;
-                qp.use_sparse = use_sparse ? 1u : 0u;
-                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
-                vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-                vkCmdDispatch(cmd_a, cfg_.n_head, B, 1);
+                static const bool qsa_gqa8 = (env_u32_hex_or_dec("QWEN4_QSA_GQA8", 1u) != 0u);
+                static const bool qsa_fa = (env_u32_hex_or_dec("QWEN4_QSA_FA", 1u) != 0u);
+                const bool use_fa = qsa_fa && (B >= 8u) && (pipes_.qsa_prefill_fa.pipeline != VK_NULL_HANDLE);
+                if (use_fa) {
+                    qp.mode = 0u;
+                    qp.use_sparse = use_sparse ? 1u : 0u;
+                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_fa.pipeline);
+                    vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_fa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                    vkCmdDispatch(cmd_a, cfg_.n_head_kv, use_sparse ? B : div_ceil(B, 2u), 1);
+                } else {
+                    const bool use_gqa8 = qsa_gqa8 && (B >= 8u);
+                    qp.mode = use_gqa8 ? 2u : 1u;
+                    qp.use_sparse = use_sparse ? 1u : 0u;
+                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+                    vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                    vkCmdDispatch(cmd_a, use_gqa8 ? cfg_.n_head_kv : cfg_.n_head, B, 1);
+                }
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 19u);
 
                 cmd_f32_to_f16(cmd_a, qsa_attn_out, qsa_attn_f16, B * cfg_.n_head * cfg_.v_head_dim);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 13u);
 
                 cmd_coop_proj(cmd_a, lw.attn_output, qsa_attn_f16, B,
                               cfg_.n_head * cfg_.v_head_dim, N, pf_block_out_addr_);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 14u);
             }
 
-            cmd_hc_write_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr, LR + HC);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            bool ffn_norm_done = false;
+            if (use_fused_wn) {
+                cmd_hc_write_read_norm_batch(
+                    cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr,
+                    lw.hc_ffn_norm.addr, pf_xn_addr_, pf_xn_f16_addr_, LR + HC,
+                    do_pf_prof ? 40 : 0);
+                ffn_norm_done = true;
+            } else {
+                cmd_hc_write_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr, LR + HC);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            }
+            if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 22u);
 
             cmd_hc_read_batch(cmd_a, B, pf_R_addr_, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
-                              true, pf_mixed_addr_, pf_mixed_f16_addr_);
+                              true, pf_mixed_addr_, pf_mixed_f16_addr_, do_pf_prof ? 40 : 0, ffn_norm_done);
+            if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 15u);
 
-            cmd_coop_proj(cmd_a, lw.ffn_gate_inp,       pf_mixed_f16_addr_, B, N, cfg_.n_expert,   pf_router_logits);
-            cmd_coop_proj(cmd_a, lw.ffn_gate_shexp,     pf_mixed_f16_addr_, B, N, cfg_.n_ff_shexp, pf_sh_gate);
-            cmd_coop_proj(cmd_a, lw.ffn_up_shexp,       pf_mixed_f16_addr_, B, N, cfg_.n_ff_shexp, pf_sh_up);
-            cmd_coop_proj(cmd_a, lw.ffn_gate_inp_shexp, pf_mixed_f16_addr_, B, N, 1u,              pf_sh_scalar);
+            auto record_shared_expert = [&](VkCommandBuffer cmd, bool emit_aud) {
+                cmd_coop_proj(cmd, lw.ffn_gate_shexp,     pf_mixed_f16_addr_, B, N, cfg_.n_ff_shexp, pf_sh_gate,   false);
+                cmd_coop_proj(cmd, lw.ffn_up_shexp,       pf_mixed_f16_addr_, B, N, cfg_.n_ff_shexp, pf_sh_up,     false);
+                cmd_coop_proj(cmd, lw.ffn_gate_inp_shexp, pf_mixed_f16_addr_, B, N, 1u,              pf_sh_scalar, true);
+                if (emit_aud) tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 24u);
+
+                SiluMulPC sm0{};
+                sm0.a_ptr   = pf_sh_gate;
+                sm0.b_ptr   = pf_sh_up;
+                sm0.out_ptr = pf_sh_gate;
+                sm0.N       = cfg_.n_ff_shexp;
+                sm0.mode    = 0u;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
+                vkCmdPushConstants(cmd, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
+                vkCmdDispatch(cmd, div_ceil(cfg_.n_ff_shexp, 128u), B, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                cmd_f32_to_f16(cmd, pf_sh_gate, pf_sh_gate_f16, B * cfg_.n_ff_shexp);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+                if (emit_aud) tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 26u);
+
+                cmd_coop_proj(cmd, lw.ffn_down_shexp, pf_sh_gate_f16, B, cfg_.n_ff_shexp, N, pf_sh_out, false);
+            };
+
+            cmd_coop_proj(cmd_a, lw.ffn_gate_inp, pf_mixed_f16_addr_, B, N, cfg_.n_expert, pf_router_logits, true);
+            if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 23u);
+            if (!pf_overlap_sh) {
+                cmd_coop_proj(cmd_a, lw.ffn_gate_shexp,     pf_mixed_f16_addr_, B, N, cfg_.n_ff_shexp, pf_sh_gate,   false);
+                cmd_coop_proj(cmd_a, lw.ffn_up_shexp,       pf_mixed_f16_addr_, B, N, cfg_.n_ff_shexp, pf_sh_up,     false);
+                cmd_coop_proj(cmd_a, lw.ffn_gate_inp_shexp, pf_mixed_f16_addr_, B, N, 1u,              pf_sh_scalar, true);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 24u);
+            } else if (do_pf_prof) {
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 24u);
+            }
 
             SoftmaxTopK8PC stpc{};
             stpc.logits_ptr     = pf_router_logits;
@@ -2830,13 +4501,13 @@ void VkQwen4Model::forward_prefill(
                 stpc.cache_map_ptr  = rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t);
                 stpc.layer_meta_ptr = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
                 stpc.moe_table_ptr  = 0;
-                stpc.mixed_hc_ptr   = hc_pf_mixed_.addr;
+                stpc.mixed_hc_ptr   = pf_async_mixed ? 0ull : hc_pf_mixed_.addr;
                 stpc.flags          = 1u;
             } else if (moe_mode_ == MoeExecMode::CpuAvx2Only) {
                 stpc.cache_map_ptr  = 0;
                 stpc.layer_meta_ptr = 0;
                 stpc.moe_table_ptr  = 0;
-                stpc.mixed_hc_ptr   = hc_pf_mixed_.addr;
+                stpc.mixed_hc_ptr   = pf_async_mixed ? 0ull : hc_pf_mixed_.addr;
                 stpc.flags          = 3u;
             } else {
                 stpc.cache_map_ptr  = 0;
@@ -2852,41 +4523,113 @@ void VkQwen4Model::forward_prefill(
             vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.softmax_topk8.pipeline);
             vkCmdPushConstants(cmd_a, pipes_.softmax_topk8.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stpc), &stpc);
             vkCmdDispatch(cmd_a, B, 1, 1);
+            if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 25u);
 
-            SiluMulPC sm0{};
-            sm0.a_ptr   = pf_sh_gate;
-            sm0.b_ptr   = pf_sh_up;
-            sm0.out_ptr = pf_sh_gate;
-            sm0.N       = cfg_.n_ff_shexp;
-            sm0.mode    = 0u;
-            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
-            vkCmdPushConstants(cmd_a, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
-            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 128u), B, 1);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            if (!pf_overlap_sh) {
+                SiluMulPC sm0{};
+                sm0.a_ptr   = pf_sh_gate;
+                sm0.b_ptr   = pf_sh_up;
+                sm0.out_ptr = pf_sh_gate;
+                sm0.N       = cfg_.n_ff_shexp;
+                sm0.mode    = 0u;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
+                vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 128u), B, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
-            cmd_f32_to_f16(cmd_a, pf_sh_gate, pf_sh_gate_f16, B * cfg_.n_ff_shexp);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                cmd_f32_to_f16(cmd_a, pf_sh_gate, pf_sh_gate_f16, B * cfg_.n_ff_shexp);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 26u);
 
-            cmd_coop_proj(cmd_a, lw.ffn_down_shexp, pf_sh_gate_f16, B, cfg_.n_ff_shexp, N, pf_sh_out);
+                cmd_coop_proj(cmd_a, lw.ffn_down_shexp, pf_sh_gate_f16, B, cfg_.n_ff_shexp, N, pf_sh_out);
+            } else if (do_pf_prof) {
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 26u);
+            }
             ctx_->cmd_barrier_compute_to_host(cmd_a);
 
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 1u);
+            if (emit_ts) {
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 1u);
+            }
             vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(pf_cmd_a)");
 
             const uint64_t done_a = ctx_->submit_compute_async(cmd_a);
             ctx_->wait_compute(done_a);
+            const auto t_post_a0 = clk::now();
 
-            const auto dticks = tpool.read_ticks(0, 2);
-            if (dticks[1] >= dticks[0]) {
-                gpu_dense_ms += tpool.ticks_to_ms(dticks[1] - dticks[0]);
+            if (profile_timestamps_ || trace || do_pf_prof) {
+                const auto dticks = tpool.read_ticks(0, 2);
+                if (dticks[1] >= dticks[0]) {
+                    gpu_dense_ms += tpool.ticks_to_ms(dticks[1] - dticks[0]);
+                }
+            }
+            if (do_pf_prof) {
+                const auto st = tpool.read_ticks(10, 6);
+                const auto hca = tpool.read_ticks(30, 6);
+                const auto hcf = tpool.read_ticks(40, 6);
+                auto add_hc_span = [&](int idx, uint64_t a, uint64_t b) {
+                    if (b >= a) pf_hc_ms[idx] += tpool.ticks_to_ms(b - a);
+                };
+                add_hc_span(0, hca[0], hca[1]);
+                add_hc_span(1, hca[1], hca[2]);
+                add_hc_span(2, hca[2], hca[3]);
+                add_hc_span(3, hca[3], hca[4]);
+                add_hc_span(4, hca[4], hca[5]);
+                add_hc_span(5, hcf[0], hcf[1]);
+                add_hc_span(6, hcf[1], hcf[2]);
+                add_hc_span(7, hcf[2], hcf[3]);
+                add_hc_span(8, hcf[3], hcf[4]);
+                add_hc_span(9, hcf[4], hcf[5]);
+                const auto dt0 = tpool.read_ticks(0, 2);
+                auto add_ms = [&](int idx, uint64_t a, uint64_t b) {
+                    if (b >= a) pf_sec_ms[idx] += tpool.ticks_to_ms(b - a);
+                };
+                add_ms(0, dt0[0], st[0]);
+                add_ms(1, st[0], st[1]);
+                if (lw.is_recurrent) {
+                    add_ms(2, st[1], st[2]);
+                    add_ms(3, st[2], st[3]);
+                    add_ms(4, st[3], st[4]);
+                    const auto sb = tpool.read_ticks(16, 2);
+                    if (sb[0] >= st[2]) pf_sub_ms[0] += tpool.ticks_to_ms(sb[0] - st[2]);
+                    if (sb[1] >= sb[0]) pf_sub_ms[1] += tpool.ticks_to_ms(sb[1] - sb[0]);
+                    if (st[3] >= sb[1]) pf_sub_ms[2] += tpool.ticks_to_ms(st[3] - sb[1]);
+                } else {
+                    add_ms(5, st[1], st[2]);
+                    add_ms(6, st[2], st[3]);
+                    add_ms(7, st[3], st[4]);
+                    const auto sb = tpool.read_ticks(16, 4);
+                    if (sb[0] >= st[2]) pf_sub_ms[3] += tpool.ticks_to_ms(sb[0] - st[2]);
+                    if (sb[1] >= sb[0]) pf_sub_ms[4] += tpool.ticks_to_ms(sb[1] - sb[0]);
+                    if (sb[2] >= sb[1]) pf_sub_ms[5] += tpool.ticks_to_ms(sb[2] - sb[1]);
+                    if (sb[3] >= sb[2]) pf_sub_ms[6] += tpool.ticks_to_ms(sb[3] - sb[2]);
+                    if (st[3] >= sb[3]) pf_sub_ms[7] += tpool.ticks_to_ms(st[3] - sb[3]);
+                }
+                add_ms(8, st[4], st[5]);
+                add_ms(9, st[5], dt0[1]);
+                const auto au = tpool.read_ticks(20, 7);
+                if (au[0] >= dt0[0]) pf_aud_ms[0] += tpool.ticks_to_ms(au[0] - dt0[0]);
+                if (au[1] >= au[0])  pf_aud_ms[1] += tpool.ticks_to_ms(au[1] - au[0]);
+                if (st[0] >= au[1])  pf_aud_ms[2] += tpool.ticks_to_ms(st[0] - au[1]);
+                if (au[2] >= st[4])  pf_aud_ms[3] += tpool.ticks_to_ms(au[2] - st[4]);
+                if (st[5] >= au[2])  pf_aud_ms[4] += tpool.ticks_to_ms(st[5] - au[2]);
+                if (au[3] >= st[5])  pf_aud_ms[5] += tpool.ticks_to_ms(au[3] - st[5]);
+                if (au[4] >= au[3])  pf_aud_ms[6] += tpool.ticks_to_ms(au[4] - au[3]);
+                if (au[5] >= au[4])  pf_aud_ms[7] += tpool.ticks_to_ms(au[5] - au[4]);
+                if (au[6] >= au[5])  pf_aud_ms[8] += tpool.ticks_to_ms(au[6] - au[5]);
+                if (dt0[1] >= au[6]) pf_aud_ms[9] += tpool.ticks_to_ms(dt0[1] - au[6]);
             }
 
+            const auto t_plan0 = clk::now();
+            pf_gap_post_a_ms += std::chrono::duration<double, std::milli>(t_plan0 - t_post_a0).count();
             // Read B RouterReadback entries and group tokens by routed expert
             const auto* rbs = static_cast<const RouterReadback*>(hc_pf_router_.mapped);
+            static std::vector<RouterReadback> h_rbs;
+            h_rbs.resize(B);
+            std::memcpy(h_rbs.data(), rbs, static_cast<size_t>(B) * sizeof(RouterReadback));
             uint32_t counts[256] = {};
-            std::vector<TokWeight> exp_toks[256];
+            for (auto& v : exp_toks) v.clear();
             for (uint32_t t = 0; t < B; ++t) {
-                const RouterReadback& r = rbs[t];
+                const RouterReadback& r = h_rbs[t];
                 for (uint32_t k = 0; k < cfg_.n_expert_used; ++k) {
                     const uint32_t eid = r.top_ids[k];
                     counts[eid] += 1u;
@@ -2895,12 +4638,18 @@ void VkQwen4Model::forward_prefill(
             }
 
             PrefillExpertPlan plan{};
-            std::vector<MicroBatch> hit_mbs;
-            std::vector<MicroBatch> stream_mbs;
-            std::vector<uint32_t> hit_slots;
-            std::vector<uint32_t> cpu_exp_ids;
-            std::vector<uint32_t> cpu_tok_ids;
-            std::vector<float>    cpu_weights;
+            static std::vector<MicroBatch> hit_mbs;
+            static std::vector<MicroBatch> stream_mbs;
+            static std::vector<uint32_t> hit_slots;
+            static std::vector<uint32_t> cpu_exp_ids;
+            static std::vector<uint32_t> cpu_tok_ids;
+            static std::vector<float>    cpu_weights;
+            hit_mbs.clear();
+            stream_mbs.clear();
+            hit_slots.clear();
+            cpu_exp_ids.clear();
+            cpu_tok_ids.clear();
+            cpu_weights.clear();
 
             const uint64_t row_bytes_g = lw.ffn_gate_exps->row_bytes() * lw.ffn_gate_exps->ne[1];
             const uint64_t row_bytes_u = lw.ffn_up_exps->row_bytes() * lw.ffn_up_exps->ne[1];
@@ -2928,30 +4677,37 @@ void VkQwen4Model::forward_prefill(
             if (moe_mode_ == MoeExecMode::HybridSplitCache) {
                 plan = expert_cache_->plan_prefill_access(l, counts);
                 hit_slots.reserve(plan.hits.size());
+                const uint64_t exp_bytes_l = row_bytes_g + row_bytes_u + row_bytes_d;
 
-                std::vector<MbExpertSpec> hit_specs;
+                static std::vector<MbExpertSpec> hit_specs;
+                hit_specs.clear();
                 hit_specs.reserve(plan.hits.size());
                 for (const auto& h : plan.hits) {
                     total_hits += h.token_count;
                     hit_slots.push_back(h.cache_slot);
                     hit_specs.push_back({h.expert_id, h.gate_addr, h.up_addr, h.down_addr, 0u, h.token_count});
+                    if (do_pf_prof) { ++pf_hit_exp_cnt; pf_hit_bytes += exp_bytes_l; }
                 }
                 append_mb(hit_mbs, hit_specs);
 
-                std::vector<PrefillMissExpert> misses_sorted = plan.misses;
+                static std::vector<PrefillMissExpert> misses_sorted;
+                misses_sorted = plan.misses;
                 std::sort(misses_sorted.begin(), misses_sorted.end(), [](const auto& a, const auto& b) {
                     if (a.token_count != b.token_count) return a.token_count > b.token_count;
                     return a.expert_id < b.expert_id;
                 });
 
-                std::vector<MbExpertSpec> stream_specs;
+                static std::vector<MbExpertSpec> stream_specs;
+                stream_specs.clear();
                 for (const auto& m : misses_sorted) {
                     total_misses += m.token_count;
-                    if (m.token_count >= 3u) {
+                    if (m.token_count >= pf_stream_min_tok) {
                         ++total_stream;
                         stream_specs.push_back({m.expert_id, 0, 0, 0, 0u, m.token_count});
+                        if (do_pf_prof) pf_stream_bytes += exp_bytes_l;
                     } else {
                         ++total_cpu_miss;
+                        if (do_pf_prof) pf_cpu_exp_bytes += exp_bytes_l;
                         for (const auto& tw : exp_toks[m.expert_id]) {
                             cpu_exp_ids.push_back(m.expert_id);
                             cpu_tok_ids.push_back(tw.tok);
@@ -2982,11 +4738,24 @@ void VkQwen4Model::forward_prefill(
                 }
             }
 
+            if (do_pf_prof) {
+                auto bucket = [](uint32_t c) -> int {
+                    return (c <= 32u) ? 0 : (c <= 64u) ? 1 : (c <= 128u) ? 2 : (c <= 256u) ? 3 : 4;
+                };
+                for (const auto& mb : hit_mbs) {
+                    for (const auto& sp : mb.experts) ++pf_hit_p_hist[bucket(sp.pair_count)];
+                }
+                for (const auto& mb : stream_mbs) {
+                    for (const auto& sp : mb.experts) ++pf_str_p_hist[bucket(sp.pair_count)];
+                }
+            }
+
             if (hit_mbs.size() + stream_mbs.size() > kMaxPrefillMicroBatches) {
                 throw std::runtime_error("Prefill micro-batch count exceeds kMaxPrefillMicroBatches");
             }
 
             auto fill_mb_rebar = [&](uint32_t mb_idx, MicroBatch& mb) {
+                const auto tf0 = do_pf_prof ? clk::now() : clk::time_point{};
                 auto* ptrs_u64 = reinterpret_cast<uint64_t*>(
                     static_cast<uint8_t*>(rb_pf_mb_ptrs_.mapped) + static_cast<size_t>(mb_idx) * 256ull);
                 uint32_t* toks_u32 = static_cast<uint32_t*>(rb_pf_mb_toks_.mapped) + mb.tok_cursor_base;
@@ -2994,7 +4763,7 @@ void VkQwen4Model::forward_prefill(
                     static_cast<uint8_t*>(rb_pf_mb_scatter_.mapped) + static_cast<size_t>(mb_idx) * scatter_stride);
 
                 for (uint32_t t = 0; t < B; ++t) {
-                    scatter_ent[t].count = 0u;
+                    h_scatter[t].count = 0u;
                 }
 
                 uint32_t local_p = 0;
@@ -3006,13 +4775,15 @@ void VkQwen4Model::forward_prefill(
 
                     for (const auto& tw : exp_toks[sp.expert_id]) {
                         toks_u32[local_p] = tw.tok;
-                        TokScatterEntry& se = scatter_ent[tw.tok];
+                        TokScatterEntry& se = h_scatter[tw.tok];
                         se.pair_idx[se.count] = local_p;
                         se.weights[se.count]  = tw.weight;
                         ++se.count;
                         ++local_p;
                     }
                 }
+                std::memcpy(scatter_ent, h_scatter.data(), static_cast<size_t>(B) * sizeof(TokScatterEntry));
+                if (do_pf_prof) pf_fill_ms += std::chrono::duration<double, std::milli>(clk::now() - tf0).count();
             };
 
             auto record_mb_gpu = [&](VkCommandBuffer cmd, uint32_t mb_idx, uint32_t mb_global_idx, const MicroBatch& mb) {
@@ -3025,7 +4796,7 @@ void VkQwen4Model::forward_prefill(
                 const VkDeviceAddress scatter_base = rb_pf_mb_scatter_.addr + static_cast<uint64_t>(mb_idx) * scatter_stride;
                 const uint32_t n_e = static_cast<uint32_t>(mb.experts.size());
 
-                // 1. Gather mixed[tok] -> F16 + Dequant IQ gate weights
+                // 1. Gather mixed[tok] -> F16 (+ optional legacy IQ dequant)
                 MoeBatchOpsPC gp0{};
                 gp0.a_ptr   = pf_mixed_addr_;
                 gp0.b_ptr   = toks_base;
@@ -3037,74 +4808,133 @@ void VkQwen4Model::forward_prefill(
                 vkCmdPushConstants(cmd, pipes_.moe_batch_ops.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp0), &gp0);
                 vkCmdDispatch(cmd, div_ceil(N, 128u), mb.total_pairs, 1);
 
-                DequantIqPC dq_g{};
-                dq_g.src_ptrs_ptr = ptrs_base + 0ull;
-                dq_g.dst_f16_ptr  = pf_w_f16_addr_;
-                dq_g.grid_ptr     = iq_luts_.grid_for(lw.ffn_gate_exps->type);
-                dq_g.signs_ptr    = iq_luts_.ksigns_iq2xs;
-                dq_g.K            = N;
-                dq_g.N            = FFN;
-                dq_g.qtype        = static_cast<uint32_t>(lw.ffn_gate_exps->type);
-                dq_g.n_experts    = n_e;
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.dequant_iq_f16.pipeline);
-                vkCmdPushConstants(cmd, pipes_.dequant_iq_f16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dq_g), &dq_g);
-                vkCmdDispatch(cmd, div_ceil(FFN, 4u), n_e, 1);
-                ctx_->cmd_barrier_compute_to_compute(cmd);
+                static const bool allow_bm64_iq = (env_u32_hex_or_dec("QWEN4_COOP_BM64_IQ", 1u) != 0u);
+                static const bool allow_bm128_iq = (env_u32_hex_or_dec("QWEN4_COOP_BM128_IQ", 1u) != 0u);
+                auto iq_bm128_for = [&](GgmlType t) -> const ComputePipeline* {
+                    switch (t) {
+                        case GgmlType::IQ3_S:   return &pipes_.coop_gemm_iq3_s_bm128;
+                        case GgmlType::IQ3_XXS: return &pipes_.coop_gemm_iq3_xxs_bm128;
+                        case GgmlType::IQ2_XXS: return &pipes_.coop_gemm_iq2_xxs_bm128;
+                        case GgmlType::IQ2_XS:  return &pipes_.coop_gemm_iq2_xs_bm128;
+                        case GgmlType::IQ2_S:   return &pipes_.coop_gemm_iq2_s_nolut_bm128;
+                        case GgmlType::IQ1_M:   return &pipes_.coop_gemm_iq1_m_nolut_bm128;
+                        default: return nullptr;
+                    }
+                };
+                const ComputePipeline* fused_gu32  = coop_gemm_iq_for(lw.ffn_gate_exps->type, false);
+                const ComputePipeline* fused_gu64  = coop_gemm_iq_for(lw.ffn_gate_exps->type, true);
+                const ComputePipeline* fused_gu128 = allow_bm128_iq ? iq_bm128_for(lw.ffn_gate_exps->type) : nullptr;
+                const ComputePipeline* fused_dn32  = coop_gemm_iq_for(lw.ffn_down_exps->type, false);
+                const ComputePipeline* fused_dn64  = coop_gemm_iq_for(lw.ffn_down_exps->type, true);
+                const ComputePipeline* fused_dn128 = allow_bm128_iq ? iq_bm128_for(lw.ffn_down_exps->type) : nullptr;
+                const bool use_fused_gu = (fused_gu32 != nullptr && fused_gu32->pipeline != VK_NULL_HANDLE);
+                const bool use_fused_dn = (fused_dn32 != nullptr && fused_dn32->pipeline != VK_NULL_HANDLE);
 
-                // 2. CoopMatrix gate GEMMs
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.coop_gemm.pipeline);
-                for (uint32_t e = 0; e < n_e; ++e) {
-                    const MbExpertSpec& sp = mb.experts[e];
-                    CoopGemmPC cpc{};
-                    cpc.a_ptr = pf_moe_x_f16 + static_cast<uint64_t>(sp.pair_off) * N * sizeof(uint16_t);
-                    cpc.b_ptr = pf_w_f16_addr_ + static_cast<uint64_t>(e) * FFN * N * sizeof(uint16_t);
-                    cpc.c_ptr = pf_moe_gate + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(float);
-                    cpc.M     = sp.pair_count;
-                    cpc.N     = FFN;
-                    cpc.K     = N;
-                    cpc.lda   = N;
-                    cpc.ldb   = N;
-                    cpc.ldc   = FFN;
-                    vkCmdPushConstants(cmd, pipes_.coop_gemm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
-                    vkCmdDispatch(cmd, div_ceil(FFN, 64u), div_ceil(sp.pair_count, 32u), 1);
+                if (use_fused_gu) {
+                    // Wait only for gather -> pf_moe_x_f16, then launch Gate AND Up back-to-back with no barrier!
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                    const VkDeviceAddress grid_gu = iq_luts_.grid_for(lw.ffn_gate_exps->type);
+                    VkPipeline cur_pipe = VK_NULL_HANDLE;
+                    for (uint32_t e = 0; e < n_e; ++e) {
+                        const MbExpertSpec& sp = mb.experts[e];
+                        const bool use128 = fused_gu128 && (fused_gu128->pipeline != VK_NULL_HANDLE) && (sp.pair_count > 64u);
+                        const bool use64 = !use128 && allow_bm64_iq && (sp.pair_count > 32u);
+                        const ComputePipeline* p_gu = use128 ? fused_gu128 : (use64 ? fused_gu64 : fused_gu32);
+                        if (p_gu->pipeline != cur_pipe) {
+                            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_gu->pipeline);
+                            cur_pipe = p_gu->pipeline;
+                        }
+                        const uint32_t grid_y = div_ceil(sp.pair_count, use128 ? 128u : (use64 ? 64u : 32u));
+                        CoopGemmIqPC cpc{};
+                        cpc.a_ptr     = pf_moe_x_f16 + static_cast<uint64_t>(sp.pair_off) * N * sizeof(uint16_t);
+                        cpc.b_ptr     = sp.gate_addr;
+                        cpc.c_ptr     = pf_moe_gate + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(float);
+                        cpc.grid_ptr  = grid_gu;
+                        cpc.signs_ptr = iq_luts_.ksigns_iq2xs;
+                        cpc.M         = sp.pair_count;
+                        cpc.N         = FFN;
+                        cpc.K         = N;
+                        cpc.lda       = N;
+                        cpc.ldc       = FFN;
+                        vkCmdPushConstants(cmd, p_gu->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+                        vkCmdDispatch(cmd, div_ceil(FFN, 64u), grid_y, 1);
+
+                        cpc.b_ptr = sp.up_addr;
+                        cpc.c_ptr = pf_moe_up + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(float);
+                        vkCmdPushConstants(cmd, p_gu->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+                        vkCmdDispatch(cmd, div_ceil(FFN, 64u), grid_y, 1);
+                    }
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                } else {
+                    DequantIqPC dq_g{};
+                    dq_g.src_ptrs_ptr = ptrs_base + 0ull;
+                    dq_g.dst_f16_ptr  = pf_w_f16_addr_;
+                    dq_g.grid_ptr     = iq_luts_.grid_for(lw.ffn_gate_exps->type);
+                    dq_g.signs_ptr    = iq_luts_.ksigns_iq2xs;
+                    dq_g.K            = N;
+                    dq_g.N            = FFN;
+                    dq_g.qtype        = static_cast<uint32_t>(lw.ffn_gate_exps->type);
+                    dq_g.n_experts    = n_e;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.dequant_iq_f16.pipeline);
+                    vkCmdPushConstants(cmd, pipes_.dequant_iq_f16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dq_g), &dq_g);
+                    vkCmdDispatch(cmd, div_ceil(FFN, 4u), n_e, 1);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                    // 2. CoopMatrix gate GEMMs
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.coop_gemm.pipeline);
+                    for (uint32_t e = 0; e < n_e; ++e) {
+                        const MbExpertSpec& sp = mb.experts[e];
+                        CoopGemmPC cpc{};
+                        cpc.a_ptr = pf_moe_x_f16 + static_cast<uint64_t>(sp.pair_off) * N * sizeof(uint16_t);
+                        cpc.b_ptr = pf_w_f16_addr_ + static_cast<uint64_t>(e) * FFN * N * sizeof(uint16_t);
+                        cpc.c_ptr = pf_moe_gate + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(float);
+                        cpc.M     = sp.pair_count;
+                        cpc.N     = FFN;
+                        cpc.K     = N;
+                        cpc.lda   = N;
+                        cpc.ldb   = N;
+                        cpc.ldc   = FFN;
+                        vkCmdPushConstants(cmd, pipes_.coop_gemm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+                        vkCmdDispatch(cmd, div_ceil(FFN, 64u), div_ceil(sp.pair_count, 32u), 1);
+                    }
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                    // 3. Dequant IQ up weights
+                    DequantIqPC dq_u{};
+                    dq_u.src_ptrs_ptr = ptrs_base + 64ull;
+                    dq_u.dst_f16_ptr  = pf_w_f16_addr_;
+                    dq_u.grid_ptr     = iq_luts_.grid_for(lw.ffn_up_exps->type);
+                    dq_u.signs_ptr    = iq_luts_.ksigns_iq2xs;
+                    dq_u.K            = N;
+                    dq_u.N            = FFN;
+                    dq_u.qtype        = static_cast<uint32_t>(lw.ffn_up_exps->type);
+                    dq_u.n_experts    = n_e;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.dequant_iq_f16.pipeline);
+                    vkCmdPushConstants(cmd, pipes_.dequant_iq_f16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dq_u), &dq_u);
+                    vkCmdDispatch(cmd, div_ceil(FFN, 4u), n_e, 1);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                    // 4. CoopMatrix up GEMMs
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.coop_gemm.pipeline);
+                    for (uint32_t e = 0; e < n_e; ++e) {
+                        const MbExpertSpec& sp = mb.experts[e];
+                        CoopGemmPC cpc{};
+                        cpc.a_ptr = pf_moe_x_f16 + static_cast<uint64_t>(sp.pair_off) * N * sizeof(uint16_t);
+                        cpc.b_ptr = pf_w_f16_addr_ + static_cast<uint64_t>(e) * FFN * N * sizeof(uint16_t);
+                        cpc.c_ptr = pf_moe_up + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(float);
+                        cpc.M     = sp.pair_count;
+                        cpc.N     = FFN;
+                        cpc.K     = N;
+                        cpc.lda   = N;
+                        cpc.ldb   = N;
+                        cpc.ldc   = FFN;
+                        vkCmdPushConstants(cmd, pipes_.coop_gemm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+                        vkCmdDispatch(cmd, div_ceil(FFN, 64u), div_ceil(sp.pair_count, 32u), 1);
+                    }
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
                 }
-                ctx_->cmd_barrier_compute_to_compute(cmd);
 
-                // 3. Dequant IQ up weights
-                DequantIqPC dq_u{};
-                dq_u.src_ptrs_ptr = ptrs_base + 64ull;
-                dq_u.dst_f16_ptr  = pf_w_f16_addr_;
-                dq_u.grid_ptr     = iq_luts_.grid_for(lw.ffn_up_exps->type);
-                dq_u.signs_ptr    = iq_luts_.ksigns_iq2xs;
-                dq_u.K            = N;
-                dq_u.N            = FFN;
-                dq_u.qtype        = static_cast<uint32_t>(lw.ffn_up_exps->type);
-                dq_u.n_experts    = n_e;
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.dequant_iq_f16.pipeline);
-                vkCmdPushConstants(cmd, pipes_.dequant_iq_f16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dq_u), &dq_u);
-                vkCmdDispatch(cmd, div_ceil(FFN, 4u), n_e, 1);
-                ctx_->cmd_barrier_compute_to_compute(cmd);
-
-                // 4. CoopMatrix up GEMMs
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.coop_gemm.pipeline);
-                for (uint32_t e = 0; e < n_e; ++e) {
-                    const MbExpertSpec& sp = mb.experts[e];
-                    CoopGemmPC cpc{};
-                    cpc.a_ptr = pf_moe_x_f16 + static_cast<uint64_t>(sp.pair_off) * N * sizeof(uint16_t);
-                    cpc.b_ptr = pf_w_f16_addr_ + static_cast<uint64_t>(e) * FFN * N * sizeof(uint16_t);
-                    cpc.c_ptr = pf_moe_up + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(float);
-                    cpc.M     = sp.pair_count;
-                    cpc.N     = FFN;
-                    cpc.K     = N;
-                    cpc.lda   = N;
-                    cpc.ldb   = N;
-                    cpc.ldc   = FFN;
-                    vkCmdPushConstants(cmd, pipes_.coop_gemm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
-                    vkCmdDispatch(cmd, div_ceil(FFN, 64u), div_ceil(sp.pair_count, 32u), 1);
-                }
-                ctx_->cmd_barrier_compute_to_compute(cmd);
-
-                // 5. SiLU(gate)*up -> F16 + Dequant IQ down weights
+                // 5. SiLU(gate)*up -> F16 (+ optional legacy IQ down dequant)
                 MoeBatchOpsPC sm1{};
                 sm1.a_ptr   = pf_moe_gate;
                 sm1.b_ptr   = pf_moe_up;
@@ -3116,38 +4946,69 @@ void VkQwen4Model::forward_prefill(
                 vkCmdPushConstants(cmd, pipes_.moe_batch_ops.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm1), &sm1);
                 vkCmdDispatch(cmd, div_ceil(mb.total_pairs * FFN, 128u), 1, 1);
 
-                DequantIqPC dq_d{};
-                dq_d.src_ptrs_ptr = ptrs_base + 128ull;
-                dq_d.dst_f16_ptr  = pf_w_f16_addr_;
-                dq_d.grid_ptr     = iq_luts_.grid_for(lw.ffn_down_exps->type);
-                dq_d.signs_ptr    = iq_luts_.ksigns_iq2xs;
-                dq_d.K            = FFN;
-                dq_d.N            = N;
-                dq_d.qtype        = static_cast<uint32_t>(lw.ffn_down_exps->type);
-                dq_d.n_experts    = n_e;
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.dequant_iq_f16.pipeline);
-                vkCmdPushConstants(cmd, pipes_.dequant_iq_f16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dq_d), &dq_d);
-                vkCmdDispatch(cmd, div_ceil(N, 4u), n_e, 1);
-                ctx_->cmd_barrier_compute_to_compute(cmd);
+                if (use_fused_dn) {
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                    const VkDeviceAddress grid_dn = iq_luts_.grid_for(lw.ffn_down_exps->type);
+                    VkPipeline cur_pipe = VK_NULL_HANDLE;
+                    for (uint32_t e = 0; e < n_e; ++e) {
+                        const MbExpertSpec& sp = mb.experts[e];
+                        const bool use128 = fused_dn128 && (fused_dn128->pipeline != VK_NULL_HANDLE) && (sp.pair_count > 64u);
+                        const bool use64 = !use128 && allow_bm64_iq && (sp.pair_count > 32u);
+                        const ComputePipeline* p_dn = use128 ? fused_dn128 : (use64 ? fused_dn64 : fused_dn32);
+                        if (p_dn->pipeline != cur_pipe) {
+                            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p_dn->pipeline);
+                            cur_pipe = p_dn->pipeline;
+                        }
+                        const uint32_t grid_y = div_ceil(sp.pair_count, use128 ? 128u : (use64 ? 64u : 32u));
+                        CoopGemmIqPC cpc{};
+                        cpc.a_ptr     = pf_moe_inter_f16 + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(uint16_t);
+                        cpc.b_ptr     = sp.down_addr;
+                        cpc.c_ptr     = pf_moe_down + static_cast<uint64_t>(sp.pair_off) * N * sizeof(float);
+                        cpc.grid_ptr  = grid_dn;
+                        cpc.signs_ptr = iq_luts_.ksigns_iq2xs;
+                        cpc.M         = sp.pair_count;
+                        cpc.N         = N;
+                        cpc.K         = FFN;
+                        cpc.lda       = FFN;
+                        cpc.ldc       = N;
+                        vkCmdPushConstants(cmd, p_dn->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+                        vkCmdDispatch(cmd, div_ceil(N, 64u), grid_y, 1);
+                    }
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                } else {
+                    DequantIqPC dq_d{};
+                    dq_d.src_ptrs_ptr = ptrs_base + 128ull;
+                    dq_d.dst_f16_ptr  = pf_w_f16_addr_;
+                    dq_d.grid_ptr     = iq_luts_.grid_for(lw.ffn_down_exps->type);
+                    dq_d.signs_ptr    = iq_luts_.ksigns_iq2xs;
+                    dq_d.K            = FFN;
+                    dq_d.N            = N;
+                    dq_d.qtype        = static_cast<uint32_t>(lw.ffn_down_exps->type);
+                    dq_d.n_experts    = n_e;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.dequant_iq_f16.pipeline);
+                    vkCmdPushConstants(cmd, pipes_.dequant_iq_f16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dq_d), &dq_d);
+                    vkCmdDispatch(cmd, div_ceil(N, 4u), n_e, 1);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
 
-                // 6. CoopMatrix down GEMMs
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.coop_gemm.pipeline);
-                for (uint32_t e = 0; e < n_e; ++e) {
-                    const MbExpertSpec& sp = mb.experts[e];
-                    CoopGemmPC cpc{};
-                    cpc.a_ptr = pf_moe_inter_f16 + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(uint16_t);
-                    cpc.b_ptr = pf_w_f16_addr_ + static_cast<uint64_t>(e) * N * FFN * sizeof(uint16_t);
-                    cpc.c_ptr = pf_moe_down + static_cast<uint64_t>(sp.pair_off) * N * sizeof(float);
-                    cpc.M     = sp.pair_count;
-                    cpc.N     = N;
-                    cpc.K     = FFN;
-                    cpc.lda   = FFN;
-                    cpc.ldb   = FFN;
-                    cpc.ldc   = N;
-                    vkCmdPushConstants(cmd, pipes_.coop_gemm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
-                    vkCmdDispatch(cmd, div_ceil(N, 64u), div_ceil(sp.pair_count, 32u), 1);
+                    // 6. CoopMatrix down GEMMs
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.coop_gemm.pipeline);
+                    for (uint32_t e = 0; e < n_e; ++e) {
+                        const MbExpertSpec& sp = mb.experts[e];
+                        CoopGemmPC cpc{};
+                        cpc.a_ptr = pf_moe_inter_f16 + static_cast<uint64_t>(sp.pair_off) * FFN * sizeof(uint16_t);
+                        cpc.b_ptr = pf_w_f16_addr_ + static_cast<uint64_t>(e) * N * FFN * sizeof(uint16_t);
+                        cpc.c_ptr = pf_moe_down + static_cast<uint64_t>(sp.pair_off) * N * sizeof(float);
+                        cpc.M     = sp.pair_count;
+                        cpc.N     = N;
+                        cpc.K     = FFN;
+                        cpc.lda   = FFN;
+                        cpc.ldb   = FFN;
+                        cpc.ldc   = N;
+                        vkCmdPushConstants(cmd, pipes_.coop_gemm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+                        vkCmdDispatch(cmd, div_ceil(N, 64u), div_ceil(sp.pair_count, 32u), 1);
+                    }
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
                 }
-                ctx_->cmd_barrier_compute_to_compute(cmd);
 
                 // 7. Weighted scatter-add by token into pf_gpu_moe_sum
                 MoeBatchOpsPC sc2{};
@@ -3167,17 +5028,97 @@ void VkQwen4Model::forward_prefill(
             uint32_t mb_global = 0;
             uint32_t q_moe_cursor = 2u;
             std::vector<std::pair<uint32_t, uint32_t>> moe_qspans;
+            std::vector<uint8_t> moe_qspan_is_hit;
 
             const auto t_moe0 = clk::now();
+            const bool do_tl = (env_u32_hex_or_dec("QWEN4_MOE_TIMELINE", 0u) != 0u) && (l == 20u) && (pos0 == 0u);
+            auto tl_ms = [&]() -> double {
+                return std::chrono::duration<double, std::milli>(clk::now() - t_moe0).count();
+            };
+            const double l_hit0 = pf_hit_gpu_ms;
+            const double l_str0 = pf_stream_gpu_ms;
+            const double l_cpu0 = cpu_moe_ms;
+            const double l_cw0  = pf_cpu_wait_ms;
+            const double l_sb0  = static_cast<double>(pf_stream_bytes);
+            const uint32_t l_se0 = total_stream;
+            if (do_pf_prof) {
+                pf_plan_ms += std::chrono::duration<double, std::milli>(t_moe0 - t_plan0).count();
+            }
 
-            // Submit all VRAM-hit micro-batches in one cmd_b submission
+            const bool use_host_bda_stream =
+                (pf_host_bda_mode != 0u) && expert_cache_ && expert_cache_->has_host_bda() && !stream_mbs.empty();
+            const bool pf_interleave_hits = (env_u32_hex_or_dec("QWEN4_PF_INTERLEAVE_HITS", 1u) != 0u) &&
+                                            !use_host_bda_stream && !stream_mbs.empty() && !hit_mbs.empty();
+            const bool pf_interleave_back = (env_u32_hex_or_dec("QWEN4_PF_INTERLEAVE_BACK", 0u) != 0u);
+            const size_t pf_interleave_cmd_b = static_cast<size_t>(env_u32_hex_or_dec("QWEN4_PF_INTERLEAVE_CMD_B", 0u));
+            const size_t hit_mbs_in_cmd_b = pf_interleave_hits
+                ? std::min(hit_mbs.size(), std::max(pf_interleave_cmd_b,
+                    hit_mbs.size() > stream_mbs.size() ? (hit_mbs.size() - stream_mbs.size()) : 0u))
+                : hit_mbs.size();
+
+            // Submit all VRAM-hit micro-batches (plus zero-copy host_bda stream_mbs when enabled) in one cmd_b submission
             uint64_t busy_a_val = 0;
             uint64_t busy_b_val = 0;
             uint64_t last_moe_val = 0;
 
+            // Optional async D2H of only CPU-needed mixed rows on dedicated SDMA engine
+            uint64_t d2h_val = 0;
+            const bool has_cpu_work = !cpu_exp_ids.empty();
+            if (pf_async_mixed && has_cpu_work && cmd_d2h != VK_NULL_HANDLE) {
+                std::vector<uint8_t> tok_need(B, 0u);
+                for (uint32_t tid : cpu_tok_ids) tok_need[tid] = 1u;
+                const uint64_t src_base = pf_slab_.buffer_offset + (pf_mixed_addr_ - pf_slab_.addr);
+                const uint64_t dst_base = hc_pf_mixed_.buffer_offset;
+                const uint64_t row_bytes = static_cast<uint64_t>(N) * sizeof(float);
+                std::vector<VkBufferCopy> copies;
+                copies.reserve(64);
+                const auto td2h_setup0 = clk::now();
+                uint32_t t = 0;
+                while (t < B) {
+                    while (t < B && tok_need[t] == 0u) ++t;
+                    if (t >= B) break;
+                    const uint32_t s = t;
+                    while (t < B && tok_need[t] != 0u) ++t;
+                    copies.push_back({src_base + s * row_bytes, dst_base + s * row_bytes, (t - s) * row_bytes});
+                    if (do_pf_prof) pf_d2h_toks += (t - s);
+                }
+                if (do_pf_prof) pf_d2h_regions += copies.size();
+                if (!copies.empty()) {
+                    vk_check(vkResetCommandBuffer(cmd_d2h, 0), "vkResetCommandBuffer(pf_d2h)");
+                    VkCommandBufferBeginInfo cbbi_d{};
+                    cbbi_d.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                    cbbi_d.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    vk_check(vkBeginCommandBuffer(cmd_d2h, &cbbi_d), "vkBeginCommandBuffer(pf_d2h)");
+                    vkCmdCopyBuffer(cmd_d2h, pf_slab_.buffer, hc_pf_mixed_.buffer,
+                                    static_cast<uint32_t>(copies.size()), copies.data());
+                    ctx_->cmd_barrier_transfer_to_host(cmd_d2h);
+                    vk_check(vkEndCommandBuffer(cmd_d2h), "vkEndCommandBuffer(pf_d2h)");
+                    d2h_val = ctx_->submit_transfer_async(cmd_d2h);
+                }
+                pf_gap_d2h_setup_ms += std::chrono::duration<double, std::milli>(clk::now() - td2h_setup0).count();
+            }
+
             if (!hit_mbs.empty()) {
                 for (size_t h = 0; h < hit_mbs.size(); ++h) {
                     fill_mb_rebar(static_cast<uint32_t>(h), hit_mbs[h]);
+                }
+            }
+            if (do_tl) std::printf("[TL l=20] after_fill_hits=%.2f ms (hit_mbs=%zu stream_mbs=%zu cpu_pairs=%zu)\n",
+                                   tl_ms(), hit_mbs.size(), stream_mbs.size(), cpu_exp_ids.size());
+            if (pf_overlap_sh || hit_mbs_in_cmd_b > 0u || use_host_bda_stream) {
+                const uint32_t stream_mb_base_idx0 = static_cast<uint32_t>(hit_mbs.size());
+                if (use_host_bda_stream) {
+                    const auto& hbda = expert_cache_->host_expert_bda();
+                    for (size_t s = 0; s < stream_mbs.size(); ++s) {
+                        MicroBatch& mb = stream_mbs[s];
+                        for (auto& sp : mb.experts) {
+                            const HostExpertBda& hb = hbda[static_cast<size_t>(l) * 256u + sp.expert_id];
+                            sp.gate_addr = hb.gate;
+                            sp.up_addr   = hb.up;
+                            sp.down_addr = hb.down;
+                        }
+                        fill_mb_rebar(stream_mb_base_idx0 + static_cast<uint32_t>(s), mb);
+                    }
                 }
 
                 vk_check(vkResetCommandBuffer(cmd_b, 0), "vkResetCommandBuffer(pf_hits)");
@@ -3186,14 +5127,36 @@ void VkQwen4Model::forward_prefill(
                 cbbi_b.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 vk_check(vkBeginCommandBuffer(cmd_b, &cbbi_b), "vkBeginCommandBuffer(pf_hits)");
 
-                const uint32_t hq0 = q_moe_cursor++;
-                tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq0);
-                for (size_t h = 0; h < hit_mbs.size(); ++h) {
-                    record_mb_gpu(cmd_b, static_cast<uint32_t>(h), mb_global++, hit_mbs[h]);
+                if (pf_overlap_sh) {
+                    record_shared_expert(cmd_b, false);
                 }
-                const uint32_t hq1 = q_moe_cursor++;
-                tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq1);
-                moe_qspans.emplace_back(hq0, hq1);
+                const bool emit_ts_b = (profile_timestamps_ || trace || do_pf_prof);
+                if (hit_mbs_in_cmd_b > 0u) {
+                    const uint32_t hq0 = emit_ts_b ? q_moe_cursor++ : 0u;
+                    if (emit_ts_b) tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq0);
+                    for (size_t h = 0; h < hit_mbs_in_cmd_b; ++h) {
+                        record_mb_gpu(cmd_b, static_cast<uint32_t>(h), mb_global++, hit_mbs[h]);
+                    }
+                    if (emit_ts_b) {
+                        const uint32_t hq1 = q_moe_cursor++;
+                        tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq1);
+                        moe_qspans.emplace_back(hq0, hq1);
+                        moe_qspan_is_hit.push_back(1u);
+                    }
+                }
+                if (use_host_bda_stream) {
+                    const uint32_t sq0 = emit_ts_b ? q_moe_cursor++ : 0u;
+                    if (emit_ts_b) tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sq0);
+                    for (size_t s = 0; s < stream_mbs.size(); ++s) {
+                        record_mb_gpu(cmd_b, stream_mb_base_idx0 + static_cast<uint32_t>(s), mb_global++, stream_mbs[s]);
+                    }
+                    if (emit_ts_b) {
+                        const uint32_t sq1 = q_moe_cursor++;
+                        tpool.write(cmd_b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sq1);
+                        moe_qspans.emplace_back(sq0, sq1);
+                        moe_qspan_is_hit.push_back(0u);
+                    }
+                }
 
                 vk_check(vkEndCommandBuffer(cmd_b), "vkEndCommandBuffer(pf_hits)");
                 const uint64_t done_hits = ctx_->submit_compute_async(
@@ -3207,6 +5170,7 @@ void VkQwen4Model::forward_prefill(
                     expert_cache_->mark_slots_compute_fence(
                         l, hit_slots.data(), static_cast<uint32_t>(hit_slots.size()), done_hits);
                 }
+                if (do_tl) std::printf("[TL l=20] after_cmd_b_submit=%.2f ms\n", tl_ms());
             }
 
             // Pre-queue SDMA transfer for stream_mbs[0] (half 0) so it overlaps with hits + CPU misses
@@ -3216,9 +5180,11 @@ void VkQwen4Model::forward_prefill(
                 const uint32_t ne = static_cast<uint32_t>(mb.experts.size());
                 for (uint32_t e = 0; e < ne; ++e) eids[e] = mb.experts[e].expert_id;
                 const uint64_t wait_cv = std::max(pf_half_compute_val_[half_idx], last_scratch_compute_val_);
+                const auto tsp0 = clk::now();
                 const uint64_t tval = expert_cache_->stream_experts_to_scratch_half(
                     l, *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps,
                     eids, ne, half_idx, wait_cv, g, u, d);
+                if (do_pf_prof) pf_stream_prep_ms += std::chrono::duration<double, std::milli>(clk::now() - tsp0).count();
                 last_scratch_compute_val_ = 0;
                 for (uint32_t e = 0; e < ne; ++e) {
                     mb.experts[e].gate_addr = g[e];
@@ -3231,12 +5197,17 @@ void VkQwen4Model::forward_prefill(
 
             uint64_t next_tval = 0;
             const uint32_t stream_mb_base_idx = static_cast<uint32_t>(hit_mbs.size());
-            if (!stream_mbs.empty()) {
+            if (!use_host_bda_stream && !stream_mbs.empty()) {
                 next_tval = queue_stream_half(stream_mbs[0], stream_mb_base_idx, 0u);
+                if (do_tl) std::printf("[TL l=20] after_q0_sdma=%.2f ms\n", tl_ms());
             }
 
             // Launch 12T AVX2 CPU execution asynchronously on persistent worker thread while GPU runs hits + stream
-            const bool has_cpu_work = !cpu_exp_ids.empty();
+            if (d2h_val > 0) {
+                const auto td0 = clk::now();
+                ctx_->wait_transfer(d2h_val);
+                if (do_pf_prof) pf_d2h_wait_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+            }
             if (has_cpu_work) {
                 AsyncCpuRunner::Job cj{};
                 cj.pool     = cpu_pool_.get();
@@ -3255,17 +5226,19 @@ void VkQwen4Model::forward_prefill(
                 cpu_runner.launch(cj);
             }
 
-            // Ping-pong streamed GPU micro-batches across halves 0 & 1 and cmd_a & cmd_b concurrently with CPU
-            for (size_t s = 0; s < stream_mbs.size(); ++s) {
-                const uint32_t cur_half = static_cast<uint32_t>(s & 1u);
+            // Ping-pong streamed GPU micro-batches across 4 scratch quarters and 4 cmd buffers concurrently with CPU
+            uint64_t busy_ring_val[4] = {};
+            for (size_t s = 0; !use_host_bda_stream && s < stream_mbs.size(); ++s) {
+                const uint32_t cur_half = static_cast<uint32_t>(s & 3u);
                 const uint64_t cur_tval = next_tval;
                 const uint32_t mb_idx = stream_mb_base_idx + static_cast<uint32_t>(s);
 
-                const bool use_a = ((s & 1u) == 0u);
-                VkCommandBuffer cmd_s = use_a ? cmd_a : cmd_b;
-                uint64_t& busy_ref = use_a ? busy_a_val : busy_b_val;
+                VkCommandBuffer cmd_s = cmd_ring[cur_half];
+                uint64_t& busy_ref = busy_ring_val[cur_half];
                 if (busy_ref > 0) {
+                    const auto tbr0 = clk::now();
                     ctx_->wait_compute(busy_ref);
+                    if (do_pf_prof) pf_busy_ref_ms += std::chrono::duration<double, std::milli>(clk::now() - tbr0).count();
                     busy_ref = 0;
                 }
 
@@ -3275,12 +5248,32 @@ void VkQwen4Model::forward_prefill(
                 cbbi_s.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 vk_check(vkBeginCommandBuffer(cmd_s, &cbbi_s), "vkBeginCommandBuffer(pf_stream)");
 
-                const uint32_t sq0 = q_moe_cursor++;
-                tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sq0);
+                const bool emit_ts = (profile_timestamps_ || trace);
+                const uint32_t sq0 = emit_ts ? q_moe_cursor++ : 0u;
+                if (emit_ts) tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sq0);
                 record_mb_gpu(cmd_s, mb_idx, mb_global++, stream_mbs[s]);
-                const uint32_t sq1 = q_moe_cursor++;
-                tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sq1);
-                moe_qspans.emplace_back(sq0, sq1);
+                if (emit_ts) {
+                    const uint32_t sq1 = q_moe_cursor++;
+                    tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, sq1);
+                    moe_qspans.emplace_back(sq0, sq1);
+                    moe_qspan_is_hit.push_back(0u);
+                }
+                if (pf_interleave_hits) {
+                    const size_t rem_hits = hit_mbs.size() - hit_mbs_in_cmd_b;
+                    const size_t start_s = pf_interleave_back ? (stream_mbs.size() - rem_hits) : 0u;
+                    if (s >= start_s && (s - start_s) < rem_hits) {
+                        const size_t h = hit_mbs_in_cmd_b + (s - start_s);
+                        const uint32_t hq0 = emit_ts ? q_moe_cursor++ : 0u;
+                        if (emit_ts) tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq0);
+                        record_mb_gpu(cmd_s, static_cast<uint32_t>(h), mb_global++, hit_mbs[h]);
+                        if (emit_ts) {
+                            const uint32_t hq1 = q_moe_cursor++;
+                            tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq1);
+                            moe_qspans.emplace_back(hq0, hq1);
+                            moe_qspan_is_hit.push_back(1u);
+                        }
+                    }
+                }
 
                 vk_check(vkEndCommandBuffer(cmd_s), "vkEndCommandBuffer(pf_stream)");
                 const uint64_t done_s = ctx_->submit_compute_async(
@@ -3293,31 +5286,72 @@ void VkQwen4Model::forward_prefill(
                 pf_half_compute_val_[cur_half] = done_s;
 
                 if (s + 1u < stream_mbs.size()) {
-                    next_tval = queue_stream_half(stream_mbs[s + 1u], stream_mb_base_idx + static_cast<uint32_t>(s + 1u), 1u - cur_half);
+                    const uint32_t next_half = static_cast<uint32_t>((s + 1u) & 3u);
+                    const double t_sub_s = tl_ms();
+                    next_tval = queue_stream_half(stream_mbs[s + 1u], stream_mb_base_idx + static_cast<uint32_t>(s + 1u), next_half);
+                    if (do_tl) std::printf("[TL l=20] s=%zu sub=%.2f ms -> after_q_next(%u)=%.2f ms\n", s, t_sub_s, next_half, tl_ms());
+                } else if (do_tl) {
+                    std::printf("[TL l=20] s=%zu (last) sub=%.2f ms\n", s, tl_ms());
                 }
             }
 
             if (last_moe_val > 0) {
+                const auto twg0 = clk::now();
                 ctx_->wait_compute(last_moe_val);
                 if (busy_a_val > 0 && busy_a_val != last_moe_val) ctx_->wait_compute(busy_a_val);
                 if (busy_b_val > 0 && busy_b_val != last_moe_val) ctx_->wait_compute(busy_b_val);
-                const auto mticks = tpool.read_ticks(2u, q_moe_cursor - 2u);
-                for (const auto& sp : moe_qspans) {
-                    const uint64_t t0 = mticks[sp.first - 2u];
-                    const uint64_t t1 = mticks[sp.second - 2u];
-                    if (t1 >= t0) {
-                        gpu_moe_ms += tpool.ticks_to_ms(t1 - t0);
+                for (int r = 0; r < 4; ++r) {
+                    if (busy_ring_val[r] > 0 && busy_ring_val[r] != last_moe_val) ctx_->wait_compute(busy_ring_val[r]);
+                }
+                const double fgw = std::chrono::duration<double, std::milli>(clk::now() - twg0).count();
+                if (do_pf_prof) pf_final_gpu_wait_ms += fgw;
+                if (do_tl) std::printf("[TL l=20] final_gpu_wait=%.2f ms (end=%.2f ms)\n", fgw, tl_ms());
+                if ((profile_timestamps_ || trace || do_pf_prof) && q_moe_cursor > 2u) {
+                    const auto mticks = tpool.read_ticks(2u, q_moe_cursor - 2u);
+                    for (size_t qi = 0; qi < moe_qspans.size(); ++qi) {
+                        const auto& sp = moe_qspans[qi];
+                        const uint64_t t0 = mticks[sp.first - 2u];
+                        const uint64_t t1 = mticks[sp.second - 2u];
+                        if (t1 >= t0) {
+                            const double ms = tpool.ticks_to_ms(t1 - t0);
+                            if (profile_timestamps_ || trace) gpu_moe_ms += ms;
+                            if (do_pf_prof) {
+                                const bool is_hit = (qi < moe_qspan_is_hit.size()) && (moe_qspan_is_hit[qi] != 0u);
+                                if (is_hit) pf_hit_gpu_ms += ms;
+                                else pf_stream_gpu_ms += ms;
+                            }
+                        }
                     }
                 }
             }
             if (has_cpu_work) {
+                const auto twc0 = clk::now();
                 cpu_moe_ms += cpu_runner.wait();
+                if (do_pf_prof) pf_cpu_wait_ms += std::chrono::duration<double, std::milli>(clk::now() - twc0).count();
             }
-            moe_wall_ms += std::chrono::duration<double, std::milli>(clk::now() - t_moe0).count();
+            const double l_wall_ms = std::chrono::duration<double, std::milli>(clk::now() - t_moe0).count();
+            moe_wall_ms += l_wall_ms;
+            if (do_tl) std::printf("[TL l=20] total_wall=%.2f ms (hit_gpu=%.2f stream_gpu=%.2f)\n",
+                                   l_wall_ms, pf_hit_gpu_ms - l_hit0, pf_stream_gpu_ms - l_str0);
+            if (do_moe_lstats) {
+                MoeLayerStat ms{};
+                ms.layer = l;
+                ms.chunk = pos0;
+                ms.wall_ms = l_wall_ms;
+                ms.hit_ms = pf_hit_gpu_ms - l_hit0;
+                ms.stream_ms = pf_stream_gpu_ms - l_str0;
+                ms.cpu_ms = cpu_moe_ms - l_cpu0;
+                ms.cpu_wait_ms = pf_cpu_wait_ms - l_cw0;
+                ms.stream_gib = (pf_stream_bytes - l_sb0) / (1024.0 * 1024.0 * 1024.0);
+                ms.stream_exp = total_stream - l_se0;
+                moe_lstats.push_back(ms);
+            }
 
             if (moe_mode_ == MoeExecMode::HybridSplitCache && !plan.misses.empty()) {
+                const auto tpr0 = clk::now();
                 total_promos += expert_cache_->promote_prefill_misses_async(
                     l, plan, *lw.ffn_gate_exps, *lw.ffn_up_exps, *lw.ffn_down_exps);
+                if (do_pf_prof) pf_promo_ms += std::chrono::duration<double, std::milli>(clk::now() - tpr0).count();
             }
 
             prev_has_gpu = (!hit_mbs.empty() || !stream_mbs.empty());
@@ -3332,8 +5366,10 @@ void VkQwen4Model::forward_prefill(
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(pf_final)");
 
-            tpool.reset(cmd_a, 0, 2);
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u);
+            if (profile_timestamps_ || trace) {
+                tpool.reset(cmd_a, 0, 2);
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u);
+            }
 
             cmd_split_moe_merge_batch(cmd_a, B, prev_has_gpu, prev_has_cpu);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
@@ -3403,16 +5439,20 @@ void VkQwen4Model::forward_prefill(
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
             }
 
-            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 1u);
+            if (profile_timestamps_ || trace) {
+                tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 1u);
+            }
             vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(pf_final)");
         }
 
         const uint64_t done_final = ctx_->submit_compute_async(cmd_a);
         ctx_->wait_compute(done_final);
 
-        const auto fticks = tpool.read_ticks(0, 2);
-        if (fticks[1] >= fticks[0]) {
-            gpu_dense_ms += tpool.ticks_to_ms(fticks[1] - fticks[0]);
+        if (profile_timestamps_ || trace || do_pf_prof) {
+            const auto fticks = tpool.read_ticks(0, 2);
+            if (fticks[1] >= fticks[0]) {
+                gpu_dense_ms += tpool.ticks_to_ms(fticks[1] - fticks[0]);
+            }
         }
 
         if (is_last_chunk && row_logits != nullptr) {
@@ -3433,8 +5473,106 @@ void VkQwen4Model::forward_prefill(
         pf_last_rows_ = B;
     }
 
-    last_scratch_compute_val_ = std::max(last_scratch_compute_val_,
-                                         std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]));
+    last_scratch_compute_val_ = std::max(
+        last_scratch_compute_val_,
+        std::max(std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]),
+                 std::max(pf_half_compute_val_[2], pf_half_compute_val_[3])));
+
+    if (do_pf_prof) {
+        const double inv_gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
+        std::printf(
+            "[PF_PROF tokens=%u chunks=%u chunk_sz=%u host_bda=%u stream_min=%u] sec: merge_ple=%.1f hc_attn=%.1f gdn_proj=%.1f gdn_kern=%.1f gdn_out=%.1f "
+            "qsa_proj=%.1f qsa_kern=%.1f qsa_out=%.1f hc_ffn=%.1f router_sh=%.1f\n"
+            "[PF_MOE  tokens=%u] plan=%.1f fill=%.1f hit_gpu=%.1f stream_gpu=%.1f stream_prep=%.1f busy_ref=%.1f final_gpu_wait=%.1f cpu_wait=%.1f promo=%.1f | "
+            "hit=%llu(%.2fGiB) stream=%llu(%.2fGiB) cpu=%llu(%.2fGiB)\n",
+            total_toks, n_chunks, pf_chunk_sz, pf_host_bda_mode, pf_stream_min_tok,
+            pf_sec_ms[0], pf_sec_ms[1], pf_sec_ms[2], pf_sec_ms[3], pf_sec_ms[4],
+            pf_sec_ms[5], pf_sec_ms[6], pf_sec_ms[7], pf_sec_ms[8], pf_sec_ms[9],
+            total_toks,
+            pf_plan_ms, pf_fill_ms, pf_hit_gpu_ms, pf_stream_gpu_ms, pf_stream_prep_ms, pf_busy_ref_ms,
+            pf_final_gpu_wait_ms, pf_cpu_wait_ms, pf_promo_ms,
+            static_cast<unsigned long long>(pf_hit_exp_cnt), pf_hit_bytes * inv_gib,
+            static_cast<unsigned long long>(total_stream), pf_stream_bytes * inv_gib,
+            static_cast<unsigned long long>(total_cpu_miss), pf_cpu_exp_bytes * inv_gib);
+        if (expert_cache_) {
+            const auto& sp = expert_cache_->stream_prep_prof();
+            std::printf(
+                "[PF_SP   tokens=%u] calls=%llu copies=%llu wait_compute=%.1f wait_transfer=%.1f cmd_record=%.1f submit=%.1f\n"
+                "[PF_SUB  tokens=%u] gdn: m0=%.1f m1=%.1f m3+f16=%.1f | qsa: m0+idx34=%.1f idx1=%.1f idx2=%.1f fa=%.1f f16=%.1f\n"
+                "[PF_AUD  tokens=%u] moe_mrg=%.1f hc_w_prev=%.1f ple=%.1f | hc_w_mid=%.1f hc_r_ffn=%.1f | r_gemm=%.1f sh_gu_sc=%.1f topk=%.1f silu_f16=%.1f sh_dn=%.1f\n"
+                "[PF_HIST tokens=%u] hit_pairs(<=32/64/128/256/>256)=%llu/%llu/%llu/%llu/%llu | str=%llu/%llu/%llu/%llu/%llu\n"
+                "[PF_D2H  tokens=%u] async=%u overlap_sh=%u d2h_toks=%llu regions=%llu wait_ms=%.1f\n",
+                total_toks,
+                static_cast<unsigned long long>(sp.calls),
+                static_cast<unsigned long long>(sp.copies),
+                sp.wait_compute_ms, sp.wait_transfer_ms, sp.cmd_record_ms, sp.submit_ms,
+                total_toks,
+                pf_sub_ms[0], pf_sub_ms[1], pf_sub_ms[2],
+                pf_sub_ms[3], pf_sub_ms[4], pf_sub_ms[5], pf_sub_ms[6], pf_sub_ms[7],
+                total_toks,
+                pf_aud_ms[0], pf_aud_ms[1], pf_aud_ms[2], pf_aud_ms[3], pf_aud_ms[4],
+                pf_aud_ms[5], pf_aud_ms[6], pf_aud_ms[7], pf_aud_ms[8], pf_aud_ms[9],
+                total_toks,
+                static_cast<unsigned long long>(pf_hit_p_hist[0]), static_cast<unsigned long long>(pf_hit_p_hist[1]),
+                static_cast<unsigned long long>(pf_hit_p_hist[2]), static_cast<unsigned long long>(pf_hit_p_hist[3]),
+                static_cast<unsigned long long>(pf_hit_p_hist[4]),
+                static_cast<unsigned long long>(pf_str_p_hist[0]), static_cast<unsigned long long>(pf_str_p_hist[1]),
+                static_cast<unsigned long long>(pf_str_p_hist[2]), static_cast<unsigned long long>(pf_str_p_hist[3]),
+                static_cast<unsigned long long>(pf_str_p_hist[4]),
+                total_toks, pf_async_mixed ? 1u : 0u, pf_overlap_sh ? 1u : 0u,
+                static_cast<unsigned long long>(pf_d2h_toks),
+                static_cast<unsigned long long>(pf_d2h_regions),
+                pf_d2h_wait_ms);
+        }
+        {
+            const double total_now_ms = std::chrono::duration<double, std::milli>(clk::now() - t_all0).count();
+            const double residual_ms = total_now_ms - host_embed_ms - gpu_dense_ms - moe_wall_ms;
+            const double other_ms = residual_ms - pf_gap_ensure_ms - pf_plan_ms - pf_promo_ms -
+                                    pf_gap_post_a_ms;
+            std::printf(
+                "[PF_GAP  tokens=%u] total=%.1f host_embed=%.1f gpu_dense=%.1f moe_wall=%.1f | residual=%.1f "
+                "(ensure=%.1f plan=%.1f promo=%.1f post_a=%.1f other=%.1f) d2h_setup(in_wall)=%.1f\n"
+                "[PF_HC   tokens=%u] attn(norm=%.1f down=%.1f silu=%.1f up=%.1f mix=%.1f) | "
+                "ffn(norm=%.1f down=%.1f silu=%.1f up=%.1f mix=%.1f)\n",
+                total_toks, total_now_ms, host_embed_ms, gpu_dense_ms, moe_wall_ms,
+                residual_ms, pf_gap_ensure_ms, pf_plan_ms, pf_promo_ms, pf_gap_post_a_ms,
+                other_ms, pf_gap_d2h_setup_ms,
+                total_toks, pf_hc_ms[0], pf_hc_ms[1], pf_hc_ms[2], pf_hc_ms[3], pf_hc_ms[4],
+                pf_hc_ms[5], pf_hc_ms[6], pf_hc_ms[7], pf_hc_ms[8], pf_hc_ms[9]);
+            std::fflush(stdout);
+        }
+    }
+
+    if (do_moe_lstats && !moe_lstats.empty()) {
+        auto pct = [](std::vector<double>& v, double p) -> double {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            const size_t idx = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1)));
+            return v[idx];
+        };
+        std::vector<double> vw, vh, vs, vc, vcw, vsg, vbw;
+        for (const auto& s : moe_lstats) {
+            vw.push_back(s.wall_ms);
+            vh.push_back(s.hit_ms);
+            vs.push_back(s.stream_ms);
+            vc.push_back(s.cpu_ms);
+            vcw.push_back(s.cpu_wait_ms);
+            vsg.push_back(s.stream_gib);
+            if (s.stream_gib > 0.0 && s.wall_ms > 0.0) {
+                vbw.push_back((s.stream_gib * 1.073741824) / (s.wall_ms * 1e-3));
+            }
+        }
+        std::printf("[MOE_LSTATS n=%zu] wall(min/med/p95/max)=%.2f/%.2f/%.2f/%.2f | hit(med/max)=%.2f/%.2f | str(med/max)=%.2f/%.2f | cpu(med/max)=%.2f/%.2f | cwait(max)=%.2f | str_GiB(med/max)=%.3f/%.3f | eff_GBs(min/med/max)=%.2f/%.2f/%.2f\n",
+            moe_lstats.size(),
+            pct(vw, 0.0), pct(vw, 0.5), pct(vw, 0.95), pct(vw, 1.0),
+            pct(vh, 0.5), pct(vh, 1.0),
+            pct(vs, 0.5), pct(vs, 1.0),
+            pct(vc, 0.5), pct(vc, 1.0),
+            pct(vcw, 1.0),
+            pct(vsg, 0.5), pct(vsg, 1.0),
+            pct(vbw, 0.0), pct(vbw, 0.5), pct(vbw, 1.0));
+        std::fflush(stdout);
+    }
 
     if (timings_out != nullptr) {
         const auto t_all1 = clk::now();
@@ -3456,14 +5594,1482 @@ void VkQwen4Model::forward_prefill(
     }
 }
 
+void VkQwen4Model::forward_verify(
+    const std::vector<int32_t>& token_ids,
+    std::vector<std::vector<float>>* row_logits,
+    std::vector<float>* logits_out,
+    VkPrefillTimings* timings_out,
+    std::vector<int32_t>* row_argmax_out,
+    bool trace) {
+    using clk = std::chrono::steady_clock;
+    const auto t_all0 = clk::now();
+    const uint32_t B = static_cast<uint32_t>(token_ids.size());
+    if (pos_ + B > max_seq_len_) {
+        throw std::runtime_error("VkQwen4Model::forward_verify exceeds max_seq_len");
+    }
+
+    ensure_prefill_buffers();
+    ensure_kv_capacity(pos_ + B);
+    uint64_t pub_val = 0ull;
+    if (expert_cache_) {
+        pub_val = expert_cache_->publish_completed_transfers();
+    }
+
+    const uint32_t N   = cfg_.n_embd;
+    const uint32_t HC  = cfg_.hc;
+    const uint32_t LR  = cfg_.hc_lr;
+    const uint32_t D   = cfg_.hc_dim;
+    const uint32_t FFN = cfg_.n_ff;
+    const uint32_t pos0 = pos_;
+
+    constexpr uint64_t kKiB = 1024ull;
+    constexpr uint64_t kMiB = 1024ull * 1024ull;
+
+    const VkDeviceAddress ple_key_raw    = pf_work_pool_addr_ + 0ull;
+    const VkDeviceAddress ple_gated      = pf_work_pool_addr_ + 8ull * kMiB;
+    const VkDeviceAddress ple_normed     = pf_work_pool_addr_ + 16ull * kMiB;
+    const VkDeviceAddress gdn_qkv_z      = pf_work_pool_addr_ + 0ull;
+    const VkDeviceAddress gdn_h          = pf_work_pool_addr_ + 12ull * kMiB;
+    const VkDeviceAddress gdn_y_raw      = pf_work_pool_addr_ + 20ull * kMiB;
+    const VkDeviceAddress gdn_y_out      = pf_work_pool_addr_ + 24ull * kMiB;
+    const VkDeviceAddress gdn_ba         = pf_work_pool_addr_ + 30ull * kMiB;
+    const VkDeviceAddress qsa_q_full     = pf_work_pool_addr_ + 0ull;
+    const VkDeviceAddress qsa_k_cur      = pf_work_pool_addr_ + 8ull * kMiB;
+    const VkDeviceAddress qsa_v_cur      = pf_work_pool_addr_ + 8ull * kMiB + 512ull * kKiB;
+    const VkDeviceAddress qsa_q_cur      = pf_work_pool_addr_ + 9ull * kMiB;
+    const VkDeviceAddress qsa_attn_out   = pf_work_pool_addr_ + 13ull * kMiB;
+    const VkDeviceAddress qsa_idx_q_raw  = pf_work_pool_addr_ + 19ull * kMiB;
+    const VkDeviceAddress qsa_idx_k_raw  = pf_work_pool_addr_ + 19ull * kMiB + 512ull * kKiB;
+    const VkDeviceAddress qsa_idx_q_cur  = pf_work_pool_addr_ + 19ull * kMiB + 640ull * kKiB;
+    const VkDeviceAddress qsa_idx_sel    = pf_work_pool_addr_ + 20ull * kMiB + 128ull * kKiB;
+    const VkDeviceAddress qsa_idx_scores = pf_work_pool_addr_ + 20ull * kMiB + 640ull * kKiB;
+    const VkDeviceAddress pf_sh_gate       = pf_work_pool_addr_ + kPfShGateOff;
+    const VkDeviceAddress pf_sh_up         = pf_work_pool_addr_ + kPfShUpOff;
+    const VkDeviceAddress pf_sh_out        = pf_work_pool_addr_ + kPfShOutOff;
+    const VkDeviceAddress pf_sh_scalar     = pf_work_pool_addr_ + kPfShScalarOff;
+    const VkDeviceAddress pf_router_logits = pf_work_pool_addr_ + kPfRouterOff;
+    const VkDeviceAddress pf_gpu_moe_sum   = pf_work_pool_addr_ + kPfGpuMoeSumOff;
+    const VkDeviceAddress pf_inject_addr   = pf_hc_down_addr_ + static_cast<uint64_t>(LR) * sizeof(float);
+
+    const auto th0 = clk::now();
+    float* init_r_dst = static_cast<float*>(rb_pf_init_R_.mapped);
+    float* ple_dst    = static_cast<float*>(rb_pf_ple_emb_.mapped);
+    for (uint32_t t = 0; t < B; ++t) {
+        const int32_t tok_id = token_ids[t];
+        dequantize_row(token_embd_->type, token_embd_->row_ptr(static_cast<uint64_t>(tok_id)), h_emb_.data(), N);
+        float* r_row = init_r_dst + static_cast<size_t>(t) * D;
+        for (uint32_t c = 0; c < HC; ++c) {
+            std::memcpy(r_row + static_cast<size_t>(c) * N, h_emb_.data(), N * sizeof(float));
+        }
+        uint32_t ple_rows[32] = {};
+        compute_ngram_rows_vk(tok_id, prev_tokens_, cfg_, ple_rows);
+        float* p_row = ple_dst + static_cast<size_t>(t) * N;
+        for (uint32_t h = 0; h < cfg_.ple_n_heads; ++h) {
+            dequantize_row(
+                ple_table_->type,
+                ple_table_->row_ptr(ple_rows[h]),
+                p_row + static_cast<size_t>(h) * cfg_.ple_head_dim,
+                cfg_.ple_head_dim);
+        }
+        prev_tokens_[0] = prev_tokens_[1];
+        prev_tokens_[1] = tok_id;
+        if (t < 3u) {
+            verify_prev_tokens_[t][0] = prev_tokens_[0];
+            verify_prev_tokens_[t][1] = prev_tokens_[1];
+        }
+    }
+    verify_last_B_ = B;
+    const double host_embed_ms = std::chrono::duration<double, std::milli>(clk::now() - th0).count();
+
+    VkCommandBuffer cmd_a = cmd_state_->cmd_a;
+    TimestampQueryPool& tpool = cmd_state_->tpool;
+    struct QuerySpan { uint32_t q0 = 0; uint32_t q1 = 0; uint8_t kind = 0; };
+    QuerySpan q_spans[160];
+    uint32_t n_spans = 0;
+    uint32_t q_cur = 0;
+
+    const uint32_t slots_per_layer = expert_cache_->slots_per_layer();
+    const uint32_t chosen_tok_stride = cfg_.n_trunk_layers * 8u;
+
+    vk_check(vkResetCommandBuffer(cmd_a, 0), "vkResetCommandBuffer(forward_verify)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(forward_verify)");
+    }
+
+    const bool emit_ts = (profile_timestamps_ || trace);
+    DenseProfiler prof{};
+    if (trace) {
+        prof.tpool = &tpool;
+        prof.spans.reserve(1024);
+        active_prof_ = &prof;
+    }
+    uint32_t prev_q = 0;
+    if (emit_ts) {
+        tpool.reset(cmd_a, 0, trace ? 2048u : 140u);
+        prev_q = q_cur++;
+        tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prev_q);
+    }
+
+    for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+        const VkLayerWeights& lw = layers_[l];
+        const VkLayerState& st = states_[l];
+
+        if (l == 0) {
+            VkBufferCopy copy_r{};
+            copy_r.srcOffset = rb_pf_init_R_.buffer_offset;
+            copy_r.dstOffset = pf_R_buf_off_;
+            copy_r.size      = static_cast<uint64_t>(B) * D * sizeof(float);
+            vkCmdCopyBuffer(cmd_a, rb_pf_init_R_.buffer, pf_R_buf_, 1, &copy_r);
+            ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+        } else {
+            cmd_split_moe_merge_batch(cmd_a, B, true, false);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            const VkDeviceAddress next_norm =
+                lw.has_ple ? lw.ple_norm_query.addr : lw.hc_attn_norm.addr;
+            const VkDeviceAddress next_y =
+                lw.has_ple ? pf_hc_gate_raw_addr_ : pf_xn_addr_;
+            cmd_hc_write_rms_norm_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr,
+                                        next_norm, next_y, LR + HC);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+        }
+
+        if (lw.has_ple) {
+            cmd_gemv_multi(cmd_a, lw.ple_key,   N, D, rb_pf_ple_emb_.addr, ple_key_raw,    B, N, D);
+            cmd_gemv_multi(cmd_a, lw.ple_value, N, N, rb_pf_ple_emb_.addr, pf_mixed_addr_, B, N, N);
+
+            if (l == 0u) {
+                RmsNormPC rnq{};
+                rnq.x_ptr = pf_R_addr_;
+                rnq.w_ptr = lw.ple_norm_query.addr;
+                rnq.y_ptr = pf_hc_gate_raw_addr_;
+                rnq.cols = N;
+                rnq.groups = HC;
+                rnq.eps = cfg_.rms_eps;
+                rnq.shared_weight = 0u;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rnq), &rnq);
+                vkCmdDispatch(cmd_a, HC, B, 1);
+            }
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            RmsNormPC rnk{};
+            rnk.x_ptr = ple_key_raw;
+            rnk.w_ptr = lw.ple_norm_key.addr;
+            rnk.y_ptr = pf_xn_addr_;
+            rnk.cols = N;
+            rnk.groups = HC;
+            rnk.eps = cfg_.rms_eps;
+            rnk.shared_weight = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rnk), &rnk);
+            vkCmdDispatch(cmd_a, HC, B, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            PleLayer1PC p0{};
+            p0.p0   = pf_xn_addr_;
+            p0.p1   = pf_hc_gate_raw_addr_;
+            p0.p2   = pf_mixed_addr_;
+            p0.p3   = ple_gated;
+            p0.N    = N;
+            p0.HC   = HC;
+            p0.mode = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.ple_layer1.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.ple_layer1.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p0), &p0);
+            vkCmdDispatch(cmd_a, HC, B, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            RmsNormPC rnc{};
+            rnc.x_ptr = ple_gated;
+            rnc.w_ptr = lw.ple_norm_conv.addr;
+            rnc.y_ptr = ple_normed;
+            rnc.cols = N;
+            rnc.groups = HC;
+            rnc.eps = cfg_.rms_eps;
+            rnc.shared_weight = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.rms_norm.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rnc), &rnc);
+            vkCmdDispatch(cmd_a, HC, B, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            PleLayer1PC p1{};
+            p1.p0   = ple_normed;
+            p1.p1   = ple_gated;
+            p1.p2   = lw.ple_conv1d.addr;
+            p1.p3   = d_ple_hist_.addr;
+            p1.p4   = pf_R_addr_;
+            p1.N    = D;
+            p1.HC   = HC;
+            p1.mode = 1u;
+            p1.pad  = B;
+            if (d_verify_row_snap_.buffer != VK_NULL_HANDLE) {
+                p1.hist_snap_ptr    = d_verify_row_snap_.addr + ple_hist_snap_off_;
+                p1.hist_snap_stride = verify_snap_stride_;
+            }
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.ple_layer1.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.ple_layer1.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p1), &p1);
+            vkCmdDispatch(cmd_a, div_ceil(D, 128u), 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+        }
+
+        cmd_hc_read_batch_gemv(cmd_a, B, pf_R_addr_, lw.hc_attn_norm, lw.hc_attn_down_inject,
+                               lw.hc_attn_up, true, pf_mixed_addr_,
+                               !lw.has_ple && (l > 0u));
+
+        if (lw.is_recurrent) {
+            cmd_gemv_multi(cmd_a, lw.attn_qkv_gate, N, cfg_.ssm_conv_channels + cfg_.ssm_inner,
+                           pf_mixed_addr_, gdn_qkv_z, B, N, cfg_.ssm_conv_channels + cfg_.ssm_inner);
+            cmd_gemv_multi(cmd_a, lw.ssm_beta_alpha, N, 2u * cfg_.ssm_v_heads,
+                           pf_mixed_addr_, gdn_ba, B, N, 2u * cfg_.ssm_v_heads);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            const uint32_t pq_gdn0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            GdnPrefillPC gp{};
+            gp.qkv_z_ptr       = gdn_qkv_z;
+            gp.conv_w_ptr      = lw.ssm_conv1d.addr;
+            gp.conv_state_ptr  = st.gdn_conv.addr;
+            gp.h_ptr           = gdn_h;
+            gp.beta_alpha_ptr  = gdn_ba;
+            gp.ssm_dt_bias_ptr = lw.ssm_dt_bias.addr;
+            gp.ssm_a_ptr       = lw.ssm_a.addr;
+            gp.ssm_norm_ptr    = lw.ssm_norm.addr;
+            gp.S_ptr           = st.gdn_S.addr;
+            gp.y_raw_ptr       = gdn_y_raw;
+            gp.y_out_ptr       = gdn_y_out;
+            gp.B               = B;
+            gp.mode            = 0u;
+            gp.eps             = cfg_.rms_eps;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.gdn_prefill.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+            vkCmdDispatch(cmd_a, cfg_.ssm_conv_channels / 128u, B, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            gp.mode = 2u;
+            gp.snap_ptr = (d_verify_row_snap_.buffer != VK_NULL_HANDLE)
+                              ? (d_verify_row_snap_.addr + st.snap_conv_off)
+                              : 0ull;
+            gp.snap_stride = verify_snap_stride_;
+            vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+            vkCmdDispatch(cmd_a, cfg_.ssm_conv_channels / 128u, 1, 1);
+            if (active_prof_) active_prof_->add(pq_gdn0, active_prof_->mark(cmd_a), DenseProfKind::GDN);
+
+            const uint32_t pq_gdn1 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            gp.mode = 1u;
+            gp.snap_ptr = (d_verify_row_snap_.buffer != VK_NULL_HANDLE)
+                              ? (d_verify_row_snap_.addr + st.snap_S_off)
+                              : 0ull;
+            vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+            vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, 4, 1);
+            if (active_prof_) active_prof_->add(pq_gdn1, active_prof_->mark(cmd_a), DenseProfKind::GDN_Scan);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            const uint32_t pq_gdn3 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            gp.mode = 3u;
+            gp.snap_ptr = 0ull;
+            gp.snap_stride = 0ull;
+            vkCmdPushConstants(cmd_a, pipes_.gdn_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
+            vkCmdDispatch(cmd_a, cfg_.ssm_v_heads, B, 1);
+            if (active_prof_) active_prof_->add(pq_gdn3, active_prof_->mark(cmd_a), DenseProfKind::GDN_Norm);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            cmd_gemv_multi(cmd_a, lw.ssm_out, cfg_.ssm_inner, N, gdn_y_out, pf_block_out_addr_, B, cfg_.ssm_inner, N);
+        } else {
+            cmd_gemv_multi(cmd_a, lw.attn_q,         N, cfg_.n_head * 2u * cfg_.head_dim,
+                           pf_mixed_addr_, qsa_q_full, B, N, cfg_.n_head * 2u * cfg_.head_dim);
+            if (lw.attn_k.type == GgmlType::BF16 && lw.attn_v.type == GgmlType::BF16 &&
+                lw.indexer_q_proj.type == GgmlType::BF16 && lw.indexer_k_proj.type == GgmlType::BF16) {
+                const uint32_t n0 = cfg_.n_head_kv * cfg_.head_dim;
+                const uint32_t n1 = cfg_.n_head_kv * cfg_.v_head_dim;
+                const uint32_t n2 = cfg_.idx_n_head * cfg_.idx_dim;
+                const uint32_t n3 = cfg_.idx_dim;
+                Bf16GemvPack4PC bpc{};
+                bpc.a0_ptr = lw.attn_k.addr;
+                bpc.a1_ptr = lw.attn_v.addr;
+                bpc.a2_ptr = lw.indexer_q_proj.addr;
+                bpc.a3_ptr = lw.indexer_k_proj.addr;
+                bpc.y0_ptr = qsa_k_cur;
+                bpc.y1_ptr = qsa_v_cur;
+                bpc.y2_ptr = qsa_idx_q_raw;
+                bpc.y3_ptr = qsa_idx_k_raw;
+                bpc.x_ptr  = pf_mixed_addr_;
+                bpc.K = N;
+                bpc.N0 = n0;
+                bpc.N1 = n1;
+                bpc.N2 = n2;
+                bpc.N3 = n3;
+                bpc.batch_m = B;
+                bpc.in_stride = N;
+                const uint32_t pq_b4 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+                const ComputePipeline& bpipe =
+                    (B <= 1u) ? pipes_.bf16_gemv_pack4 :
+                    (B == 2u) ? pipes_.bf16_gemv_pack4_m2 :
+                    (B == 3u) ? pipes_.bf16_gemv_pack4_m3 :
+                    (B == 4u) ? pipes_.bf16_gemv_pack4_m4 :
+                                pipes_.bf16_gemv_pack4_multi;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, bpipe.pipeline);
+                vkCmdPushConstants(cmd_a, bpipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bpc), &bpc);
+                vkCmdDispatch(cmd_a, div_ceil(n0 + n1 + n2 + n3, 4u), 1, 1);
+                if (active_prof_) active_prof_->add(pq_b4, active_prof_->mark(cmd_a), DenseProfKind::BF16);
+            } else {
+                cmd_gemv_multi(cmd_a, lw.attn_k,         N, cfg_.n_head_kv * cfg_.head_dim,
+                               pf_mixed_addr_, qsa_k_cur, B, N, cfg_.n_head_kv * cfg_.head_dim);
+                cmd_gemv_multi(cmd_a, lw.attn_v,         N, cfg_.n_head_kv * cfg_.v_head_dim,
+                               pf_mixed_addr_, qsa_v_cur, B, N, cfg_.n_head_kv * cfg_.v_head_dim);
+                cmd_gemv_multi(cmd_a, lw.indexer_q_proj, N, cfg_.idx_n_head * cfg_.idx_dim,
+                               pf_mixed_addr_, qsa_idx_q_raw, B, N, cfg_.idx_n_head * cfg_.idx_dim);
+                cmd_gemv_multi(cmd_a, lw.indexer_k_proj, N, cfg_.idx_dim,
+                               pf_mixed_addr_, qsa_idx_k_raw, B, N, cfg_.idx_dim);
+            }
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            const uint32_t pq_qsa0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            QsaPrefillPC qp{};
+            qp.q_full_ptr        = qsa_q_full;
+            qp.k_cur_ptr         = qsa_k_cur;
+            qp.v_cur_ptr         = qsa_v_cur;
+            qp.q_norm_ptr        = lw.attn_q_norm.addr;
+            qp.k_norm_ptr        = lw.attn_k_norm.addr;
+            qp.q_cur_ptr         = qsa_q_cur;
+            qp.page_table_ptr    = st.rb_kv_page_table.addr;
+            qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+            qp.sel_blocks_ptr    = qsa_idx_sel;
+            qp.attn_out_ptr      = qsa_attn_out;
+            qp.pos               = pos0;
+            qp.n_tok             = B;
+            qp.mode              = 0u;
+            qp.eps               = cfg_.rms_eps;
+            qp.use_sparse        = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+            vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+
+            QsaIndexPC ip{};
+            ip.q_raw_ptr         = qsa_idx_q_raw;
+            ip.k_raw_ptr         = qsa_idx_k_raw;
+            ip.q_norm_ptr        = lw.indexer_q_norm.addr;
+            ip.k_norm_ptr        = lw.indexer_k_norm.addr;
+            ip.q_cur_ptr         = qsa_idx_q_cur;
+            ip.tail_ptr          = st.qsa_idx_tail.addr;
+            ip.dead_ptr          = st.qsa_idx_dead.addr;
+            ip.page_table_ptr    = st.rb_kv_page_table.addr;
+            ip.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+            ip.scores_ptr        = qsa_idx_scores;
+            ip.sel_blocks_ptr    = qsa_idx_sel;
+            ip.pos               = pos0;
+            ip.n_tok             = B;
+            ip.max_blocks        = 8192u;
+            ip.mode              = 3u;
+            ip.eps               = cfg_.rms_eps;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_index.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+            vkCmdDispatch(cmd_a, cfg_.idx_n_head, B, 1);
+
+            ip.mode = 4u;
+            if (d_verify_row_snap_.buffer != VK_NULL_HANDLE) {
+                ip.tail_snap_ptr    = d_verify_row_snap_.addr + st.snap_idx_tail_off;
+                ip.tail_snap_stride = verify_snap_stride_;
+            }
+            vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+            vkCmdDispatch(cmd_a, 1, 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            ip.tail_snap_ptr = 0ull;
+            ip.tail_snap_stride = 0ull;
+
+            const uint32_t max_n_bid = (pos0 + B) >> 2u;
+            const bool use_sparse = (max_n_bid > kMaxSparseBlocks);
+            if (use_sparse) {
+                ip.mode = 1u;
+                vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                vkCmdDispatch(cmd_a, div_ceil(max_n_bid, 4u), B, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+                ip.mode = 2u;
+                vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                vkCmdDispatch(cmd_a, B, 1, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            }
+
+            qp.mode = 1u;
+            qp.use_sparse = use_sparse ? 1u : 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+            vkCmdDispatch(cmd_a, cfg_.n_head, B, 1);
+            if (active_prof_) active_prof_->add(pq_qsa0, active_prof_->mark(cmd_a), DenseProfKind::QSA);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+            cmd_gemv_multi(cmd_a, lw.attn_output, cfg_.n_head * cfg_.v_head_dim, N,
+                           qsa_attn_out, pf_block_out_addr_, B, cfg_.n_head * cfg_.v_head_dim, N);
+        }
+
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+        cmd_hc_write_rms_norm_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr,
+                                    lw.hc_ffn_norm.addr, pf_xn_addr_, LR + HC);
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        cmd_hc_read_batch_gemv(cmd_a, B, pf_R_addr_, lw.hc_ffn_norm, lw.hc_ffn_down_inject,
+                               lw.hc_ffn_up, true, pf_mixed_addr_, true);
+
+        if (lw.ffn_gate_inp.type == GgmlType::F32 && lw.ffn_gate_inp_shexp.type == GgmlType::F32) {
+            const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            F32GemvPack2PC fpc{};
+            fpc.a0_ptr = lw.ffn_gate_inp.addr;
+            fpc.a1_ptr = lw.ffn_gate_inp_shexp.addr;
+            fpc.y0_ptr = pf_router_logits;
+            fpc.y1_ptr = pf_sh_scalar;
+            fpc.x_ptr  = pf_mixed_addr_;
+            fpc.K = N;
+            fpc.N0 = cfg_.n_expert;
+            fpc.N1 = 1u;
+            fpc.batch_m = B;
+            fpc.in_stride = N;
+            const ComputePipeline& fpipe =
+                (B <= 1u) ? pipes_.f32_gemv_pack2 :
+                (B == 2u) ? pipes_.f32_gemv_pack2_m2 :
+                (B == 3u) ? pipes_.f32_gemv_pack2_m3 :
+                (B == 4u) ? pipes_.f32_gemv_pack2_m4 :
+                            pipes_.f32_gemv_pack2_multi;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, fpipe.pipeline);
+            vkCmdPushConstants(cmd_a, fpipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_expert + 1u, 4u), 1, 1);
+            if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd_a), DenseProfKind::F32);
+        } else {
+            cmd_gemv_multi(cmd_a, lw.ffn_gate_inp,       N, cfg_.n_expert,   pf_mixed_addr_, pf_router_logits, B, N, cfg_.n_expert);
+            cmd_gemv_multi(cmd_a, lw.ffn_gate_inp_shexp, N, 1u,              pf_mixed_addr_, pf_sh_scalar,     B, N, 1u);
+        }
+        const bool fused_shexp =
+            (lw.ffn_gate_shexp.type == GgmlType::Q8_0 && lw.ffn_up_shexp.type == GgmlType::Q8_0 && (N & 31u) == 0u);
+        if (fused_shexp) {
+            const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+            Q8GateUpSiluPC qpc{};
+            qpc.a_gate_ptr = lw.ffn_gate_shexp.addr;
+            qpc.a_up_ptr   = lw.ffn_up_shexp.addr;
+            qpc.x_ptr      = pf_mixed_addr_;
+            qpc.y_ptr      = pf_sh_gate;
+            qpc.K          = N;
+            qpc.N          = cfg_.n_ff_shexp;
+            qpc.batch_m    = B;
+            qpc.in_stride  = N;
+            qpc.out_stride = cfg_.n_ff_shexp;
+            const ComputePipeline& qpipe =
+                (B <= 1u) ? pipes_.q8_0_gate_up_silu :
+                (B == 2u) ? pipes_.q8_0_gate_up_silu_m2 :
+                (B == 3u) ? pipes_.q8_0_gate_up_silu_m3 :
+                (B == 4u) ? pipes_.q8_0_gate_up_silu_m4 :
+                            pipes_.q8_0_gate_up_silu_multi;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, qpipe.pipeline);
+            vkCmdPushConstants(cmd_a, qpipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 4u), 1, 1);
+            if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd_a), DenseProfKind::Q8_0);
+        } else {
+            cmd_gemv_multi(cmd_a, lw.ffn_gate_shexp,     N, cfg_.n_ff_shexp, pf_mixed_addr_, pf_sh_gate,       B, N, cfg_.n_ff_shexp);
+            cmd_gemv_multi(cmd_a, lw.ffn_up_shexp,       N, cfg_.n_ff_shexp, pf_mixed_addr_, pf_sh_up,         B, N, cfg_.n_ff_shexp);
+        }
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        const uint32_t pq_rs0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
+        SoftmaxTopK8PC stpc{};
+        stpc.logits_ptr     = pf_router_logits;
+        stpc.router_out_ptr = d_verify_router_out_.addr;
+        stpc.cache_map_ptr  = 0;
+        stpc.layer_meta_ptr = 0;
+        stpc.moe_table_ptr  = 0;
+        stpc.mixed_dev_ptr  = pf_mixed_addr_;
+        stpc.mixed_hc_ptr   = 0;
+        stpc.n_expert       = cfg_.n_expert;
+        stpc.k_used         = cfg_.n_expert_used;
+        stpc.hidden_n       = N;
+        stpc.flags          = 1u;
+        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.softmax_topk8.pipeline);
+        vkCmdPushConstants(cmd_a, pipes_.softmax_topk8.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stpc), &stpc);
+        vkCmdDispatch(cmd_a, B, 1, 1);
+
+        if (!fused_shexp) {
+            SiluMulPC sm0{};
+            sm0.a_ptr   = pf_sh_gate;
+            sm0.b_ptr   = pf_sh_up;
+            sm0.out_ptr = pf_sh_gate;
+            sm0.N       = cfg_.n_ff_shexp;
+            sm0.mode    = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
+            vkCmdDispatch(cmd_a, div_ceil(cfg_.n_ff_shexp, 128u), B, 1);
+        }
+        if (active_prof_) active_prof_->add(pq_rs0, active_prof_->mark(cmd_a), DenseProfKind::RouterSiLU);
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        const uint32_t l_slots = expert_cache_->layer_slots(l);
+        const VkDeviceAddress vtbl_addr = d_verify_moe_table_.addr + static_cast<uint64_t>(l) * sizeof(VerifyMoeTable);
+        VerifyGroupPC vgpc{};
+        vgpc.router_out_ptr    = d_verify_router_out_.addr;
+        vgpc.cache_map_ptr     = (l_slots > 0)
+                                     ? (rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t))
+                                     : 0ull;
+        vgpc.slot_bda_ptr      = (l_slots > 0) ? rb_slot_bda_table_.addr : 0ull;
+        vgpc.host_bda_ptr      = d_host_expert_bda_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(HostExpertBda);
+        vgpc.layer_meta_ptr    = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
+        vgpc.verify_table_ptr  = vtbl_addr;
+        vgpc.chosen_out_ptr    = hc_verify_chosen_.addr + static_cast<uint64_t>(l) * 8ull * sizeof(uint32_t);
+        vgpc.B                 = B;
+        vgpc.k_used            = cfg_.n_expert_used;
+        vgpc.slot_base_idx     = expert_cache_->layer_slot_base(l);
+        vgpc.chosen_tok_stride = chosen_tok_stride;
+        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.verify_moe_group.pipeline);
+        vkCmdPushConstants(cmd_a, pipes_.verify_moe_group.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(vgpc), &vgpc);
+        vkCmdDispatch(cmd_a, 1, 1, 1);
+        cmd_gemv_multi(cmd_a, lw.ffn_down_shexp, cfg_.n_ff_shexp, N, pf_sh_gate, pf_sh_out, B, cfg_.n_ff_shexp, N);
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        uint32_t dq1 = 0;
+        if (emit_ts) {
+            dq1 = q_cur++;
+            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
+            q_spans[n_spans++] = {prev_q, dq1, 0u};
+        }
+
+        // Grouped MoE pass (SPEC_MULTI_ROW=1, mode 3 gate+up+silu, mode 4 down+reduce)
+        const ComputePipeline& pipe_gu = moe_pipeline_multi_for(lw.ffn_gate_exps->type);
+        IqMoePC pc1{};
+        pc1.a_ptr     = vtbl_addr;
+        pc1.x_ptr     = pf_mixed_addr_;
+        pc1.y_ptr     = d_verify_moe_inter_.addr;
+        pc1.grid_ptr  = iq_luts_.grid_for(lw.ffn_gate_exps->type);
+        pc1.signs_ptr = iq_luts_.ksigns_iq2xs;
+        pc1.K         = N;
+        pc1.N         = FFN;
+        pc1.mode      = 3u;
+        pc1.n_experts = 32u;
+        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_gu.pipeline);
+        vkCmdPushConstants(cmd_a, pipe_gu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+        vkCmdDispatch(cmd_a, div_ceil(FFN, 4u), 32u, 1u);
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        uint32_t mq_mid = 0;
+        if (emit_ts) {
+            mq_mid = q_cur++;
+            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq_mid);
+            q_spans[n_spans++] = {dq1, mq_mid, 1u};
+        }
+
+        const ComputePipeline& pipe_dn = moe_pipeline_multi_for(lw.ffn_down_exps->type);
+        IqMoePC pc2{};
+        pc2.a_ptr     = vtbl_addr;
+        pc2.x_ptr     = d_verify_moe_inter_.addr;
+        pc2.y_ptr     = pf_gpu_moe_sum;
+        pc2.grid_ptr  = iq_luts_.grid_for(lw.ffn_down_exps->type);
+        pc2.signs_ptr = iq_luts_.ksigns_iq2xs;
+        pc2.K         = FFN;
+        pc2.N         = N;
+        pc2.mode      = 4u;
+        pc2.n_experts = 32u;
+        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_dn.pipeline);
+        vkCmdPushConstants(cmd_a, pipe_dn.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
+        vkCmdDispatch(cmd_a, div_ceil(N, 4u), 1u, 1u);
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+        if (emit_ts) {
+            const uint32_t mq1 = q_cur++;
+            tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mq1);
+            q_spans[n_spans++] = {mq_mid, mq1, 2u};
+            prev_q = mq1;
+        }
+    }
+
+    cmd_split_moe_merge_batch(cmd_a, B, true, false);
+    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+
+    const bool want_argmax_only =
+        (row_argmax_out != nullptr) && (row_logits == nullptr) && (logits_out == nullptr) &&
+        (d_draft_out_.buffer != VK_NULL_HANDLE) && (hc_draft_out_.buffer != VK_NULL_HANDLE);
+
+    if (row_logits != nullptr || logits_out != nullptr || want_argmax_only) {
+        cmd_hc_write_rms_norm_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr,
+                                    output_hc_norm_.addr, pf_xn_addr_, LR + HC);
+        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+        cmd_hc_read_batch_gemv(cmd_a, B, pf_R_addr_, output_hc_norm_, output_hc_down_,
+                               output_hc_up_, false, pf_mixed_addr_, true);
+        cmd_gemv_multi(cmd_a, output_, N, cfg_.vocab_size, pf_mixed_addr_, pf_w_f16_addr_, B, N, cfg_.vocab_size);
+        if (want_argmax_only) {
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
+            ArgmaxF32PC apc{};
+            apc.logits_ptr  = pf_w_f16_addr_;
+            apc.row_ids_bda = 0ull;
+            apc.out_ptr     = d_draft_out_.addr;
+            apc.N           = cfg_.vocab_size | 0x80000000u;
+            apc.step_idx    = 0u;
+            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.argmax_f32.pipeline);
+            vkCmdPushConstants(cmd_a, pipes_.argmax_f32.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(apc), &apc);
+            vkCmdDispatch(cmd_a, 1u, B, 1u);
+        }
+        {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd_a, &dep);
+        }
+        if (want_argmax_only) {
+            VkBufferCopy copy_am{};
+            copy_am.srcOffset = d_draft_out_.buffer_offset;
+            copy_am.dstOffset = hc_draft_out_.buffer_offset;
+            copy_am.size = static_cast<uint64_t>(B) * sizeof(DraftStepResult);
+            vkCmdCopyBuffer(cmd_a, d_draft_out_.buffer, hc_draft_out_.buffer, 1, &copy_am);
+        } else {
+            VkBufferCopy copy_lg{};
+            copy_lg.srcOffset = pf_slab_.buffer_offset;
+            copy_lg.dstOffset = hc_row_logits_.buffer_offset;
+            copy_lg.size = static_cast<uint64_t>(B) * cfg_.vocab_size * sizeof(float);
+            vkCmdCopyBuffer(cmd_a, pf_slab_.buffer, hc_row_logits_.buffer, 1, &copy_lg);
+        }
+        ctx_->cmd_barrier_transfer_to_host(cmd_a);
+        ctx_->cmd_barrier_compute_to_host(cmd_a);
+    } else {
+        cmd_hc_write_batch(cmd_a, B, pf_R_addr_, pf_block_out_addr_, pf_inject_addr, LR + HC);
+        ctx_->cmd_barrier_compute_to_host(cmd_a);
+    }
+
+    if (emit_ts) {
+        const uint32_t fq1 = q_cur++;
+        tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fq1);
+        q_spans[n_spans++] = {prev_q, fq1, 0u};
+    }
+    vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(forward_verify)");
+
+    const auto tw0 = clk::now();
+    const uint64_t done_a = ctx_->submit_compute_async(
+        cmd_a,
+        (pub_val > 0) ? ctx_->transfer_timeline_sem() : VK_NULL_HANDLE,
+        pub_val,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    ctx_->wait_compute(done_a);
+    const double gpu_wall_ms = std::chrono::duration<double, std::milli>(clk::now() - tw0).count();
+
+    const auto* chosen_ptr = static_cast<const uint32_t*>(hc_verify_chosen_.mapped);
+    uint32_t total_hits = 0;
+    uint32_t total_misses = 0;
+    uint32_t total_promos = 0;
+    uint32_t unique_experts = 0;
+    if (timings_out != nullptr) {
+        for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+            uint64_t uniq_mask[4] = {};
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t* lp = chosen_ptr + static_cast<size_t>(b) * chosen_tok_stride + static_cast<size_t>(l) * 8u;
+                for (uint32_t k = 0; k < 8u; ++k) {
+                    const uint32_t e = lp[k];
+                    if (e < 256u) {
+                        const uint64_t bit = 1ull << (e & 63u);
+                        uint64_t& w = uniq_mask[e >> 6u];
+                        if ((w & bit) == 0ull) {
+                            w |= bit;
+                            ++unique_experts;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t b = 0; b < B; ++b) {
+        const TokenExpertStats es = expert_cache_->record_token_batch_and_promote(
+            chosen_ptr + static_cast<size_t>(b) * chosen_tok_stride,
+            cfg_.n_trunk_layers, done_a,
+            expert_gate_views_, expert_up_views_, expert_down_views_);
+        total_hits   += es.hits;
+        total_misses += es.misses;
+        total_promos += es.promotions;
+    }
+
+    if (want_argmax_only) {
+        row_argmax_out->resize(B);
+        const auto* res = static_cast<const DraftStepResult*>(hc_draft_out_.mapped);
+        for (uint32_t rr = 0; rr < B; ++rr) {
+            (*row_argmax_out)[rr] = static_cast<int32_t>(res[rr].token_id);
+        }
+    } else if (row_logits != nullptr) {
+        row_logits->resize(B);
+        const float* base = static_cast<const float*>(hc_row_logits_.mapped);
+        for (uint32_t rr = 0; rr < B; ++rr) {
+            (*row_logits)[rr].assign(base + static_cast<size_t>(rr) * cfg_.vocab_size,
+                                     base + static_cast<size_t>(rr + 1u) * cfg_.vocab_size);
+        }
+        if (logits_out != nullptr) *logits_out = row_logits->back();
+    } else if (logits_out != nullptr) {
+        logits_out->resize(cfg_.vocab_size);
+        const float* base = static_cast<const float*>(hc_row_logits_.mapped);
+        std::memcpy(logits_out->data(), base + static_cast<size_t>(B - 1u) * cfg_.vocab_size,
+                    static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
+    }
+
+    pos_ += B;
+    pf_last_rows_ = B;
+
+    active_prof_ = nullptr;
+    if (trace && !prof.spans.empty()) {
+        const auto pticks = tpool.read_ticks(200, prof.next_q - 200u);
+        double totals[static_cast<size_t>(DenseProfKind::Count)] = {};
+        uint32_t counts[static_cast<size_t>(DenseProfKind::Count)] = {};
+        for (const auto& sp : prof.spans) {
+            const uint64_t t0 = pticks[sp.q0 - 200u];
+            const uint64_t t1 = pticks[sp.q1 - 200u];
+            if (t1 >= t0) {
+                const size_t idx = static_cast<size_t>(sp.kind);
+                totals[idx] += tpool.ticks_to_ms(t1 - t0);
+                ++counts[idx];
+            }
+        }
+        auto show = [&](DenseProfKind k, const char* lbl) {
+            const size_t i = static_cast<size_t>(k);
+            if (counts[i] > 0) std::printf(" %s=%.2f(%u)", lbl, totals[i], counts[i]);
+        };
+        std::printf("[verify-dense-profile pos=%u B=%u]", pos0, B);
+        show(DenseProfKind::Q4_K, "Q4_K");
+        show(DenseProfKind::Q5_K, "Q5_K");
+        show(DenseProfKind::Q6_K_Trunk, "Q6_K_trunk");
+        show(DenseProfKind::Q6_K_Head, "Q6_K_head");
+        show(DenseProfKind::Q8_0, "Q8_0");
+        show(DenseProfKind::BF16, "BF16");
+        show(DenseProfKind::F32, "F32");
+        show(DenseProfKind::IQ4_XS, "IQ4_XS");
+        show(DenseProfKind::GDN, "GDN");
+        show(DenseProfKind::GDN_Scan, "GDN_s");
+        show(DenseProfKind::GDN_Norm, "GDN_n");
+        show(DenseProfKind::QSA, "QSA");
+        show(DenseProfKind::HC, "HC");
+        show(DenseProfKind::HC_WriteRN, "HC_wrn");
+        show(DenseProfKind::HC_Down, "HC_dn");
+        show(DenseProfKind::HC_Up, "HC_up");
+        show(DenseProfKind::RouterSiLU, "RouterSiLU");
+        std::printf("\n");
+    }
+
+    if (timings_out != nullptr) {
+        double gpu_dense_ms = 0.0;
+        double gpu_moe_gu_ms = 0.0;
+        double gpu_moe_dn_ms = 0.0;
+        if (emit_ts && q_cur > 0) {
+            const auto ticks = tpool.read_ticks(0, q_cur);
+            for (uint32_t s = 0; s < n_spans; ++s) {
+                const uint64_t t0 = ticks[q_spans[s].q0];
+                const uint64_t t1 = ticks[q_spans[s].q1];
+                if (t1 >= t0) {
+                    const double ms = tpool.ticks_to_ms(t1 - t0);
+                    if (q_spans[s].kind == 1u) gpu_moe_gu_ms += ms;
+                    else if (q_spans[s].kind == 2u) gpu_moe_dn_ms += ms;
+                    else gpu_dense_ms += ms;
+                }
+            }
+        }
+        const double gpu_moe_ms = gpu_moe_gu_ms + gpu_moe_dn_ms;
+        const double total_ms = std::chrono::duration<double, std::milli>(clk::now() - t_all0).count();
+        timings_out->host_embed_ple_ms = host_embed_ms;
+        timings_out->gpu_dense_ms      = gpu_dense_ms;
+        timings_out->gpu_moe_ms        = gpu_moe_ms;
+        timings_out->gpu_moe_gu_ms     = gpu_moe_gu_ms;
+        timings_out->gpu_moe_dn_ms     = gpu_moe_dn_ms;
+        timings_out->cpu_moe_ms        = 0.0;
+        timings_out->sync_overhead_ms  = emit_ts
+                                             ? std::max(0.0, total_ms - host_embed_ms - gpu_dense_ms - gpu_moe_ms)
+                                             : std::max(0.0, total_ms - host_embed_ms - gpu_wall_ms);
+        timings_out->total_ms          = total_ms;
+        timings_out->tokens            = B;
+        timings_out->chunks            = 1u;
+        timings_out->moe_hits          = total_hits;
+        timings_out->moe_misses        = total_misses;
+        timings_out->moe_promotions    = total_promos;
+        timings_out->unique_experts    = unique_experts;
+    }
+}
+
 void VkQwen4Model::forward_prefill_rows(const std::vector<int32_t>& token_ids,
                                         std::vector<std::vector<float>>* row_logits,
                                         std::vector<float>* logits_out,
-                                        VkPrefillTimings* timings_out) {
+                                        VkPrefillTimings* timings_out,
+                                        std::vector<int32_t>* row_argmax_out,
+                                        bool trace) {
     if (token_ids.size() > kSpecMaxRows) {
         throw std::runtime_error("forward_prefill_rows: at most " + std::to_string(kSpecMaxRows) + " rows");
     }
-    forward_prefill(token_ids, true, logits_out, timings_out, false, row_logits);
+    if (token_ids.size() >= 2u && token_ids.size() <= 4u &&
+        moe_mode_ == MoeExecMode::HybridSplitCache &&
+        expert_cache_ && expert_cache_->has_host_bda()) {
+        forward_verify(token_ids, row_logits, logits_out, timings_out, row_argmax_out, trace);
+        return;
+    }
+    forward_prefill(token_ids, true, logits_out, timings_out, trace, row_logits);
+    if (row_argmax_out != nullptr && row_logits != nullptr) {
+        row_argmax_out->resize(row_logits->size());
+        for (size_t i = 0; i < row_logits->size(); ++i) {
+            const auto& v = (*row_logits)[i];
+            int32_t best = 0;
+            float bv = -std::numeric_limits<float>::infinity();
+            for (size_t j = 0; j < v.size(); ++j) {
+                if (v[j] > bv) { bv = v[j]; best = static_cast<int32_t>(j); }
+            }
+            (*row_argmax_out)[i] = best;
+        }
+    }
+}
+
+void VkQwen4Model::set_draft_vocab(const std::vector<int32_t>& token_ids) {
+    if (token_ids.empty()) {
+        draft_vocab_host_.clear();
+        draft_vocab_count_ = 0;
+        return;
+    }
+    std::vector<uint32_t> clean_ids;
+    clean_ids.reserve(token_ids.size());
+    for (int32_t id : token_ids) {
+        if (id >= 0 && static_cast<uint32_t>(id) < cfg_.vocab_size) {
+            clean_ids.push_back(static_cast<uint32_t>(id));
+        }
+    }
+    if (clean_ids.empty()) {
+        draft_vocab_host_.clear();
+        draft_vocab_count_ = 0;
+        return;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(clean_ids.size()) * sizeof(uint32_t);
+    if (d_draft_vocab_ids_.buffer == VK_NULL_HANDLE || d_draft_vocab_ids_.bytes < bytes) {
+        d_draft_vocab_ids_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, bytes, GgmlType::I32);
+    }
+    alloc_->upload_to_device(d_draft_vocab_ids_, clean_ids.data(), bytes);
+    draft_vocab_count_ = static_cast<uint32_t>(clean_ids.size());
+    draft_vocab_host_ = std::move(clean_ids);
+}
+
+void VkQwen4Model::record_mtp_step_body(
+    VkCommandBuffer cmd,
+    uint32_t step_idx,
+    VkDeviceAddress tok_id_ptr,
+    uint32_t fixed_tok_id,
+    VkDeviceAddress seed_addr,
+    bool compute_logits,
+    bool use_draft_vocab,
+    bool gpu_moe,
+    uint32_t chosen_slot,
+    TimestampQueryPool* tpool,
+    uint32_t* q_cur_io,
+    uint32_t* out_q_trunk0,
+    uint32_t* out_q_moe0,
+    uint32_t* out_q_moe1,
+    uint32_t* out_q_lm0,
+    uint32_t* out_q_end) {
+    if (tpool != nullptr && q_cur_io != nullptr && out_q_trunk0 != nullptr) {
+        *out_q_trunk0 = (*q_cur_io)++;
+        tpool->write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, *out_q_trunk0);
+    }
+    const uint32_t N = cfg_.n_embd;
+    const uint32_t HC = cfg_.hc;
+    const uint32_t LR = cfg_.hc_lr;
+    const VkLayerWeights& lw = layers_[mtp_layer_index_];
+    const VkLayerState& st = states_[mtp_layer_index_];
+    const int64_t pos = static_cast<int64_t>(mtp_pos_);
+    const VkDeviceAddress inject_addr = d_hc_down_out_.addr + static_cast<uint64_t>(LR) * sizeof(float);
+
+    if (host_embd_addr_ != 0 && token_embd_->type == GgmlType::BF16) {
+        EmbLookupBf16PC epc{};
+        epc.embd_ptr     = host_embd_addr_;
+        epc.out_ptr      = d_mtp_x_.addr;
+        epc.tok_id_ptr   = tok_id_ptr;
+        epc.N            = N;
+        epc.fixed_tok_id = fixed_tok_id;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.emb_lookup_bf16.pipeline);
+        vkCmdPushConstants(cmd, pipes_.emb_lookup_bf16.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(epc), &epc);
+        vkCmdDispatch(cmd, div_ceil(N >> 1u, 128u), 1, 1);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    } else {
+        dequantize_row(token_embd_->type, token_embd_->row_ptr(static_cast<uint64_t>(fixed_tok_id)),
+                       h_emb_.data(), N);
+        std::memcpy(rb_init_R_.mapped, h_emb_.data(), N * sizeof(float));
+        VkBufferCopy c{};
+        c.srcOffset = rb_init_R_.buffer_offset;
+        c.dstOffset = d_mtp_x_.buffer_offset;
+        c.size = static_cast<uint64_t>(N) * sizeof(float);
+        vkCmdCopyBuffer(cmd, rb_init_R_.buffer, d_mtp_x_.buffer, 1, &c);
+        ctx_->cmd_barrier_transfer_to_compute(cmd);
+    }
+
+    cmd_rms_norm(cmd, d_mtp_x_.addr, mtp_enorm_.addr, d_mtp_en_.addr, N, 1u, false);
+    cmd_rms_norm(cmd, seed_addr, mtp_hnorm_.addr, d_xn_.addr, N, HC, false);
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
+    for (uint32_t c = 0; c < HC; ++c) {
+        const uint64_t cat_off = static_cast<uint64_t>(c) * 2u * N * sizeof(float);
+        VkBufferCopy c0{};
+        c0.srcOffset = d_mtp_en_.buffer_offset;
+        c0.dstOffset = d_mtp_cat_.buffer_offset + cat_off;
+        c0.size = static_cast<uint64_t>(N) * sizeof(float);
+        vkCmdCopyBuffer(cmd, d_mtp_en_.buffer, d_mtp_cat_.buffer, 1, &c0);
+        VkBufferCopy c1{};
+        c1.srcOffset = d_xn_.buffer_offset + static_cast<uint64_t>(c) * N * sizeof(float);
+        c1.dstOffset = d_mtp_cat_.buffer_offset + cat_off + static_cast<uint64_t>(N) * sizeof(float);
+        c1.size = static_cast<uint64_t>(N) * sizeof(float);
+        vkCmdCopyBuffer(cmd, d_xn_.buffer, d_mtp_cat_.buffer, 1, &c1);
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    cmd_gemv_multi(cmd, mtp_eh_proj_, 2u * N, N, d_mtp_cat_.addr, d_R_.addr, HC, 2u * N, N);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    cmd_hc_read(cmd, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
+                true, d_mixed_dev_.addr);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    record_qsa_block(cmd, lw, st, pos);
+    ++mtp_pos_;
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    cmd_hc_write_rms_norm(cmd, d_R_.addr, d_block_out_.addr, inject_addr,
+                          lw.hc_ffn_norm.addr, d_xn_.addr, 0u);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    cmd_hc_read(cmd, d_R_.addr, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
+                true, d_mixed_dev_.addr, true);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    if (lw.ffn_gate_inp.type == GgmlType::F32 && lw.ffn_gate_inp_shexp.type == GgmlType::F32) {
+        F32GemvPack2PC fpc{};
+        fpc.a0_ptr = lw.ffn_gate_inp.addr;
+        fpc.a1_ptr = lw.ffn_gate_inp_shexp.addr;
+        fpc.y0_ptr = d_router_logits_.addr;
+        fpc.y1_ptr = d_sh_scalar_logit_.addr;
+        fpc.x_ptr  = d_mixed_dev_.addr;
+        fpc.K = N;
+        fpc.N0 = cfg_.n_expert;
+        fpc.N1 = 1u;
+        fpc.batch_m = 1u;
+        fpc.in_stride = N;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.f32_gemv_pack2.pipeline);
+        vkCmdPushConstants(cmd, pipes_.f32_gemv_pack2.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+        vkCmdDispatch(cmd, div_ceil(cfg_.n_expert + 1u, 4u), 1, 1);
+    } else {
+        cmd_gemv(cmd, lw.ffn_gate_inp, N, cfg_.n_expert, d_mixed_dev_.addr, d_router_logits_.addr);
+        cmd_gemv(cmd, lw.ffn_gate_inp_shexp, N, 1u, d_mixed_dev_.addr, d_sh_scalar_logit_.addr);
+    }
+    cmd_gemv(cmd, lw.ffn_gate_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_gate_.addr);
+    cmd_gemv(cmd, lw.ffn_up_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_up_.addr);
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+    if (gpu_moe) {
+        const uint32_t l = mtp_layer_index_;
+        const uint32_t l_slots = expert_cache_->layer_slots(l);
+        const VkDeviceAddress tbl_addr = d_moe_table_.addr + static_cast<uint64_t>(l) * sizeof(GpuMoeTable);
+        SoftmaxTopK8PC stpc{};
+        stpc.logits_ptr     = d_router_logits_.addr;
+        stpc.router_out_ptr = 0;
+        stpc.cache_map_ptr  = (l_slots > 0)
+                                  ? (rb_cache_map_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(int32_t))
+                                  : 0ull;
+        stpc.layer_meta_ptr = rb_layer_cache_meta_.addr + static_cast<uint64_t>(l) * sizeof(LayerCacheMeta);
+        stpc.moe_table_ptr  = tbl_addr;
+        stpc.mixed_dev_ptr  = d_mixed_dev_.addr;
+        stpc.mixed_hc_ptr   = 0;
+        stpc.slot_bda_ptr   = (l_slots > 0) ? rb_slot_bda_table_.addr : 0ull;
+        stpc.host_bda_ptr   = d_host_expert_bda_.addr + static_cast<uint64_t>(l) * 256ull * sizeof(HostExpertBda);
+        stpc.chosen_out_ptr = d_draft_chosen_.addr + static_cast<uint64_t>(chosen_slot) * 8ull * sizeof(uint32_t);
+        stpc.n_expert       = cfg_.n_expert;
+        stpc.k_used         = cfg_.n_expert_used;
+        stpc.hidden_n       = N;
+        stpc.flags          = 4u;
+        stpc.slot_base_idx  = expert_cache_->layer_slot_base(l);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.softmax_topk8.pipeline);
+        vkCmdPushConstants(cmd, pipes_.softmax_topk8.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(stpc), &stpc);
+        vkCmdDispatch(cmd, 1, 1, 1);
+
+        {
+            SiluMulPC sm0{};
+            sm0.a_ptr   = d_sh_gate_.addr;
+            sm0.b_ptr   = d_sh_up_.addr;
+            sm0.out_ptr = d_sh_gate_.addr;
+            sm0.N       = cfg_.n_ff_shexp;
+            sm0.mode    = 0u;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.silu_mul.pipeline);
+            vkCmdPushConstants(cmd, pipes_.silu_mul.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sm0), &sm0);
+            vkCmdDispatch(cmd, div_ceil(cfg_.n_ff_shexp, 128u), 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+        cmd_gemv(cmd, lw.ffn_down_shexp, cfg_.n_ff_shexp, N, d_sh_gate_.addr, d_sh_out_.addr);
+
+        const ComputePipeline& pipe_gu = moe_pipeline_for(lw.ffn_gate_exps->type);
+        if (tpool != nullptr && q_cur_io != nullptr && out_q_moe0 != nullptr) {
+            *out_q_moe0 = (*q_cur_io)++;
+            tpool->write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, *out_q_moe0);
+        }
+        IqMoePC pc1{};
+        pc1.a_ptr     = tbl_addr;
+        pc1.x_ptr     = d_mixed_dev_.addr;
+        pc1.y_ptr     = d_moe_inter_.addr;
+        pc1.grid_ptr  = iq_luts_.grid_for(lw.ffn_gate_exps->type);
+        pc1.signs_ptr = iq_luts_.ksigns_iq2xs;
+        pc1.K         = N;
+        pc1.N         = cfg_.n_ff;
+        pc1.mode      = 0u;
+        pc1.n_experts = cfg_.n_expert_used;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_gu.pipeline);
+        vkCmdPushConstants(cmd, pipe_gu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), &pc1);
+        vkCmdDispatch(cmd, div_ceil(cfg_.n_ff, 4u), cfg_.n_expert_used, 1u);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+
+        const ComputePipeline& pipe_dn = moe_pipeline_for(lw.ffn_down_exps->type);
+        IqMoePC pc2{};
+        pc2.a_ptr     = tbl_addr;
+        pc2.x_ptr     = d_moe_inter_.addr;
+        pc2.y_ptr     = d_gpu_moe_sum_.addr;
+        pc2.grid_ptr  = iq_luts_.grid_for(lw.ffn_down_exps->type);
+        pc2.signs_ptr = iq_luts_.ksigns_iq2xs;
+        pc2.K         = cfg_.n_ff;
+        pc2.N         = N;
+        pc2.mode      = 2u;
+        pc2.n_experts = cfg_.n_expert_used;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_dn.pipeline);
+        vkCmdPushConstants(cmd, pipe_dn.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), &pc2);
+        vkCmdDispatch(cmd, div_ceil(N, 4u), 1u, 1u);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+
+        cmd_split_moe_merge(cmd, true, false);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+        if (tpool != nullptr && q_cur_io != nullptr && out_q_moe1 != nullptr) {
+            *out_q_moe1 = (*q_cur_io)++;
+            tpool->write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, *out_q_moe1);
+        }
+
+        if (compute_logits) {
+            if (tpool != nullptr && q_cur_io != nullptr && out_q_lm0 != nullptr) {
+                *out_q_lm0 = (*q_cur_io)++;
+                tpool->write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, *out_q_lm0);
+            }
+            cmd_hc_write_rms_norm(cmd, d_R_.addr, d_block_out_.addr, inject_addr,
+                                  mtp_hc_head_norm_.addr, d_xn_.addr, 0u);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+            cmd_hc_read(cmd, d_R_.addr, mtp_hc_head_norm_, mtp_hc_head_down_, mtp_hc_head_up_,
+                        false, d_final_hidden_.addr, true);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+            const bool pruned = (use_draft_vocab && d_draft_vocab_ids_.buffer != VK_NULL_HANDLE && draft_vocab_count_ > 0u);
+            const uint32_t out_n = pruned ? draft_vocab_count_ : cfg_.vocab_size;
+            const VkDeviceAddress row_ids_bda = pruned ? d_draft_vocab_ids_.addr : 0ull;
+            cmd_gemv(cmd, output_, N, out_n, d_final_hidden_.addr, d_logits_.addr, row_ids_bda);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+
+            ArgmaxF32PC apc{};
+            apc.logits_ptr  = d_logits_.addr;
+            apc.row_ids_bda = row_ids_bda;
+            apc.out_ptr     = d_draft_out_.addr;
+            apc.N           = out_n;
+            apc.step_idx    = step_idx;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.argmax_f32.pipeline);
+            vkCmdPushConstants(cmd, pipes_.argmax_f32.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(apc), &apc);
+            vkCmdDispatch(cmd, 1, 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+            if (tpool != nullptr && q_cur_io != nullptr && out_q_end != nullptr) {
+                *out_q_end = (*q_cur_io)++;
+                tpool->write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, *out_q_end);
+            }
+        } else {
+            cmd_hc_write(cmd, d_R_.addr, d_block_out_.addr, inject_addr);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+            if (tpool != nullptr && q_cur_io != nullptr && out_q_end != nullptr) {
+                *out_q_end = (*q_cur_io)++;
+                tpool->write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, *out_q_end);
+            }
+        }
+    } else if (!compute_logits) {
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
+}
+
+void VkQwen4Model::draft_mtp_steps(
+    int32_t first_token_id,
+    VkDeviceAddress first_seed_addr,
+    uint32_t K,
+    std::vector<int32_t>& draft_ids_out,
+    std::vector<float>& draft_probs_out,
+    double* draft_head_ms_out,
+    bool force_cpu_fallback,
+    int32_t copy_seed_prefill_row,
+    bool snapshot_mtp_only) {
+    if (!mtp_available()) throw std::runtime_error("VkQwen4Model: MTP head is not loaded");
+    draft_ids_out.clear();
+    draft_probs_out.clear();
+    if (K == 0u) return;
+    if (K > kSpecMaxRows) {
+        throw std::runtime_error("draft_mtp_steps: K exceeds kSpecMaxRows");
+    }
+
+    const VkLayerWeights& lw = layers_[mtp_layer_index_];
+    const bool gpu_mtp_ok = !force_cpu_fallback &&
+                            (host_embd_addr_ != 0ull) &&
+                            (moe_mode_ == MoeExecMode::HybridSplitCache) &&
+                            expert_cache_ && expert_cache_->has_host_bda() &&
+                            (lw.ffn_gate_exps->type == GgmlType::Q4_K) &&
+                            (lw.ffn_down_exps->type == GgmlType::Q4_K);
+
+    if (!gpu_mtp_ok) {
+        if (copy_seed_prefill_row >= 0) {
+            copy_prefill_row_to_seed(static_cast<uint32_t>(copy_seed_prefill_row));
+        }
+        std::vector<float> logits;
+        int32_t cur = first_token_id;
+        VkDeviceAddress seed = first_seed_addr;
+        for (uint32_t k = 0; k < K; ++k) {
+            forward_mtp_token(cur, seed, true, &logits, nullptr);
+            if (snapshot_mtp_only && k == 0u) {
+                if (K > 1u) {
+                    snapshot_mtp_state();
+                } else {
+                    snap_pos_ = pos_;
+                    snap_prev_tokens_[0] = prev_tokens_[0];
+                    snap_prev_tokens_[1] = prev_tokens_[1];
+                    snap_mtp_pos_ = mtp_pos_;
+                }
+            }
+            int32_t best = 0;
+            float bv = -std::numeric_limits<float>::infinity();
+            double sum = 0.0;
+            if (!draft_vocab_host_.empty()) {
+                for (uint32_t r : draft_vocab_host_) {
+                    const float v = logits[r];
+                    if (v > bv) { bv = v; best = static_cast<int32_t>(r); }
+                }
+                for (uint32_t r : draft_vocab_host_) {
+                    const float d = logits[r] - bv;
+                    if (d > -16.0f) sum += std::exp(static_cast<double>(d));
+                }
+            } else {
+                for (size_t i = 0; i < logits.size(); ++i) {
+                    if (logits[i] > bv) { bv = logits[i]; best = static_cast<int32_t>(i); }
+                }
+                for (float v : logits) {
+                    const float d = v - bv;
+                    if (d > -16.0f) sum += std::exp(static_cast<double>(d));
+                }
+            }
+            draft_ids_out.push_back(best);
+            draft_probs_out.push_back(sum > 0.0 ? static_cast<float>(1.0 / sum) : 0.0f);
+            cur = best;
+            copy_current_R_to_seed();
+            seed = mtp_seed_addr();
+        }
+        return;
+    }
+
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    const uint64_t pub_val = expert_cache_->publish_completed_transfers();
+
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    TimestampQueryPool& tpool = cmd_state_->tpool;
+    const bool emit_ts = profile_timestamps_;
+    uint32_t q_cur = 0;
+    uint32_t qt0[kSpecMaxRows] = {}, qm0[kSpecMaxRows] = {}, qm1[kSpecMaxRows] = {}, qlm[kSpecMaxRows] = {}, qend[kSpecMaxRows] = {};
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(draft_mtp_steps)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(draft_mtp_steps)");
+    }
+    if (emit_ts) tpool.reset(cmd, 0, kSpecMaxRows * 6u);
+
+    if (copy_seed_prefill_row >= 0) {
+        VkBufferCopy c{};
+        c.srcOffset = pf_R_buf_off_ + static_cast<uint64_t>(copy_seed_prefill_row) * cfg_.hc_dim * sizeof(float);
+        c.dstOffset = rb_mtp_seed_.buffer_offset;
+        c.size = static_cast<uint64_t>(cfg_.hc_dim) * sizeof(float);
+        vkCmdCopyBuffer(cmd, pf_R_buf_, rb_mtp_seed_.buffer, 1, &c);
+        ctx_->cmd_barrier_transfer_to_compute(cmd);
+    }
+    if (snapshot_mtp_only) {
+        snap_pos_ = pos_;
+        snap_prev_tokens_[0] = prev_tokens_[0];
+        snap_prev_tokens_[1] = prev_tokens_[1];
+    }
+
+    for (uint32_t k = 0; k < K; ++k) {
+        const VkDeviceAddress tok_ptr = (k == 0u)
+            ? 0ull
+            : (d_draft_out_.addr + static_cast<uint64_t>(k - 1u) * sizeof(DraftStepResult));
+        const uint32_t fixed_id = (k == 0u) ? static_cast<uint32_t>(first_token_id) : 0u;
+        const VkDeviceAddress seed = (k == 0u) ? first_seed_addr : d_R_.addr;
+        record_mtp_step_body(cmd, k, tok_ptr, fixed_id, seed, /*compute_logits=*/true,
+                             /*use_draft_vocab=*/true, /*gpu_moe=*/true, k,
+                             emit_ts ? &tpool : nullptr, emit_ts ? &q_cur : nullptr,
+                             &qt0[k], &qm0[k], &qm1[k], &qlm[k], &qend[k]);
+        if (snapshot_mtp_only && k == 0u) {
+            if (K > 1u) {
+                VkMemoryBarrier2 mb{};
+                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                VkDependencyInfo dep{};
+                dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(cmd, &dep);
+                bool copied_mtp = false;
+                for (const auto& r : snap_regions_) {
+                    if (!r.is_mtp) continue;
+                    VkBufferCopy c{};
+                    c.srcOffset = r.src->buffer_offset;
+                    c.dstOffset = d_snap_.buffer_offset + r.offset;
+                    c.size = r.bytes;
+                    vkCmdCopyBuffer(cmd, r.src->buffer, d_snap_.buffer, 1, &c);
+                    copied_mtp = true;
+                }
+                if (copied_mtp) {
+                    ctx_->cmd_barrier_transfer_to_compute(cmd);
+                }
+            }
+            snap_mtp_pos_ = mtp_pos_;
+        }
+    }
+
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    {
+        VkBufferCopy c_out{d_draft_out_.buffer_offset, hc_draft_out_.buffer_offset,
+                           static_cast<uint64_t>(K) * sizeof(DraftStepResult)};
+        vkCmdCopyBuffer(cmd, d_draft_out_.buffer, hc_draft_out_.buffer, 1, &c_out);
+        VkBufferCopy c_ch{d_draft_chosen_.buffer_offset, hc_draft_chosen_.buffer_offset,
+                          static_cast<uint64_t>(K) * 8ull * sizeof(uint32_t)};
+        vkCmdCopyBuffer(cmd, d_draft_chosen_.buffer, hc_draft_chosen_.buffer, 1, &c_ch);
+    }
+    ctx_->cmd_barrier_transfer_to_host(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(draft_mtp_steps)");
+
+    const uint64_t done = ctx_->submit_compute_async(
+        cmd,
+        (pub_val > 0) ? ctx_->transfer_timeline_sem() : VK_NULL_HANDLE,
+        pub_val,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    ctx_->wait_compute(done);
+
+    const auto* res = static_cast<const DraftStepResult*>(hc_draft_out_.mapped);
+    draft_ids_out.reserve(K);
+    draft_probs_out.reserve(K);
+    for (uint32_t k = 0; k < K; ++k) {
+        draft_ids_out.push_back(static_cast<int32_t>(res[k].token_id));
+        draft_probs_out.push_back(res[k].prob);
+    }
+
+    uint32_t layer_ids[kSpecMaxRows];
+    for (uint32_t k = 0; k < K; ++k) layer_ids[k] = mtp_layer_index_;
+    const TokenExpertStats des = expert_cache_->record_layers_batch_and_promote(
+        layer_ids,
+        static_cast<const uint32_t*>(hc_draft_chosen_.mapped),
+        K,
+        done,
+        expert_gate_views_,
+        expert_up_views_,
+        expert_down_views_);
+    mtp_prof_.draft_tokens += K;
+    mtp_prof_.blk40_hits   += des.hits;
+    mtp_prof_.blk40_misses += des.misses;
+    if (emit_ts && q_cur > 0) {
+        const auto ticks = tpool.read_ticks(0, q_cur);
+        for (uint32_t k = 0; k < K; ++k) {
+            if (qlm[k] >= qt0[k]) mtp_prof_.draft_trunk_ms += tpool.ticks_to_ms(ticks[qlm[k]] - ticks[qt0[k]]);
+            if (qm1[k] >= qm0[k]) mtp_prof_.draft_moe_ms   += tpool.ticks_to_ms(ticks[qm1[k]] - ticks[qm0[k]]);
+            if (qend[k] >= qlm[k]) mtp_prof_.draft_lm_ms   += tpool.ticks_to_ms(ticks[qend[k]] - ticks[qlm[k]]);
+        }
+    }
+
+    if (draft_head_ms_out != nullptr) {
+        *draft_head_ms_out += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    }
+}
+
+void VkQwen4Model::catchup_mtp_batch(
+    const int32_t* token_ids,
+    const VkDeviceAddress* seed_addrs,
+    uint32_t count,
+    bool force_cpu_fallback,
+    int32_t restore_verify_row_idx) {
+    if (!mtp_available()) throw std::runtime_error("VkQwen4Model: MTP head is not loaded");
+    if (count == 0u) return;
+
+    const VkLayerWeights& lw = layers_[mtp_layer_index_];
+    const bool gpu_mtp_ok = !force_cpu_fallback &&
+                            (host_embd_addr_ != 0ull) &&
+                            (moe_mode_ == MoeExecMode::HybridSplitCache) &&
+                            expert_cache_ && expert_cache_->has_host_bda() &&
+                            (lw.ffn_gate_exps->type == GgmlType::Q4_K) &&
+                            (lw.ffn_down_exps->type == GgmlType::Q4_K);
+    if (!gpu_mtp_ok) {
+        if (restore_verify_row_idx >= 0) {
+            restore_verify_row(static_cast<uint32_t>(restore_verify_row_idx));
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            forward_mtp_token(token_ids[i], seed_addrs[i], false, nullptr);
+        }
+        return;
+    }
+
+    const uint64_t pub_val = expert_cache_->publish_completed_transfers();
+
+    const bool emit_ts = profile_timestamps_;
+    TimestampQueryPool& tpool = cmd_state_->tpool;
+    uint32_t pos_idx = 0;
+    while (pos_idx < count) {
+        const uint32_t chunk = std::min<uint32_t>(kSpecMaxRows, count - pos_idx);
+        VkCommandBuffer cmd = cmd_state_->cmd_a;
+        uint32_t q_cur = 0;
+        uint32_t qr0 = 0, qr1 = 0;
+        uint32_t qt0[kSpecMaxRows] = {}, qm0[kSpecMaxRows] = {}, qm1[kSpecMaxRows] = {}, qend[kSpecMaxRows] = {};
+        vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(catchup_mtp_batch)");
+        {
+            VkCommandBufferBeginInfo cbbi{};
+            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(catchup_mtp_batch)");
+        }
+        if (emit_ts) tpool.reset(cmd, 0, kSpecMaxRows * 6u + 4u);
+        if (pos_idx == 0u && restore_verify_row_idx >= 0) {
+            if (emit_ts) { qr0 = q_cur++; tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qr0); }
+            const uint32_t row_idx = static_cast<uint32_t>(restore_verify_row_idx);
+            const uint64_t row_off = static_cast<uint64_t>(row_idx) * verify_snap_stride_;
+            for (const auto& r : snap_regions_) {
+                VkBufferCopy c{};
+                if (r.is_mtp) {
+                    c.srcOffset = d_snap_.buffer_offset + r.offset;
+                    c.dstOffset = r.src->buffer_offset;
+                    c.size = r.bytes;
+                    vkCmdCopyBuffer(cmd, d_snap_.buffer, r.src->buffer, 1, &c);
+                } else {
+                    c.srcOffset = d_verify_row_snap_.buffer_offset + row_off + r.offset;
+                    c.dstOffset = r.src->buffer_offset;
+                    c.size = r.bytes;
+                    vkCmdCopyBuffer(cmd, d_verify_row_snap_.buffer, r.src->buffer, 1, &c);
+                }
+            }
+            ctx_->cmd_barrier_transfer_to_compute(cmd);
+            if (emit_ts) { qr1 = q_cur++; tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qr1); }
+            pos_ = snap_pos_ + row_idx + 1u;
+            prev_tokens_[0] = verify_prev_tokens_[row_idx][0];
+            prev_tokens_[1] = verify_prev_tokens_[row_idx][1];
+            mtp_pos_ = snap_mtp_pos_;
+            pf_last_rows_ = row_idx + 1u;
+        }
+        for (uint32_t i = 0; i < chunk; ++i) {
+            record_mtp_step_body(cmd, i, 0ull, static_cast<uint32_t>(token_ids[pos_idx + i]),
+                                 seed_addrs[pos_idx + i], /*compute_logits=*/false,
+                                 /*use_draft_vocab=*/false, /*gpu_moe=*/true, i,
+                                 emit_ts ? &tpool : nullptr, emit_ts ? &q_cur : nullptr,
+                                 &qt0[i], &qm0[i], &qm1[i], nullptr, &qend[i]);
+        }
+        {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        }
+        {
+            VkBufferCopy c_ch{d_draft_chosen_.buffer_offset, hc_draft_chosen_.buffer_offset,
+                              static_cast<uint64_t>(chunk) * 8ull * sizeof(uint32_t)};
+            vkCmdCopyBuffer(cmd, d_draft_chosen_.buffer, hc_draft_chosen_.buffer, 1, &c_ch);
+        }
+        ctx_->cmd_barrier_transfer_to_host(cmd);
+        vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(catchup_mtp_batch)");
+
+        const uint64_t done = ctx_->submit_compute_async(
+            cmd,
+            (pos_idx == 0u && pub_val > 0) ? ctx_->transfer_timeline_sem() : VK_NULL_HANDLE,
+            (pos_idx == 0u) ? pub_val : 0ull,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        ctx_->wait_compute(done);
+
+        uint32_t layer_ids[kSpecMaxRows];
+        for (uint32_t i = 0; i < chunk; ++i) layer_ids[i] = mtp_layer_index_;
+        const TokenExpertStats ces = expert_cache_->record_layers_batch_and_promote(
+            layer_ids,
+            static_cast<const uint32_t*>(hc_draft_chosen_.mapped),
+            chunk,
+            done,
+            expert_gate_views_,
+            expert_up_views_,
+            expert_down_views_);
+        mtp_prof_.catchup_tokens += chunk;
+        mtp_prof_.blk40_hits     += ces.hits;
+        mtp_prof_.blk40_misses   += ces.misses;
+        if (emit_ts && q_cur > 0) {
+            const auto ticks = tpool.read_ticks(0, q_cur);
+            if (pos_idx == 0u && restore_verify_row_idx >= 0 && qr1 >= qr0) {
+                mtp_prof_.catchup_restore_ms += tpool.ticks_to_ms(ticks[qr1] - ticks[qr0]);
+            }
+            for (uint32_t i = 0; i < chunk; ++i) {
+                if (qend[i] >= qt0[i]) mtp_prof_.catchup_trunk_ms += tpool.ticks_to_ms(ticks[qend[i]] - ticks[qt0[i]]);
+                if (qm1[i] >= qm0[i])  mtp_prof_.catchup_moe_ms   += tpool.ticks_to_ms(ticks[qm1[i]] - ticks[qm0[i]]);
+            }
+        }
+        pos_idx += chunk;
+    }
+}
+
+void VkQwen4Model::restore_mtp_snapshot() {
+    if (snap_regions_.empty()) return;
+    bool any = false;
+    for (const auto& r : snap_regions_) {
+        if (r.is_mtp) { any = true; break; }
+    }
+    if (!any) {
+        mtp_pos_ = snap_mtp_pos_;
+        return;
+    }
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(restore_mtp_snapshot)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(restore_mtp_snapshot)");
+    }
+    for (const auto& r : snap_regions_) {
+        if (!r.is_mtp) continue;
+        VkBufferCopy c{};
+        c.srcOffset = d_snap_.buffer_offset + r.offset;
+        c.dstOffset = r.src->buffer_offset;
+        c.size = r.bytes;
+        vkCmdCopyBuffer(cmd, d_snap_.buffer, r.src->buffer, 1, &c);
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore_mtp_snapshot)");
+    ctx_->submit_and_wait(cmd);
+    mtp_pos_ = snap_mtp_pos_;
 }
 
 void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr,
@@ -3508,7 +7114,19 @@ void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr
 
     cmd_rms_norm(cmd, d_mtp_x_.addr, mtp_enorm_.addr, d_mtp_en_.addr, N, 1u, false);
     cmd_rms_norm(cmd, seed_addr, mtp_hnorm_.addr, d_xn_.addr, N, HC, false);
-    ctx_->cmd_barrier_compute_to_compute(cmd);
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
 
     for (uint32_t c = 0; c < HC; ++c) {
         const uint64_t cat_off = static_cast<uint64_t>(c) * 2u * N * sizeof(float);
@@ -3524,11 +7142,7 @@ void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr
         vkCmdCopyBuffer(cmd, d_xn_.buffer, d_mtp_cat_.buffer, 1, &c1);
     }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
-    for (uint32_t c = 0; c < HC; ++c) {
-        cmd_gemv(cmd, mtp_eh_proj_, 2u * N, N,
-                 d_mtp_cat_.addr + static_cast<uint64_t>(c) * 2u * N * sizeof(float),
-                 d_R_.addr + static_cast<uint64_t>(c) * N * sizeof(float));
-    }
+    cmd_gemv_multi(cmd, mtp_eh_proj_, 2u * N, N, d_mtp_cat_.addr, d_R_.addr, HC, 2u * N, N);
     ctx_->cmd_barrier_compute_to_compute(cmd);
 
     cmd_hc_read(cmd, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
@@ -3536,17 +7150,35 @@ void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr
     ctx_->cmd_barrier_compute_to_compute(cmd);
     record_qsa_block(cmd, lw, st, pos);
     ctx_->cmd_barrier_compute_to_compute(cmd);
-    cmd_hc_write(cmd, d_R_.addr, d_block_out_.addr, inject_addr);
+    cmd_hc_write_rms_norm(cmd, d_R_.addr, d_block_out_.addr, inject_addr,
+                          lw.hc_ffn_norm.addr, d_xn_.addr, 0u);
     ctx_->cmd_barrier_compute_to_compute(cmd);
 
     cmd_hc_read(cmd, d_R_.addr, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
-                true, d_mixed_dev_.addr);
+                true, d_mixed_dev_.addr, true);
     ctx_->cmd_barrier_compute_to_compute(cmd);
 
-    cmd_gemv(cmd, lw.ffn_gate_inp, N, cfg_.n_expert, d_mixed_dev_.addr, d_router_logits_.addr);
+    if (lw.ffn_gate_inp.type == GgmlType::F32 && lw.ffn_gate_inp_shexp.type == GgmlType::F32) {
+        F32GemvPack2PC fpc{};
+        fpc.a0_ptr = lw.ffn_gate_inp.addr;
+        fpc.a1_ptr = lw.ffn_gate_inp_shexp.addr;
+        fpc.y0_ptr = d_router_logits_.addr;
+        fpc.y1_ptr = d_sh_scalar_logit_.addr;
+        fpc.x_ptr  = d_mixed_dev_.addr;
+        fpc.K = N;
+        fpc.N0 = cfg_.n_expert;
+        fpc.N1 = 1u;
+        fpc.batch_m = 1u;
+        fpc.in_stride = N;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.f32_gemv_pack2.pipeline);
+        vkCmdPushConstants(cmd, pipes_.f32_gemv_pack2.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+        vkCmdDispatch(cmd, div_ceil(cfg_.n_expert + 1u, 4u), 1, 1);
+    } else {
+        cmd_gemv(cmd, lw.ffn_gate_inp, N, cfg_.n_expert, d_mixed_dev_.addr, d_router_logits_.addr);
+        cmd_gemv(cmd, lw.ffn_gate_inp_shexp, N, 1u, d_mixed_dev_.addr, d_sh_scalar_logit_.addr);
+    }
     cmd_gemv(cmd, lw.ffn_gate_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_gate_.addr);
     cmd_gemv(cmd, lw.ffn_up_shexp, N, cfg_.n_ff_shexp, d_mixed_dev_.addr, d_sh_up_.addr);
-    cmd_gemv(cmd, lw.ffn_gate_inp_shexp, N, 1u, d_mixed_dev_.addr, d_sh_scalar_logit_.addr);
     ctx_->cmd_barrier_compute_to_compute(cmd);
 
     SoftmaxTopK8PC stpc{};
@@ -3709,20 +7341,51 @@ void VkQwen4Model::cmd_gemv_multi(
     uint32_t batch_m,
     uint32_t in_stride,
     uint32_t out_stride) const {
-    const ComputePipeline& pipe = gemv_pipeline_for(w.type);
-    GemvPC pc;
-    pc.a_ptr = w.addr;
-    pc.x_ptr = x_addr;
-    pc.y_ptr = y_addr;
-    pc.K = K;
-    pc.N = N;
-    pc.flags = 0u;
-    pc.batch_m = batch_m;
-    pc.in_stride = in_stride;
-    pc.out_stride = out_stride;
+    const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+    const ComputePipeline& pipe = (batch_m > 1u) ? gemv_pipeline_multi_for(w.type, batch_m) : gemv_pipeline_for(w.type);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-    vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    if (w.type == GgmlType::Q6_K) {
+        Q6KGemvPC pc{};
+        pc.a_ptr = w.addr;
+        pc.x_ptr = x_addr;
+        pc.y_ptr = y_addr;
+        pc.K = K;
+        pc.N = N;
+        pc.flags = 0u;
+        pc.batch_m = batch_m;
+        pc.in_stride = in_stride;
+        pc.out_stride = out_stride;
+        pc.row_ids_bda = 0ull;
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    } else {
+        GemvPC pc{};
+        pc.a_ptr = w.addr;
+        pc.x_ptr = x_addr;
+        pc.y_ptr = y_addr;
+        pc.K = K;
+        pc.N = N;
+        pc.flags = 0u;
+        pc.batch_m = batch_m;
+        pc.in_stride = in_stride;
+        pc.out_stride = out_stride;
+        vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    }
     vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+    if (active_prof_) {
+        const uint32_t pq1 = active_prof_->mark(cmd);
+        DenseProfKind k = DenseProfKind::F32;
+        switch (w.type) {
+            case GgmlType::F32:    k = DenseProfKind::F32; break;
+            case GgmlType::BF16:   k = DenseProfKind::BF16; break;
+            case GgmlType::Q8_0:   k = DenseProfKind::Q8_0; break;
+            case GgmlType::Q4_K:   k = DenseProfKind::Q4_K; break;
+            case GgmlType::Q5_K:   k = DenseProfKind::Q5_K; break;
+            case GgmlType::Q6_K:   k = (w.addr == output_.addr) ? DenseProfKind::Q6_K_Head : DenseProfKind::Q6_K_Trunk; break;
+            case GgmlType::IQ4_XS: k = DenseProfKind::IQ4_XS; break;
+            default: break;
+        }
+        active_prof_->add(pq0, pq1, k);
+    }
 }
 
 bool VkQwen4Model::verify_multrow_gemv(bool trace) {
@@ -3845,6 +7508,51 @@ bool VkQwen4Model::verify_multrow_gemv(bool trace) {
     return all_ok;
 }
 
+void VkQwen4Model::snapshot_mtp_state() {
+    if (snap_regions_.empty()) return;
+    bool any = false;
+    for (const auto& r : snap_regions_) {
+        if (r.is_mtp) { any = true; break; }
+    }
+    if (any) {
+        VkCommandBuffer cmd = cmd_state_->cmd_a;
+        vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(snapshot_mtp)");
+        {
+            VkCommandBufferBeginInfo cbbi{};
+            cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(snapshot_mtp)");
+        }
+        {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        }
+        for (const auto& r : snap_regions_) {
+            if (!r.is_mtp) continue;
+            VkBufferCopy c{};
+            c.srcOffset = r.src->buffer_offset;
+            c.dstOffset = d_snap_.buffer_offset + r.offset;
+            c.size = r.bytes;
+            vkCmdCopyBuffer(cmd, r.src->buffer, d_snap_.buffer, 1, &c);
+        }
+        vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(snapshot_mtp)");
+        ctx_->submit_and_wait(cmd);
+    }
+    snap_pos_ = pos_;
+    snap_prev_tokens_[0] = prev_tokens_[0];
+    snap_prev_tokens_[1] = prev_tokens_[1];
+    snap_mtp_pos_ = mtp_pos_;
+}
+
 void VkQwen4Model::snapshot_state() {
     if (snap_regions_.empty()) return;
     VkCommandBuffer cmd = cmd_state_->cmd_a;
@@ -3907,6 +7615,182 @@ void VkQwen4Model::restore_state() {
     prev_tokens_[0] = snap_prev_tokens_[0];
     prev_tokens_[1] = snap_prev_tokens_[1];
     mtp_pos_ = snap_mtp_pos_;
+}
+
+void VkQwen4Model::reset_mtp_state() {
+    if (!mtp_available()) {
+        mtp_pos_ = 0;
+        return;
+    }
+    const auto& st = states_[mtp_layer_index_];
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(reset_mtp_state)");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(reset_mtp_state)");
+    if (st.qsa_idx_tail.buffer != VK_NULL_HANDLE) {
+        vkCmdFillBuffer(cmd, st.qsa_idx_tail.buffer, st.qsa_idx_tail.buffer_offset, st.qsa_idx_tail.bytes, 0);
+    }
+    if (st.qsa_idx_dead.buffer != VK_NULL_HANDLE) {
+        vkCmdFillBuffer(cmd, st.qsa_idx_dead.buffer, st.qsa_idx_dead.buffer_offset, st.qsa_idx_dead.bytes, 0);
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(reset_mtp_state)");
+    ctx_->submit_and_wait(cmd);
+    mtp_pos_ = 0;
+}
+
+void VkQwen4Model::save_state_to_host(HostCheckpoint& out) {
+    if (snap_regions_.empty() || snap_total_bytes_ == 0) return;
+    const uint64_t max_pending = std::max(
+        last_scratch_compute_val_,
+        std::max(std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]),
+                 std::max(pf_half_compute_val_[2], pf_half_compute_val_[3])));
+    if (max_pending > 0) ctx_->wait_compute(max_pending);
+    if (hc_host_snap_.buffer == VK_NULL_HANDLE) {
+        hc_host_snap_ = alloc_->alloc(MemoryPoolKind::HostCached, snap_total_bytes_, GgmlType::I8);
+    }
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(save_state_to_host)");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(save_state_to_host)");
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    for (const auto& r : snap_regions_) {
+        VkBufferCopy c{};
+        c.srcOffset = r.src->buffer_offset;
+        c.dstOffset = hc_host_snap_.buffer_offset + r.offset;
+        c.size = r.bytes;
+        vkCmdCopyBuffer(cmd, r.src->buffer, hc_host_snap_.buffer, 1, &c);
+    }
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(save_state_to_host)");
+    ctx_->submit_and_wait(cmd);
+
+    out.data.resize(static_cast<size_t>(snap_total_bytes_));
+    std::memcpy(out.data.data(), hc_host_snap_.mapped, static_cast<size_t>(snap_total_bytes_));
+    out.pos = pos_;
+    out.mtp_pos = mtp_pos_;
+    out.prev_tokens[0] = prev_tokens_[0];
+    out.prev_tokens[1] = prev_tokens_[1];
+}
+
+void VkQwen4Model::load_state_from_host(const HostCheckpoint& cp) {
+    if (!cp.valid() || snap_regions_.empty() || cp.data.size() != snap_total_bytes_) {
+        throw std::runtime_error("VkQwen4Model::load_state_from_host: invalid checkpoint");
+    }
+    const uint64_t max_pending = std::max(
+        last_scratch_compute_val_,
+        std::max(std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]),
+                 std::max(pf_half_compute_val_[2], pf_half_compute_val_[3])));
+    if (max_pending > 0) ctx_->wait_compute(max_pending);
+    if (cp.pos > 0) ensure_kv_capacity(cp.pos);
+    if (hc_host_snap_.buffer == VK_NULL_HANDLE) {
+        hc_host_snap_ = alloc_->alloc(MemoryPoolKind::HostCached, snap_total_bytes_, GgmlType::I8);
+    }
+    std::memcpy(hc_host_snap_.mapped, cp.data.data(), static_cast<size_t>(snap_total_bytes_));
+
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(load_state_from_host)");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(load_state_from_host)");
+    {
+        VkMemoryBarrier2 mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    for (const auto& r : snap_regions_) {
+        VkBufferCopy c{};
+        c.srcOffset = hc_host_snap_.buffer_offset + r.offset;
+        c.dstOffset = r.src->buffer_offset;
+        c.size = r.bytes;
+        vkCmdCopyBuffer(cmd, hc_host_snap_.buffer, r.src->buffer, 1, &c);
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(load_state_from_host)");
+    ctx_->submit_and_wait(cmd);
+
+    pos_ = cp.pos;
+    mtp_pos_ = cp.mtp_pos;
+    prev_tokens_[0] = cp.prev_tokens[0];
+    prev_tokens_[1] = cp.prev_tokens[1];
+}
+
+bool VkQwen4Model::restore_verify_row(uint32_t row_idx, bool restore_mtp) {
+    if (d_verify_row_snap_.buffer == VK_NULL_HANDLE || row_idx >= 3u || row_idx + 1u >= verify_last_B_) {
+        return false;
+    }
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(restore_verify_row)");
+    {
+        VkCommandBufferBeginInfo cbbi{};
+        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(restore_verify_row)");
+    }
+    const uint64_t row_off = static_cast<uint64_t>(row_idx) * verify_snap_stride_;
+    for (const auto& r : snap_regions_) {
+        VkBufferCopy c{};
+        if (r.is_mtp) {
+            if (!restore_mtp) continue;
+            c.srcOffset = d_snap_.buffer_offset + r.offset;
+            c.dstOffset = r.src->buffer_offset;
+            c.size = r.bytes;
+            vkCmdCopyBuffer(cmd, d_snap_.buffer, r.src->buffer, 1, &c);
+        } else {
+            c.srcOffset = d_verify_row_snap_.buffer_offset + row_off + r.offset;
+            c.dstOffset = r.src->buffer_offset;
+            c.size = r.bytes;
+            vkCmdCopyBuffer(cmd, d_verify_row_snap_.buffer, r.src->buffer, 1, &c);
+        }
+    }
+    ctx_->cmd_barrier_transfer_to_compute(cmd);
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore_verify_row)");
+    ctx_->submit_and_wait(cmd);
+    pos_ = snap_pos_ + row_idx + 1u;
+    prev_tokens_[0] = verify_prev_tokens_[row_idx][0];
+    prev_tokens_[1] = verify_prev_tokens_[row_idx][1];
+    if (restore_mtp) {
+        mtp_pos_ = snap_mtp_pos_;
+    }
+    pf_last_rows_ = row_idx + 1u;
+    return true;
 }
 
 } // namespace qwen4

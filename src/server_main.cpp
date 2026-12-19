@@ -39,6 +39,7 @@ namespace {
 
 using namespace qwen4;
 using json = nlohmann::json;
+using ordered_json = nlohmann::ordered_json;
 using clk = std::chrono::steady_clock;
 
 constexpr const char* kModelId = "qwen4-35b-a3b-gsq-rco-iq3-xxs-vk";
@@ -227,7 +228,7 @@ std::vector<int32_t> load_draft_vocab_bin(const std::string& path, bool quiet_if
 struct ChatToolCall {
     std::string id;
     std::string name;
-    json arguments = json::object(); // parsed object
+    ordered_json arguments = ordered_json::object(); // preserve original key order for prefix cache stability
 };
 
 struct ChatMsg {
@@ -563,9 +564,9 @@ json decode_param_value(const std::string& raw_val, const json& prop_schema) {
 bool parse_qwen4_tool_call_body(const std::string& body,
                                  const std::vector<ToolDef>& tools,
                                  std::string& name_out,
-                                 json& args_out) {
+                                 ordered_json& args_out) {
     name_out.clear();
-    args_out = json::object();
+    args_out = ordered_json::object();
     const size_t fn_pos = body.find("<function=");
     if (fn_pos == std::string::npos) return false;
     const size_t fn_name_start = fn_pos + 10;
@@ -624,7 +625,7 @@ bool parse_qwen4_tool_call_body(const std::string& body,
         const json sch = (properties.is_object() && properties.contains(param_name))
                              ? properties[param_name]
                              : json();
-        args_out[param_name] = decode_param_value(raw_val, sch);
+        args_out[param_name] = ordered_json::parse(decode_param_value(raw_val, sch).dump());
         cur = close_pos + 12;
     }
     return true;
@@ -654,6 +655,7 @@ struct GenResult {
     std::vector<EmittedToolCall> tool_calls;
     std::string finish_reason = "stop";
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
@@ -662,11 +664,77 @@ struct GenResult {
     double mtp_draft_ms = 0.0;
 };
 
+struct PrefixCacheEntry {
+    std::vector<int32_t> tokens;
+    VkQwen4Model::HostCheckpoint state;
+    uint64_t last_used = 0;
+};
+
+class PrefixCache {
+public:
+    explicit PrefixCache(size_t max_entries = 8) : max_entries_(max_entries) {}
+
+    bool enabled() const { return max_entries_ > 0; }
+
+    // Find the longest cached entry whose tokens are a strict prefix of `prompt`
+    // (len < prompt.size() so at least 1 token is prefilled to yield fresh logits).
+    const PrefixCacheEntry* find_longest_prefix(const std::vector<int32_t>& prompt, size_t& match_len_out) {
+        match_len_out = 0;
+        const PrefixCacheEntry* best = nullptr;
+        for (const auto& e : entries_) {
+            const size_t n = e.tokens.size();
+            if (n == 0 || n >= prompt.size() || n <= match_len_out) continue;
+            if (std::memcmp(e.tokens.data(), prompt.data(), n * sizeof(int32_t)) == 0) {
+                match_len_out = n;
+                best = &e;
+            }
+        }
+        if (best != nullptr) {
+            const_cast<PrefixCacheEntry*>(best)->last_used = ++tick_;
+        }
+        return best;
+    }
+
+    // Store a checkpoint if no entry already holds this exact token length/prefix.
+    void store(const std::vector<int32_t>& tokens, VkQwen4Model& model) {
+        if (max_entries_ == 0 || tokens.empty() || model.host_checkpoint_bytes() == 0) return;
+        for (auto& e : entries_) {
+            if (e.tokens.size() == tokens.size() &&
+                std::memcmp(e.tokens.data(), tokens.data(), tokens.size() * sizeof(int32_t)) == 0) {
+                e.last_used = ++tick_;
+                return;
+            }
+        }
+        PrefixCacheEntry* dst = nullptr;
+        if (entries_.size() < max_entries_) {
+            entries_.emplace_back();
+            dst = &entries_.back();
+        } else {
+            // Evict least-recently-used entry.
+            auto it = std::min_element(entries_.begin(), entries_.end(),
+                                       [](const auto& a, const auto& b) { return a.last_used < b.last_used; });
+            dst = &(*it);
+        }
+        dst->tokens = tokens;
+        model.save_state_to_host(dst->state);
+        dst->last_used = ++tick_;
+    }
+
+    size_t size() const { return entries_.size(); }
+    size_t capacity() const { return max_entries_; }
+
+private:
+    size_t max_entries_ = 8;
+    uint64_t tick_ = 0;
+    std::vector<PrefixCacheEntry> entries_;
+};
+
 class Generator {
 public:
     Generator(VkQwen4Model& model, const Tokenizer& tok, uint32_t max_seq,
-              int spec = 0, float spec_min_p = 0.0f)
-        : model_(model), tok_(tok), max_seq_(max_seq), spec_(spec), spec_min_p_(spec_min_p) {
+              int spec = 0, float spec_min_p = 0.0f, PrefixCache* prefix_cache = nullptr)
+        : model_(model), tok_(tok), max_seq_(max_seq), spec_(spec),
+          spec_min_p_(spec_min_p), prefix_cache_(prefix_cache) {
         eos_im_end_ = require_token("<|im_end|>");
         eos_endoftext_ = require_token("<|endoftext|>");
         think_start_ = require_token("<think>");
@@ -698,6 +766,7 @@ private:
     uint32_t max_seq_;
     int spec_ = 0;
     float spec_min_p_ = 0.0f;
+    PrefixCache* prefix_cache_ = nullptr;
     int32_t eos_im_end_ = -1;
     int32_t eos_endoftext_ = -1;
     int32_t think_start_ = -1;
@@ -716,25 +785,55 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
     res.prompt_tokens = static_cast<int>(prompt.size());
     if (prompt.empty()) throw std::runtime_error("empty prompt");
     if (prompt.size() >= max_seq_) throw std::runtime_error("prompt exceeds max sequence length");
-    max_tokens = std::min<int>(max_tokens, static_cast<int>(max_seq_ - prompt.size()));
-    if (max_tokens <= 0) throw std::runtime_error("no room left for generation");
+    max_tokens = std::max(1, std::min<int>(max_tokens, static_cast<int>(max_seq_ - prompt.size())));
 
-    model_.reset_state();
+    const bool use_pcache = (prefix_cache_ != nullptr && prefix_cache_->enabled());
+    size_t matched = 0;
+    const PrefixCacheEntry* hit = use_pcache ? prefix_cache_->find_longest_prefix(prompt, matched) : nullptr;
+    const auto t_pf0 = clk::now();
+    if (hit != nullptr) {
+        model_.load_state_from_host(hit->state);
+        res.cached_tokens = static_cast<int>(matched);
+    } else {
+        model_.reset_state();
+        matched = 0;
+    }
 
     std::vector<float> logits;
-    VkPrefillTimings pf{};
-    model_.forward_prefill(prompt, true, &logits, &pf);
-    res.prefill_ms = pf.total_ms;
+    const size_t p_total = prompt.size();
+    const size_t slice_step = VkQwen4Model::kPrefillChunk;
+    size_t cur = matched;
+    size_t last_slice_start = matched;
+    while (cur < p_total) {
+        const size_t end = std::min(p_total, cur + slice_step);
+        const bool is_last = (end == p_total);
+        last_slice_start = cur;
+        std::vector<int32_t> slice(prompt.begin() + static_cast<std::ptrdiff_t>(cur),
+                                   prompt.begin() + static_cast<std::ptrdiff_t>(end));
+        VkPrefillTimings pf{};
+        model_.forward_prefill(slice, is_last, is_last ? &logits : nullptr, &pf);
+        cur = end;
+        if (!is_last && use_pcache) {
+            std::vector<int32_t> prefix_snap(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(cur));
+            prefix_cache_->store(prefix_snap, model_);
+        }
+    }
+    // (a) Save end-of-prompt checkpoint BEFORE mtp_wu (immune to assistant JSON key reordering).
+    if (use_pcache && (p_total - matched) > 0) {
+        prefix_cache_->store(prompt, model_);
+    }
 
     const bool spec_on = (spec_ > 0) && model_.mtp_available();
     if (spec_on) {
-        const uint32_t p = static_cast<uint32_t>(prompt.size());
-        const uint32_t chunk = VkQwen4Model::kPrefillChunk;
+        // Re-sync blk.40 cleanly on the tail <=128 tokens of the final prefill slice so
+        // restored checkpoints never leave blk.40's QSA KV or mtp_pos_ out of sync.
+        model_.reset_mtp_state();
+        const uint32_t p = static_cast<uint32_t>(p_total);
+        const uint32_t s_start = static_cast<uint32_t>(last_slice_start);
         const uint32_t window = 128u;
-        const uint32_t chunk_start = ((p - 1u) / chunk) * chunk;
         uint32_t j0 = (p > window) ? (p - window) : 1u;
         j0 = std::max(1u, (j0 / 4u) * 4u);
-        if (j0 <= chunk_start) j0 = chunk_start + 1u;
+        if (j0 <= s_start) j0 = s_start + 1u;
         if (j0 < p) {
             std::vector<int32_t> wu_ids;
             std::vector<VkDeviceAddress> wu_seeds;
@@ -742,12 +841,16 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
             wu_seeds.reserve(p - j0);
             for (uint32_t j = j0; j < p; ++j) {
                 wu_ids.push_back(prompt[j]);
-                wu_seeds.push_back(model_.prefill_row_addr(j - 1u - chunk_start));
+                wu_seeds.push_back(model_.prefill_row_addr(j - 1u - s_start));
             }
             model_.catchup_mtp_batch(wu_ids.data(), wu_seeds.data(),
                                      static_cast<uint32_t>(wu_ids.size()), false);
         }
     }
+    res.prefill_ms = std::chrono::duration<double, std::milli>(clk::now() - t_pf0).count();
+
+    std::vector<int32_t> seq_tokens = prompt;
+    bool seq_exact = true;
 
     std::mt19937_64 rng(sp.seed ? sp.seed : 1234);
     int32_t next = sample_token(logits, sp, rng);
@@ -834,7 +937,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
                     tool_byte_pending.clear();
                 }
                 std::string fn_name;
-                json fn_args;
+                ordered_json fn_args;
                 if (parse_qwen4_tool_call_body(tool_call_buf, tools, fn_name, fn_args)) {
                     EmittedToolCall tc;
                     tc.index = static_cast<int>(res.tool_calls.size());
@@ -842,6 +945,8 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
                     tc.name = std::move(fn_name);
                     tc.arguments = fn_args.dump();
                     emit_tool_call(tc);
+                } else {
+                    std::fprintf(stderr, "[server] dropped malformed tool_call: %s\n", tool_call_buf.c_str());
                 }
                 in_tool_call = false;
                 tool_call_buf.clear();
@@ -917,6 +1022,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
         if (cur_spec <= 0) {
             VkForwardTimings ft{};
             model_.forward_token(next, true, &logits, &ft);
+            seq_tokens.push_back(next);
             res.decode_ms += ft.total_ms;
             next = sample_token(logits, sp, rng);
             continue;
@@ -1001,6 +1107,13 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
             ++r_commit;
         }
         if (finished) {
+            if (r_commit < keep && model_.restore_verify_row(static_cast<uint32_t>(r_commit))) {
+                for (int k = 0; k <= r_commit; ++k) seq_tokens.push_back(verify[static_cast<size_t>(k)]);
+            } else if (r_commit == keep) {
+                for (int32_t tid : verify) seq_tokens.push_back(tid);
+            } else {
+                seq_exact = false;
+            }
             res.decode_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
             break;
         }
@@ -1010,6 +1123,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
         if (r_commit == keep && keep == orig_drafts) {
             const VkDeviceAddress cu_seed = model_.prefill_row_addr(static_cast<uint32_t>(keep - 1));
             model_.catchup_mtp_batch(&verify.back(), &cu_seed, 1u, false);
+            for (int32_t tid : verify) seq_tokens.push_back(tid);
         } else if (r_commit == keep) {
             model_.restore_mtp_snapshot();
             std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(keep + 1));
@@ -1019,6 +1133,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
             }
             model_.catchup_mtp_batch(verify.data(), cu_seeds.data(),
                                      static_cast<uint32_t>(keep + 1), false);
+            for (int32_t tid : verify) seq_tokens.push_back(tid);
         } else {
             if (model_.restore_verify_row(static_cast<uint32_t>(r_commit))) {
                 std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(r_commit + 1));
@@ -1028,6 +1143,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
                 }
                 model_.catchup_mtp_batch(verify.data(), cu_seeds.data(),
                                          static_cast<uint32_t>(r_commit + 1), false);
+                for (int k = 0; k <= r_commit; ++k) seq_tokens.push_back(verify[static_cast<size_t>(k)]);
             } else {
                 model_.restore_state();
                 std::vector<int32_t> replay(verify.begin(), verify.begin() + r_commit + 1);
@@ -1042,6 +1158,7 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
                 }
                 model_.catchup_mtp_batch(replay.data(), cu_seeds.data(),
                                          static_cast<uint32_t>(replay.size()), false);
+                for (int32_t tid : replay) seq_tokens.push_back(tid);
             }
         }
         res.decode_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
@@ -1049,6 +1166,10 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
     if (!content_pending.empty()) emit(false, content_pending);
     if (!res.tool_calls.empty() && res.finish_reason == "stop") {
         res.finish_reason = "tool_calls";
+    }
+    // (b) Save end-of-turn checkpoint when trunk state exactly matches seq_tokens.
+    if (use_pcache && seq_exact && seq_tokens.size() == model_.pos() && seq_tokens.size() > prompt.size()) {
+        prefix_cache_->store(seq_tokens, model_);
     }
     res.content = content_all;
     res.reasoning = reasoning_all;
@@ -1139,8 +1260,10 @@ void send_sse_headers(SOCKET s) {
 class Qwen4Server {
 public:
     Qwen4Server(VkQwen4Model& model, const Tokenizer& tok, uint32_t max_seq, std::string default_effort,
-                int spec = 0, float spec_min_p = 0.0f)
-        : gen_(model, tok, max_seq, spec, spec_min_p), model_(model), tok_(tok), default_effort_(std::move(default_effort)) {}
+                int spec = 0, float spec_min_p = 0.0f, size_t prefix_cache_slots = 8)
+        : prefix_cache_(prefix_cache_slots),
+          gen_(model, tok, max_seq, spec, spec_min_p, &prefix_cache_),
+          model_(model), tok_(tok), max_seq_(max_seq), default_effort_(std::move(default_effort)) {}
 
     int run(uint16_t port) {
         WSADATA wsa{};
@@ -1212,6 +1335,9 @@ private:
             if ((h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) dev += h.usage_bytes;
         }
         j["device_local_mib"] = static_cast<double>(dev) / (1024.0 * 1024.0);
+        j["prefix_cache_hits"] = prefix_cache_hits_;
+        j["prefix_cached_tokens"] = prefix_cached_tokens_;
+        j["prefix_cache_entries"] = prefix_cache_.size();
         j["requests"] = requests_.load();
         return j;
     }
@@ -1281,12 +1407,15 @@ private:
                         if (fn.contains("arguments")) {
                             const auto& a = fn["arguments"];
                             if (a.is_object()) {
-                                ctc.arguments = a;
+                                try {
+                                    auto parsed = ordered_json::parse(a.dump());
+                                    if (parsed.is_object()) ctc.arguments = std::move(parsed);
+                                } catch (...) {}
                             } else if (a.is_string()) {
                                 const std::string as = trim_copy(a.get<std::string>());
                                 if (!as.empty()) {
                                     try {
-                                        auto parsed = json::parse(as);
+                                        auto parsed = ordered_json::parse(as);
                                         if (parsed.is_object()) ctc.arguments = std::move(parsed);
                                     } catch (...) {}
                                 }
@@ -1299,6 +1428,13 @@ private:
             }
         }
         std::vector<int32_t> prompt = encode_chat_prompt(tok_, msgs, tools, forced_fn, required_tools, effort, true);
+        if (prompt.empty() || prompt.size() >= max_seq_) {
+            send_response(s, 400, "application/json",
+                          R"({"error":{"message":"prompt is empty or exceeds max_seq"}})");
+            return;
+        }
+        const int clamped_max_tokens = std::max(
+            1, std::min<int>(max_tokens, static_cast<int>(max_seq_ - prompt.size())));
 
         std::lock_guard<std::mutex> lock(gen_mutex_);
         ++requests_;
@@ -1340,7 +1476,7 @@ private:
                 ch["choices"] = json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", nullptr}}});
                 send_all(s, "data: " + ch.dump() + "\n\n");
             };
-            const GenResult r = gen_.generate(prompt, max_tokens, sp, stops, reasoning_on, reasoning_budget,
+            const GenResult r = gen_.generate(prompt, clamped_max_tokens, sp, stops, reasoning_on, reasoning_budget,
                                               tools, call_id_prefix, on_piece);
             json fin;
             fin["id"] = id; fin["object"] = "chat.completion.chunk"; fin["created"] = created;
@@ -1352,15 +1488,18 @@ private:
                 u["id"] = id; u["object"] = "chat.completion.chunk"; u["created"] = created;
                 u["model"] = kModelId;
                 u["choices"] = json::array();
-                u["usage"] = json{{"prompt_tokens", r.prompt_tokens},
-                                  {"completion_tokens", r.completion_tokens},
-                                  {"total_tokens", r.prompt_tokens + r.completion_tokens}};
+                u["usage"] = json{
+                    {"prompt_tokens", r.prompt_tokens},
+                    {"completion_tokens", r.completion_tokens},
+                    {"total_tokens", r.prompt_tokens + r.completion_tokens},
+                    {"prompt_tokens_details", json{{"cached_tokens", r.cached_tokens}}}
+                };
                 send_all(s, "data: " + u.dump() + "\n\n");
             }
             send_all(s, "data: [DONE]\n\n");
             update_rates(r);
         } else {
-            const GenResult r = gen_.generate(prompt, max_tokens, sp, stops, reasoning_on, reasoning_budget,
+            const GenResult r = gen_.generate(prompt, clamped_max_tokens, sp, stops, reasoning_on, reasoning_budget,
                                               tools, call_id_prefix, nullptr);
             json resp;
             resp["id"] = id; resp["object"] = "chat.completion"; resp["created"] = created;
@@ -1383,31 +1522,43 @@ private:
             }
             if (!r.reasoning.empty() || reasoning_on) msg["reasoning_content"] = r.reasoning;
             resp["choices"] = json::array({json{{"index", 0}, {"message", msg}, {"finish_reason", r.finish_reason}}});
-            resp["usage"] = json{{"prompt_tokens", r.prompt_tokens},
-                                {"completion_tokens", r.completion_tokens},
-                                {"total_tokens", r.prompt_tokens + r.completion_tokens}};
+            resp["usage"] = json{
+                {"prompt_tokens", r.prompt_tokens},
+                {"completion_tokens", r.completion_tokens},
+                {"total_tokens", r.prompt_tokens + r.completion_tokens},
+                {"prompt_tokens_details", json{{"cached_tokens", r.cached_tokens}}}
+            };
             send_response(s, 200, "application/json", resp.dump());
             update_rates(r);
         }
     }
 
     void update_rates(const GenResult& r) {
-        if (r.prefill_ms > 0 && r.prompt_tokens > 0) {
-            last_prefill_tok_s_ = 1000.0 * static_cast<double>(r.prompt_tokens) / r.prefill_ms;
+        const int new_prompt = std::max(0, r.prompt_tokens - r.cached_tokens);
+        if (r.prefill_ms > 0 && new_prompt > 0) {
+            last_prefill_tok_s_ = 1000.0 * static_cast<double>(new_prompt) / r.prefill_ms;
         }
         if (r.decode_ms > 0 && r.completion_tokens > 0) {
             last_decode_tok_s_ = 1000.0 * static_cast<double>(r.completion_tokens) / r.decode_ms;
+        }
+        if (r.cached_tokens > 0) {
+            ++prefix_cache_hits_;
+            prefix_cached_tokens_ += static_cast<uint64_t>(r.cached_tokens);
         }
         mtp_drafts_ += r.mtp_drafts;
         mtp_accepted_ += r.mtp_accepted;
     }
 
+    PrefixCache prefix_cache_;
     Generator gen_;
     VkQwen4Model& model_;
     const Tokenizer& tok_;
+    uint32_t max_seq_ = 32768;
     std::string default_effort_;
     std::mutex gen_mutex_;
     std::atomic<uint64_t> requests_{0};
+    uint64_t prefix_cache_hits_ = 0;
+    uint64_t prefix_cached_tokens_ = 0;
     uint64_t mtp_drafts_ = 0;
     uint64_t mtp_accepted_ = 0;
     double last_prefill_tok_s_ = 0.0;
@@ -1510,10 +1661,19 @@ int main(int argc, char** argv) {
         for (const auto& h : snap.heaps) {
             if ((h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) dev += h.usage_bytes;
         }
-        std::printf("[server] DEVICE_LOCAL: %.2f MiB\n", static_cast<double>(dev) / (1024.0 * 1024.0));
+        const auto ecs = model.expert_cache_stats();
+        const char* pc_env = std::getenv("QWEN4_PREFIX_CACHE");
+        const size_t pc_slots = (pc_env && *pc_env && pc_env[0] == '0') ? 0u : 8u;
+        std::printf("[server] DEVICE_LOCAL: %.2f MiB | slots/layer=%u total_slots=%u | kv_reserve=%.2f MiB (%u pages)\n",
+                    static_cast<double>(dev) / (1024.0 * 1024.0),
+                    ecs.slots_per_layer, ecs.total_slots,
+                    static_cast<double>(model.kv_reserve_bytes()) / (1024.0 * 1024.0),
+                    model.max_kv_pages());
+        std::printf("[server] prefix_cache: %zu slots (%.2f MiB/ckpt)\n",
+                    pc_slots, static_cast<double>(model.host_checkpoint_bytes()) / (1024.0 * 1024.0));
         std::fflush(stdout);
 
-        Qwen4Server server(model, tok, max_seq, effort, spec, resolved_spec_min_p);
+        Qwen4Server server(model, tok, max_seq, effort, spec, resolved_spec_min_p, pc_slots);
         return server.run(static_cast<uint16_t>(port));
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Fatal error: %s\n", ex.what());

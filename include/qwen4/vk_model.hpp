@@ -25,6 +25,8 @@ struct VkForwardTimings {
     double host_embed_ple_ms = 0.0;
     double gpu_dense_ms = 0.0;
     double gpu_moe_ms = 0.0;
+    double gpu_moe_gu_ms = 0.0;
+    double gpu_moe_dn_ms = 0.0;
     double cpu_moe_ms = 0.0;
     double moe_wall_ms = 0.0;
     double sync_overhead_ms = 0.0;
@@ -39,6 +41,8 @@ struct VkPrefillTimings {
     double host_embed_ple_ms = 0.0;
     double gpu_dense_ms = 0.0;
     double gpu_moe_ms = 0.0;
+    double gpu_moe_gu_ms = 0.0;
+    double gpu_moe_dn_ms = 0.0;
     double cpu_moe_ms = 0.0;
     double moe_wall_ms = 0.0;
     double sync_overhead_ms = 0.0;
@@ -50,24 +54,25 @@ struct VkPrefillTimings {
     uint32_t gpu_stream_experts = 0;
     uint32_t cpu_miss_experts = 0;
     uint32_t moe_promotions = 0;
+    uint32_t unique_experts = 0;
 };
 
 struct alignas(8) KvPageTable {
-    uint64_t k_q[8] = {};
-    uint64_t v_q[8] = {};
-    uint64_t k_s[8] = {};
-    uint64_t v_s[8] = {};
-    uint64_t idx_p[8] = {};
+    uint64_t k_q[32] = {};
+    uint64_t v_q[32] = {};
+    uint64_t k_s[32] = {};
+    uint64_t v_s[32] = {};
+    uint64_t idx_p[32] = {};
 };
-static_assert(sizeof(KvPageTable) == 320, "KvPageTable size must match GLSL KvPageTableRef");
+static_assert(sizeof(KvPageTable) == 1280, "KvPageTable size must match GLSL KvPageTableRef");
 
 class VkQwen4Model {
 public:
     static constexpr uint32_t kKvPageTokens = 4096u;
-    static constexpr uint32_t kKvMaxPages = 8u;
+    static constexpr uint32_t kKvMaxPages = 32u;
     static constexpr uint32_t kKvQ8Group = 8u;
     static constexpr uint32_t kMaxSparseBlocks = 512u;
-    static constexpr uint32_t kPrefillChunk = 256u;
+    static constexpr uint32_t kPrefillChunk = 2048u;
     static constexpr uint32_t kMaxPrefillMicroBatches = 48u;
 
     static VkQwen4Model load(
@@ -75,7 +80,8 @@ public:
         const GgufArchive& archive,
         const std::string& shader_dir,
         uint32_t max_seq_len = 32768,
-        uint64_t requested_cache_mib = 0);
+        uint64_t requested_cache_mib = 0,
+        bool enable_mtp = true);
 
     ~VkQwen4Model();
     VkQwen4Model(const VkQwen4Model&) = delete;
@@ -93,6 +99,8 @@ public:
 
     void set_moe_exec_mode(MoeExecMode mode) { moe_mode_ = mode; }
     MoeExecMode moe_exec_mode() const { return moe_mode_; }
+    void set_profile_timestamps(bool enable) { profile_timestamps_ = enable; }
+    bool profile_timestamps() const { return profile_timestamps_; }
 
     MemoryBudgetSnapshot memory_budget() const;
     ExpertCacheStats expert_cache_stats() const;
@@ -124,7 +132,9 @@ public:
         const std::vector<int32_t>& token_ids,
         std::vector<std::vector<float>>* row_logits,
         std::vector<float>* logits_out,
-        VkPrefillTimings* timings_out = nullptr);
+        VkPrefillTimings* timings_out = nullptr,
+        std::vector<int32_t>* row_argmax_out = nullptr,
+        bool trace = false);
 
     // ---- MTP (NextN) drafter -------------------------------------------------
     static constexpr uint32_t kSpecMaxRows = 8;
@@ -150,14 +160,59 @@ public:
     // (mtp_pos(), advanced by 1 per call). The origin is set when the drafter starts being fed,
     // so a long prompt only needs its last window in the MTP history.
     // seed_addr points at the trunk's 4-stream residual [hc_dim] F32 for the previous token.
+    void set_draft_vocab(const std::vector<int32_t>& token_ids);
+    uint32_t draft_vocab_size() const { return draft_vocab_count_; }
     void forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr, bool compute_logits,
                            std::vector<float>* logits_out, VkForwardTimings* timings_out = nullptr);
+    void draft_mtp_steps(int32_t first_token_id, VkDeviceAddress first_seed_addr, uint32_t K,
+                         std::vector<int32_t>& draft_ids_out, std::vector<float>& draft_probs_out,
+                         double* draft_head_ms_out = nullptr, bool force_cpu_fallback = false,
+                         int32_t copy_seed_prefill_row = -1, bool snapshot_mtp_only = false);
+    void catchup_mtp_batch(const int32_t* token_ids, const VkDeviceAddress* seed_addrs,
+                           uint32_t count, bool force_cpu_fallback = false,
+                           int32_t restore_verify_row_idx = -1);
     uint32_t mtp_pos() const { return mtp_pos_; }
     void set_mtp_pos(uint32_t p) { mtp_pos_ = p; }
+    bool has_verify_row_snap() const { return d_verify_row_snap_.buffer != VK_NULL_HANDLE; }
+
+    struct MtpProfileStats {
+        uint64_t draft_tokens = 0;
+        uint64_t catchup_tokens = 0;
+        uint64_t blk40_hits = 0;
+        uint64_t blk40_misses = 0;
+        double draft_trunk_ms = 0.0;
+        double draft_moe_ms = 0.0;
+        double draft_lm_ms = 0.0;
+        double catchup_restore_ms = 0.0;
+        double catchup_trunk_ms = 0.0;
+        double catchup_moe_ms = 0.0;
+    };
+    void reset_mtp_profile_stats() { mtp_prof_ = MtpProfileStats{}; }
+    const MtpProfileStats& mtp_profile_stats() const { return mtp_prof_; }
 
     // Rollback snapshots (GDN S/conv, PLE history, QSA indexer tails) + host scalars.
     void snapshot_state();
+    void snapshot_mtp_state();
     void restore_state();
+    void restore_mtp_snapshot();
+    bool restore_verify_row(uint32_t row_idx, bool restore_mtp = true);
+    void reset_mtp_state();
+
+    // Host-RAM prefix-reuse checkpoints (copies snap_regions_ via one HostCached staging buffer;
+    // QSA KV pages are append-only by position and never need copying in a single-session cache).
+    struct HostCheckpoint {
+        std::vector<uint8_t> data;
+        uint32_t pos = 0;
+        uint32_t mtp_pos = 0;
+        int32_t prev_tokens[2] = {-1, -1};
+        bool valid() const { return !data.empty(); }
+    };
+    uint64_t host_checkpoint_bytes() const { return snap_total_bytes_; }
+    uint64_t kv_page_bytes() const { return kv_page_bytes_; }
+    uint32_t max_kv_pages() const { return max_kv_pages_; }
+    uint64_t kv_reserve_bytes() const { return kv_reserve_bytes_; }
+    void save_state_to_host(HostCheckpoint& out);
+    void load_state_from_host(const HostCheckpoint& cp);
 
     // GEMV multi-row self-test: compares batch_m = 1..4 against separate single-row calls
     // on real weights of every dense type present in the model. Returns true if all match.
@@ -226,6 +281,9 @@ private:
         GpuTensor rb_kv_page_table; // [1] KvPageTable (ReBAR)
         GpuTensor qsa_idx_tail;      // [3, 128] F32 (DeviceLocal)
         GpuTensor qsa_idx_dead;      // [128] F32 (DeviceLocal)
+        uint64_t  snap_S_off = 0;
+        uint64_t  snap_conv_off = 0;
+        uint64_t  snap_idx_tail_off = 0;
     };
 
     struct Pipelines {
@@ -237,19 +295,80 @@ private:
         ComputePipeline q6_k_gemv;
         ComputePipeline iq4_xs_gemv;
 
+        ComputePipeline q4_k_gemv_m2;
+        ComputePipeline q5_k_gemv_m2;
+        ComputePipeline q6_k_gemv_m2;
+        ComputePipeline iq4_xs_gemv_m2;
+
+        ComputePipeline q4_k_gemv_m3;
+        ComputePipeline q5_k_gemv_m3;
+        ComputePipeline q6_k_gemv_m3;
+        ComputePipeline iq4_xs_gemv_m3;
+
+        ComputePipeline q4_k_gemv_m4;
+        ComputePipeline q5_k_gemv_m4;
+        ComputePipeline q6_k_gemv_m4;
+        ComputePipeline iq4_xs_gemv_m4;
+
+        ComputePipeline f32_gemv_multi;
+        ComputePipeline bf16_gemv_multi;
+        ComputePipeline q8_0_gemv_multi;
+        ComputePipeline q4_k_gemv_multi;
+        ComputePipeline q5_k_gemv_multi;
+        ComputePipeline q6_k_gemv_multi;
+        ComputePipeline iq4_xs_gemv_multi;
+
+        ComputePipeline bf16_gemv_pack4;
+        ComputePipeline bf16_gemv_pack4_m2;
+        ComputePipeline bf16_gemv_pack4_m3;
+        ComputePipeline bf16_gemv_pack4_m4;
+        ComputePipeline bf16_gemv_pack4_multi;
+        ComputePipeline f32_gemv_pack2;
+        ComputePipeline f32_gemv_pack2_m2;
+        ComputePipeline f32_gemv_pack2_m3;
+        ComputePipeline f32_gemv_pack2_m4;
+        ComputePipeline f32_gemv_pack2_multi;
+        ComputePipeline q8_0_gate_up_silu;
+        ComputePipeline q8_0_gate_up_silu_m2;
+        ComputePipeline q8_0_gate_up_silu_m3;
+        ComputePipeline q8_0_gate_up_silu_m4;
+        ComputePipeline q8_0_gate_up_silu_multi;
+
         ComputePipeline iq1_m_moe;
         ComputePipeline iq2_xxs_moe;
         ComputePipeline iq2_xs_moe;
         ComputePipeline iq2_s_moe;
         ComputePipeline iq3_xxs_moe;
         ComputePipeline iq3_s_moe;
+        ComputePipeline q4_k_moe;
+
+        ComputePipeline iq1_m_moe_multi;
+        ComputePipeline iq2_xxs_moe_multi;
+        ComputePipeline iq2_xs_moe_multi;
+        ComputePipeline iq2_s_moe_multi;
+        ComputePipeline iq3_xxs_moe_multi;
+        ComputePipeline iq3_s_moe_multi;
+        ComputePipeline verify_moe_group;
 
         ComputePipeline rms_norm;
         ComputePipeline hc_mix_gate;
         ComputePipeline hc_write;
+        ComputePipeline hc_write_rms_norm;
+        ComputePipeline hc_down_silu;
+        ComputePipeline hc_down_silu_m2;
+        ComputePipeline hc_down_silu_m3;
+        ComputePipeline hc_down_silu_m4;
+        ComputePipeline hc_down_silu_multi;
+        ComputePipeline hc_up_mix;
+        ComputePipeline hc_up_mix_m2;
+        ComputePipeline hc_up_mix_m3;
+        ComputePipeline hc_up_mix_m4;
+        ComputePipeline hc_up_mix_multi;
         ComputePipeline ple_layer1;
         ComputePipeline silu_mul;
         ComputePipeline softmax_topk8;
+        ComputePipeline argmax_f32;
+        ComputePipeline emb_lookup_bf16;
         ComputePipeline gdn_step;
         ComputePipeline qsa_decode;
         ComputePipeline qsa_index;
@@ -258,9 +377,50 @@ private:
         ComputePipeline dequant_dense_f16;
         ComputePipeline dequant_iq_f16;
         ComputePipeline coop_gemm;
+        ComputePipeline coop_gemm_f32;
+        ComputePipeline coop_gemm_bf16;
+        ComputePipeline coop_gemm_q8_0;
+        ComputePipeline coop_gemm_q4_k;
+        ComputePipeline coop_gemm_q5_k;
+        ComputePipeline coop_gemm_q6_k;
+        ComputePipeline coop_gemm_iq4_xs;
+        ComputePipeline coop_gemm_iq2_xxs;
+        ComputePipeline coop_gemm_iq2_xs;
+        ComputePipeline coop_gemm_iq2_s;
+        ComputePipeline coop_gemm_iq3_xxs;
+        ComputePipeline coop_gemm_iq3_s;
+        ComputePipeline coop_gemm_iq1_m;
+        ComputePipeline coop_gemm_iq2_s_nolut;
+        ComputePipeline coop_gemm_iq1_m_nolut;
+        ComputePipeline coop_gemm_f32_bm64;
+        ComputePipeline coop_gemm_bf16_bm64;
+        ComputePipeline coop_gemm_q8_0_bm64;
+        ComputePipeline coop_gemm_q4_k_bm64;
+        ComputePipeline coop_gemm_q5_k_bm64;
+        ComputePipeline coop_gemm_q6_k_bm64;
+        ComputePipeline coop_gemm_iq4_xs_bm64;
+        ComputePipeline coop_gemm_dense_bm128[7];
+        ComputePipeline coop_gemm_dense_bm128_bn128[7];
+        ComputePipeline coop_gemm_dense_bm64_bn128[7];
+        ComputePipeline coop_gemm_iq2_xxs_bm64;
+        ComputePipeline coop_gemm_iq2_xs_bm64;
+        ComputePipeline coop_gemm_iq2_s_nolut_bm64;
+        ComputePipeline coop_gemm_iq3_xxs_bm64;
+        ComputePipeline coop_gemm_iq3_s_bm64;
+        ComputePipeline coop_gemm_iq1_m_nolut_bm64;
+        ComputePipeline coop_gemm_iq2_xxs_bm128;
+        ComputePipeline coop_gemm_iq2_xs_bm128;
+        ComputePipeline coop_gemm_iq2_s_nolut_bm128;
+        ComputePipeline coop_gemm_iq3_xxs_bm128;
+        ComputePipeline coop_gemm_iq3_s_bm128;
+        ComputePipeline coop_gemm_iq1_m_nolut_bm128;
         ComputePipeline moe_batch_ops;
         ComputePipeline gdn_prefill;
+        ComputePipeline gdn_prefill_zbar_c4;
+        ComputePipeline hc_prefill_ops;
         ComputePipeline qsa_prefill;
+        ComputePipeline qsa_prefill_fa;
+        ComputePipeline emb_bcast;
 
         void destroy(const VkContext& ctx);
     };
@@ -270,13 +430,17 @@ private:
         const GgufArchive& archive,
         const std::string& shader_dir,
         uint32_t max_seq_len,
-        uint64_t requested_cache_mib);
+        uint64_t requested_cache_mib,
+        bool enable_mtp);
 
     const ComputePipeline& gemv_pipeline_for(GgmlType type) const;
+    const ComputePipeline& gemv_pipeline_multi_for(GgmlType type, uint32_t batch_m = 4u) const;
     const ComputePipeline& moe_pipeline_for(GgmlType type) const;
+    const ComputePipeline& moe_pipeline_multi_for(GgmlType type) const;
 
     void cmd_gemv(VkCommandBuffer cmd, const GpuTensor& w, uint32_t K, uint32_t N,
-                  VkDeviceAddress x_addr, VkDeviceAddress y_addr) const;
+                  VkDeviceAddress x_addr, VkDeviceAddress y_addr,
+                  VkDeviceAddress row_ids_bda = 0ull) const;
     void cmd_gemv_multi(VkCommandBuffer cmd, const GpuTensor& w, uint32_t K, uint32_t N,
                         VkDeviceAddress x_addr, VkDeviceAddress y_addr,
                         uint32_t batch_m, uint32_t in_stride, uint32_t out_stride) const;
@@ -285,23 +449,50 @@ private:
                       bool shared_weight) const;
     void cmd_hc_read(VkCommandBuffer cmd, VkDeviceAddress r_addr,
                      const GpuTensor& w_norm, const GpuTensor& w_down, const GpuTensor& w_up,
-                     bool has_inject, VkDeviceAddress mixed_out) const;
+                     bool has_inject, VkDeviceAddress mixed_out, bool skip_rms_norm = false) const;
     void cmd_hc_write(VkCommandBuffer cmd, VkDeviceAddress r_addr,
                       VkDeviceAddress block_out, VkDeviceAddress inject_addr) const;
+    void cmd_hc_write_rms_norm(VkCommandBuffer cmd, VkDeviceAddress r_addr,
+                               VkDeviceAddress block_out, VkDeviceAddress inject_addr,
+                               VkDeviceAddress w_norm_addr, VkDeviceAddress y_addr,
+                               uint32_t inject_stride = 0u) const;
     void cmd_split_moe_merge(VkCommandBuffer cmd, bool has_gpu, bool has_cpu) const;
 
     void ensure_prefill_buffers();
     void cmd_f32_to_f16(VkCommandBuffer cmd, VkDeviceAddress src_f32, VkDeviceAddress dst_f16, uint32_t count) const;
     void cmd_coop_proj(VkCommandBuffer cmd, const GpuTensor& w, VkDeviceAddress a_f16,
-                       uint32_t M, uint32_t K, uint32_t N, VkDeviceAddress c_f32) const;
+                       uint32_t M, uint32_t K, uint32_t N, VkDeviceAddress c_f32,
+                       bool emit_barrier = true, bool out_f16 = false) const;
+    const ComputePipeline* coop_gemm_dense_for(GgmlType t, bool use_bm64) const;
+    const ComputePipeline* coop_gemm_iq_for(GgmlType t, bool use_bm64) const;
     void record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw, const VkLayerState& st, int64_t pos);
     void prepare_mtp_scratch();
-    void rebuild_snap_regions();
+    uint64_t rebuild_snap_regions();
     void cmd_hc_read_batch(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
                            const GpuTensor& w_norm, const GpuTensor& w_down, const GpuTensor& w_up,
-                           bool has_inject, VkDeviceAddress mixed_out_f32, VkDeviceAddress mixed_out_f16) const;
+                           bool has_inject, VkDeviceAddress mixed_out_f32, VkDeviceAddress mixed_out_f16,
+                           int prof_slot_base = 0, bool skip_norm = false) const;
+    void cmd_hc_write_read_norm_batch(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
+                                      VkDeviceAddress block_out, VkDeviceAddress inject_addr,
+                                      VkDeviceAddress w_norm_addr,
+                                      VkDeviceAddress xn_out_f32, VkDeviceAddress xn_out_f16,
+                                      uint32_t inject_stride, int prof_slot_base = 0) const;
+    void cmd_hc_read_batch_gemv(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
+                                const GpuTensor& w_norm, const GpuTensor& w_down, const GpuTensor& w_up,
+                                bool has_inject, VkDeviceAddress mixed_out_f32,
+                                bool skip_rms_norm = false) const;
+    void forward_verify(const std::vector<int32_t>& token_ids,
+                        std::vector<std::vector<float>>* row_logits,
+                        std::vector<float>* logits_out,
+                        VkPrefillTimings* timings_out,
+                        std::vector<int32_t>* row_argmax_out = nullptr,
+                        bool trace = false);
     void cmd_hc_write_batch(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
                             VkDeviceAddress block_out, VkDeviceAddress inject_addr, uint32_t inject_stride) const;
+    void cmd_hc_write_rms_norm_batch(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
+                                     VkDeviceAddress block_out, VkDeviceAddress inject_addr,
+                                     VkDeviceAddress w_norm_addr, VkDeviceAddress y_addr,
+                                     uint32_t inject_stride) const;
     void cmd_split_moe_merge_batch(VkCommandBuffer cmd, uint32_t B, bool has_gpu, bool has_cpu) const;
 
     VkContext* ctx_ = nullptr;
@@ -375,7 +566,8 @@ private:
     GpuTensor d_sh_scalar_logit_;
     GpuTensor d_moe_inter_;   // [8 * 512] F32
     GpuTensor d_gpu_moe_sum_; // [2048] F32
-    GpuTensor d_moe_table_;   // [1] GpuMoeTable (DeviceLocal, GPU-populated)
+    GpuTensor d_moe_table_;   // [40] GpuMoeTable (DeviceLocal, GPU-populated)
+    GpuTensor d_host_expert_bda_; // [40 * 256] HostExpertBda (DeviceLocal)
     GpuTensor d_final_hidden_;
     GpuTensor d_logits_;
 
@@ -386,9 +578,11 @@ private:
     GpuTensor rb_routed_sum_;
     GpuTensor rb_cache_map_;        // [40 * 256] int32_t cache slot map
     GpuTensor rb_layer_cache_meta_; // [40] LayerCacheMeta
+    GpuTensor rb_slot_bda_table_;   // [40 * slots_per_layer] uint64_t VRAM slot BDA table
 
     // HostCached pools for fast CPU reads (GPU -> HostCached RAM)
     GpuTensor hc_router_out_; // [1] RouterReadback (72 B)
+    GpuTensor hc_chosen_experts_; // [40 * 8] uint32_t chosen expert IDs per layer
     GpuTensor hc_mixed_;
     GpuTensor hc_logits_;
     GpuTensor hc_row_logits_; // [kSpecMaxRows][vocab] verify readback
@@ -419,17 +613,27 @@ private:
     GpuTensor rb_pf_mb_scatter_;
     GpuTensor hc_pf_router_;
     GpuTensor hc_pf_mixed_;
-    uint64_t  pf_half_compute_val_[2] = {};
+    GpuTensor d_verify_moe_table_;
+    GpuTensor d_verify_moe_inter_;
+    GpuTensor d_verify_router_out_;
+    GpuTensor hc_verify_chosen_;
+    uint64_t  pf_half_compute_val_[4] = {};
     uint32_t  pf_last_rows_ = 0;
 
     std::vector<float> h_emb_;
     std::vector<float> h_ple_emb_;
     std::vector<float> h_mixed_;
     std::vector<float> h_routed_sum_;
+    std::vector<const TensorView*> expert_gate_views_;
+    std::vector<const TensorView*> expert_up_views_;
+    std::vector<const TensorView*> expert_down_views_;
 
     struct CmdState;
     struct CmdDeleter { void operator()(CmdState* p) const; };
     std::unique_ptr<CmdState, CmdDeleter> cmd_state_;
+
+    struct DenseProfiler;
+    mutable DenseProfiler* active_prof_ = nullptr;
 
     uint64_t dense_weight_bytes_ = 0;
     uint32_t dense_tensor_count_ = 0;
@@ -452,19 +656,58 @@ private:
     GpuTensor mtp_hc_head_up_;
 
     // MTP scratch (DeviceLocal unless noted)
+    bool enable_mtp_ = true;
+    bool profile_timestamps_ = false;
     GpuTensor d_mtp_x_;     // [N]    embedding copy
     GpuTensor d_mtp_en_;    // [N]    enorm(embedding)
     GpuTensor d_mtp_cat_;   // [2N]   eh_proj input
     GpuTensor rb_mtp_seed_; // [D]    ReBAR staging for external seeds
+    GpuTensor d_draft_out_;       // [kSpecMaxRows] DraftStepResult { uint32_t token_id; float prob; }
+    GpuTensor hc_draft_out_;      // [kSpecMaxRows] HostCached readback
+    GpuTensor d_draft_chosen_;    // [kSpecMaxRows * 8] uint32_t chosen experts for blk.40
+    GpuTensor hc_draft_chosen_;   // [kSpecMaxRows * 8] HostCached readback
+    GpuTensor d_draft_vocab_ids_; // [draft_vocab_count_] uint32_t mapped row IDs for Q6_K draft LM head
+    std::vector<uint32_t> draft_vocab_host_;
+    uint32_t  draft_vocab_count_ = 0;
+    MtpProfileStats mtp_prof_;
+
+    // Host-mapped BF16 token_embd slab for single-CB on-device draft embedding lookup (0 MiB VRAM)
+    void*           host_embd_ptr_  = nullptr;
+    VkBuffer        host_embd_buf_  = VK_NULL_HANDLE;
+    VkDeviceMemory  host_embd_mem_  = VK_NULL_HANDLE;
+    VkDeviceAddress host_embd_addr_ = 0;
+
+    void record_mtp_step_body(VkCommandBuffer cmd, uint32_t step_idx,
+                              VkDeviceAddress tok_id_ptr, uint32_t fixed_tok_id,
+                              VkDeviceAddress seed_addr, bool compute_logits,
+                              bool use_draft_vocab, bool gpu_moe,
+                              uint32_t chosen_slot,
+                              TimestampQueryPool* tpool = nullptr,
+                              uint32_t* q_cur_io = nullptr,
+                              uint32_t* out_q_trunk0 = nullptr,
+                              uint32_t* out_q_moe0 = nullptr,
+                              uint32_t* out_q_moe1 = nullptr,
+                              uint32_t* out_q_lm0 = nullptr,
+                              uint32_t* out_q_end = nullptr);
 
     // Rollback snapshot
     struct SnapRegion {
         GpuTensor* src = nullptr;
         uint64_t offset = 0;
         uint64_t bytes = 0;
+        bool is_mtp = false;
     };
     std::vector<SnapRegion> snap_regions_;
     GpuTensor d_snap_;
+    GpuTensor hc_host_snap_;
+    uint64_t snap_total_bytes_ = 0;
+    uint64_t kv_page_bytes_ = 0;
+    uint64_t kv_reserve_bytes_ = 0;
+    GpuTensor d_verify_row_snap_; // [3 * verify_snap_stride_] per-row verify snapshots
+    uint64_t verify_snap_stride_ = 0;
+    uint64_t ple_hist_snap_off_ = 0;
+    uint32_t verify_last_B_ = 0;
+    int32_t verify_prev_tokens_[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     uint32_t snap_pos_ = 0;
     int32_t snap_prev_tokens_[2] = {-1, -1};
     uint32_t mtp_pos_ = 0;
