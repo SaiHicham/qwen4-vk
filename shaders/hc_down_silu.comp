@@ -1,0 +1,383 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8BlockRef {
+    float16_t d;
+    uint16_t qs16[16];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;      // Q8_0 [N, K]
+    uint64_t x_ptr;      // F32  [batch_m, in_stride]
+    uint64_t lo_ptr;     // F32  [batch_m, lo_stride] (rows < LR get silu(acc / HC))
+    uint64_t raw_ptr;    // F32  [batch_m, raw_stride] (rows >= LR get raw acc for hc_write inject)
+    uint K;
+    uint N;
+    uint LR;
+    uint HC;
+    uint batch_m;
+    uint in_stride;
+    uint lo_stride;
+    uint raw_stride;
+} pc;
+
+shared float s_sg1[4];
+shared vec4  s_sg4[4];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint n_blocks = pc.K >> 5u;
+    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 34ul;
+    uint blk_lane = lane >> 3u;
+    uint grp = lane & 7u;
+    float inv_hc = 1.0 / float(pc.HC);
+    uint q = (n_blocks + 3u) >> 2u;
+    uint b_beg = sg_id * q;
+    uint b_end = min(n_blocks, b_beg + q);
+
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+        float acc = 0.0;
+        if ((n_blocks & 1u) == 0u && ((row_ptr & 3ul) == 0ul)) {
+            uint n_pairs = n_blocks >> 1u;
+            uint qp = (n_pairs + 3u) >> 2u;
+            uint p_beg = sg_id * qp;
+            uint p_end = min(n_pairs, p_beg + qp);
+            for (uint p0 = p_beg; p0 < p_end; p0 += 4u) {
+                uint p = p0 + blk_lane;
+                if (p < p_end) {
+                    U32Ref pu = U32Ref(row_ptr + uint64_t(p) * 68ul);
+                    uint w0 = pu.v[0];
+                    uint w8 = pu.v[8];
+                    float d_e = unpackHalf2x16(w0).x;
+                    float d_o = unpackHalf2x16(w8).y;
+                    uint wc = pu.v[grp];
+                    uint wn = pu.v[grp + 1u];
+                    int pwe = int((wc >> 16u) | (wn << 16u));
+                    int pwo = int(pu.v[9u + grp]);
+                    vec4 wve = vec4(
+                        float(bitfieldExtract(pwe,  0, 8)),
+                        float(bitfieldExtract(pwe,  8, 8)),
+                        float(bitfieldExtract(pwe, 16, 8)),
+                        float(bitfieldExtract(pwe, 24, 8)));
+                    vec4 wvo = vec4(
+                        float(bitfieldExtract(pwo,  0, 8)),
+                        float(bitfieldExtract(pwo,  8, 8)),
+                        float(bitfieldExtract(pwo, 16, 8)),
+                        float(bitfieldExtract(pwo, 24, 8)));
+                    uint xi = (p << 4u) + grp;
+                    acc += d_e * dot(wve, x4.v[xi]);
+                    acc += d_o * dot(wvo, x4.v[xi + 8u]);
+                }
+            }
+        } else {
+            for (uint b0 = b_beg; b0 < b_end; b0 += 4u) {
+                uint b = b0 + blk_lane;
+                if (b < b_end) {
+                    Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                    uint lo = uint(blk.qs16[grp * 2u]);
+                    uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                    int pw = int(lo | (hi << 16u));
+                    vec4 wv = vec4(
+                        float(bitfieldExtract(pw,  0, 8)),
+                        float(bitfieldExtract(pw,  8, 8)),
+                        float(bitfieldExtract(pw, 16, 8)),
+                        float(bitfieldExtract(pw, 24, 8)));
+                    acc += float(blk.d) * dot(wv, x4.v[b * 8u + grp]);
+                }
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) s_sg1[sg_id] = acc;
+        barrier();
+        if (sg_id == 0u && lane == 0u) {
+            float total = ((s_sg1[0] + s_sg1[1]) + s_sg1[2]) + s_sg1[3];
+            if (row < pc.LR) {
+                float x = total * inv_hc;
+                OutRef(pc.lo_ptr).v[row] = x / (1.0 + exp(-x));
+            } else if (pc.raw_ptr != 0ul) {
+                OutRef(pc.raw_ptr).v[row] = total;
+            }
+        }
+        return;
+    }
+
+    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+    uint xs4 = pc.in_stride >> 2u;
+    const bool aligned_pairs = ((n_blocks & 1u) == 0u) && ((row_ptr & 3ul) == 0ul);
+
+    if (SPEC_MULTI_ROW == 2u && aligned_pairs) {
+        vec2 acc = vec2(0.0);
+        uint n_pairs = n_blocks >> 1u;
+        uint qp = (n_pairs + 3u) >> 2u;
+        uint p_beg = sg_id * qp;
+        uint p_end = min(n_pairs, p_beg + qp);
+        for (uint p0 = p_beg; p0 < p_end; p0 += 4u) {
+            uint p = p0 + blk_lane;
+            if (p < p_end) {
+                U32Ref pu = U32Ref(row_ptr + uint64_t(p) * 68ul);
+                uint w0 = pu.v[0];
+                uint w8 = pu.v[8];
+                float d_e = unpackHalf2x16(w0).x;
+                float d_o = unpackHalf2x16(w8).y;
+                uint wc = pu.v[grp];
+                uint wn = pu.v[grp + 1u];
+                int pwe = int((wc >> 16u) | (wn << 16u));
+                int pwo = int(pu.v[9u + grp]);
+                uint xi = (p << 4u) + grp;
+                {
+                    vec4 wve = vec4(
+                        float(bitfieldExtract(pwe,  0, 8)),
+                        float(bitfieldExtract(pwe,  8, 8)),
+                        float(bitfieldExtract(pwe, 16, 8)),
+                        float(bitfieldExtract(pwe, 24, 8)));
+                    acc.x += d_e * dot(wve, x4.v[xi]);
+                    acc.y += d_e * dot(wve, x4.v[xs4 + xi]);
+                }
+                {
+                    vec4 wvo = vec4(
+                        float(bitfieldExtract(pwo,  0, 8)),
+                        float(bitfieldExtract(pwo,  8, 8)),
+                        float(bitfieldExtract(pwo, 16, 8)),
+                        float(bitfieldExtract(pwo, 24, 8)));
+                    acc.x += d_o * dot(wvo, x4.v[xi + 8u]);
+                    acc.y += d_o * dot(wvo, x4.v[xs4 + xi + 8u]);
+                }
+            }
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        if (lane == 0u) s_sg4[sg_id] = vec4(acc, 0.0, 0.0);
+        barrier();
+        if (sg_id == 0u && lane == 0u) {
+            vec2 tot = ((s_sg4[0].xy + s_sg4[1].xy) + s_sg4[2].xy) + s_sg4[3].xy;
+            if (row < pc.LR) {
+                const uint64_t ls = uint64_t(pc.lo_stride) * 4ul;
+                float x0 = tot.x * inv_hc;
+                float x1 = tot.y * inv_hc;
+                OutRef(pc.lo_ptr).v[row] = x0 / (1.0 + exp(-x0));
+                OutRef(pc.lo_ptr + ls).v[row] = x1 / (1.0 + exp(-x1));
+            } else if (pc.raw_ptr != 0ul) {
+                const uint64_t rs = uint64_t(pc.raw_stride) * 4ul;
+                OutRef(pc.raw_ptr).v[row] = tot.x;
+                OutRef(pc.raw_ptr + rs).v[row] = tot.y;
+            }
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 3u && aligned_pairs) {
+        vec3 acc = vec3(0.0);
+        uint n_pairs = n_blocks >> 1u;
+        uint qp = (n_pairs + 3u) >> 2u;
+        uint p_beg = sg_id * qp;
+        uint p_end = min(n_pairs, p_beg + qp);
+        for (uint p0 = p_beg; p0 < p_end; p0 += 4u) {
+            uint p = p0 + blk_lane;
+            if (p < p_end) {
+                U32Ref pu = U32Ref(row_ptr + uint64_t(p) * 68ul);
+                uint w0 = pu.v[0];
+                uint w8 = pu.v[8];
+                float d_e = unpackHalf2x16(w0).x;
+                float d_o = unpackHalf2x16(w8).y;
+                uint wc = pu.v[grp];
+                uint wn = pu.v[grp + 1u];
+                int pwe = int((wc >> 16u) | (wn << 16u));
+                int pwo = int(pu.v[9u + grp]);
+                uint xi = (p << 4u) + grp;
+                {
+                    vec4 wve = vec4(
+                        float(bitfieldExtract(pwe,  0, 8)),
+                        float(bitfieldExtract(pwe,  8, 8)),
+                        float(bitfieldExtract(pwe, 16, 8)),
+                        float(bitfieldExtract(pwe, 24, 8)));
+                    acc.x += d_e * dot(wve, x4.v[xi]);
+                    acc.y += d_e * dot(wve, x4.v[xs4 + xi]);
+                    acc.z += d_e * dot(wve, x4.v[2u * xs4 + xi]);
+                }
+                {
+                    vec4 wvo = vec4(
+                        float(bitfieldExtract(pwo,  0, 8)),
+                        float(bitfieldExtract(pwo,  8, 8)),
+                        float(bitfieldExtract(pwo, 16, 8)),
+                        float(bitfieldExtract(pwo, 24, 8)));
+                    acc.x += d_o * dot(wvo, x4.v[xi + 8u]);
+                    acc.y += d_o * dot(wvo, x4.v[xs4 + xi + 8u]);
+                    acc.z += d_o * dot(wvo, x4.v[2u * xs4 + xi + 8u]);
+                }
+            }
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        if (lane == 0u) s_sg4[sg_id] = vec4(acc, 0.0);
+        barrier();
+        if (sg_id == 0u && lane == 0u) {
+            vec3 tot = ((s_sg4[0].xyz + s_sg4[1].xyz) + s_sg4[2].xyz) + s_sg4[3].xyz;
+            if (row < pc.LR) {
+                const uint64_t ls = uint64_t(pc.lo_stride) * 4ul;
+                float x0 = tot.x * inv_hc;
+                float x1 = tot.y * inv_hc;
+                float x2 = tot.z * inv_hc;
+                OutRef(pc.lo_ptr).v[row] = x0 / (1.0 + exp(-x0));
+                OutRef(pc.lo_ptr + ls).v[row] = x1 / (1.0 + exp(-x1));
+                OutRef(pc.lo_ptr + 2ul * ls).v[row] = x2 / (1.0 + exp(-x2));
+            } else if (pc.raw_ptr != 0ul) {
+                const uint64_t rs = uint64_t(pc.raw_stride) * 4ul;
+                OutRef(pc.raw_ptr).v[row] = tot.x;
+                OutRef(pc.raw_ptr + rs).v[row] = tot.y;
+                OutRef(pc.raw_ptr + 2ul * rs).v[row] = tot.z;
+            }
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 4u && aligned_pairs) {
+        vec4 acc = vec4(0.0);
+        uint n_pairs = n_blocks >> 1u;
+        uint qp = (n_pairs + 3u) >> 2u;
+        uint p_beg = sg_id * qp;
+        uint p_end = min(n_pairs, p_beg + qp);
+        for (uint p0 = p_beg; p0 < p_end; p0 += 4u) {
+            uint p = p0 + blk_lane;
+            if (p < p_end) {
+                U32Ref pu = U32Ref(row_ptr + uint64_t(p) * 68ul);
+                uint w0 = pu.v[0];
+                uint w8 = pu.v[8];
+                float d_e = unpackHalf2x16(w0).x;
+                float d_o = unpackHalf2x16(w8).y;
+                uint wc = pu.v[grp];
+                uint wn = pu.v[grp + 1u];
+                int pwe = int((wc >> 16u) | (wn << 16u));
+                int pwo = int(pu.v[9u + grp]);
+                uint xi = (p << 4u) + grp;
+                {
+                    vec4 wve = vec4(
+                        float(bitfieldExtract(pwe,  0, 8)),
+                        float(bitfieldExtract(pwe,  8, 8)),
+                        float(bitfieldExtract(pwe, 16, 8)),
+                        float(bitfieldExtract(pwe, 24, 8)));
+                    acc.x += d_e * dot(wve, x4.v[xi]);
+                    acc.y += d_e * dot(wve, x4.v[xs4 + xi]);
+                    acc.z += d_e * dot(wve, x4.v[2u * xs4 + xi]);
+                    acc.w += d_e * dot(wve, x4.v[3u * xs4 + xi]);
+                }
+                {
+                    vec4 wvo = vec4(
+                        float(bitfieldExtract(pwo,  0, 8)),
+                        float(bitfieldExtract(pwo,  8, 8)),
+                        float(bitfieldExtract(pwo, 16, 8)),
+                        float(bitfieldExtract(pwo, 24, 8)));
+                    acc.x += d_o * dot(wvo, x4.v[xi + 8u]);
+                    acc.y += d_o * dot(wvo, x4.v[xs4 + xi + 8u]);
+                    acc.z += d_o * dot(wvo, x4.v[2u * xs4 + xi + 8u]);
+                    acc.w += d_o * dot(wvo, x4.v[3u * xs4 + xi + 8u]);
+                }
+            }
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        acc.w = subgroupAdd(acc.w);
+        if (lane == 0u) s_sg4[sg_id] = acc;
+        barrier();
+        if (sg_id == 0u && lane == 0u) {
+            vec4 tot = ((s_sg4[0] + s_sg4[1]) + s_sg4[2]) + s_sg4[3];
+            if (row < pc.LR) {
+                const uint64_t ls = uint64_t(pc.lo_stride) * 4ul;
+                float x0 = tot.x * inv_hc;
+                float x1 = tot.y * inv_hc;
+                float x2 = tot.z * inv_hc;
+                float x3 = tot.w * inv_hc;
+                OutRef(pc.lo_ptr).v[row] = x0 / (1.0 + exp(-x0));
+                OutRef(pc.lo_ptr + ls).v[row] = x1 / (1.0 + exp(-x1));
+                OutRef(pc.lo_ptr + 2ul * ls).v[row] = x2 / (1.0 + exp(-x2));
+                OutRef(pc.lo_ptr + 3ul * ls).v[row] = x3 / (1.0 + exp(-x3));
+            } else if (pc.raw_ptr != 0ul) {
+                const uint64_t rs = uint64_t(pc.raw_stride) * 4ul;
+                OutRef(pc.raw_ptr).v[row] = tot.x;
+                OutRef(pc.raw_ptr + rs).v[row] = tot.y;
+                OutRef(pc.raw_ptr + 2ul * rs).v[row] = tot.z;
+                OutRef(pc.raw_ptr + 3ul * rs).v[row] = tot.w;
+            }
+        }
+        return;
+    }
+
+    vec4 acc = vec4(0.0);
+    for (uint b0 = b_beg; b0 < b_end; b0 += 4u) {
+        uint b = b0 + blk_lane;
+        if (b < b_end) {
+            Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+            uint lo = uint(blk.qs16[grp * 2u]);
+            uint hi = uint(blk.qs16[grp * 2u + 1u]);
+            int pw = int(lo | (hi << 16u));
+            vec4 wv = vec4(
+                float(bitfieldExtract(pw,  0, 8)),
+                float(bitfieldExtract(pw,  8, 8)),
+                float(bitfieldExtract(pw, 16, 8)),
+                float(bitfieldExtract(pw, 24, 8)));
+            const float dd = float(blk.d);
+            uint xi = b * 8u + grp;
+            acc.x += dd * dot(wv, x4.v[xi]);
+            if (pc.batch_m > 1u) acc.y += dd * dot(wv, x4.v[xs4 + xi]);
+            if (pc.batch_m > 2u) acc.z += dd * dot(wv, x4.v[2u * xs4 + xi]);
+            if (pc.batch_m > 3u) acc.w += dd * dot(wv, x4.v[3u * xs4 + xi]);
+        }
+    }
+    acc.x = subgroupAdd(acc.x);
+    if (pc.batch_m > 1u) acc.y = subgroupAdd(acc.y);
+    if (pc.batch_m > 2u) acc.z = subgroupAdd(acc.z);
+    if (pc.batch_m > 3u) acc.w = subgroupAdd(acc.w);
+    if (lane == 0u) s_sg4[sg_id] = acc;
+    barrier();
+
+    if (sg_id == 0u && lane == 0u) {
+        vec4 tot = ((s_sg4[0] + s_sg4[1]) + s_sg4[2]) + s_sg4[3];
+        if (row < pc.LR) {
+            const uint64_t ls = uint64_t(pc.lo_stride) * 4ul;
+            float x0 = tot.x * inv_hc;
+            OutRef(pc.lo_ptr).v[row] = x0 / (1.0 + exp(-x0));
+            if (pc.batch_m > 1u) {
+                float x1 = tot.y * inv_hc;
+                OutRef(pc.lo_ptr + ls).v[row] = x1 / (1.0 + exp(-x1));
+            }
+            if (pc.batch_m > 2u) {
+                float x2 = tot.z * inv_hc;
+                OutRef(pc.lo_ptr + 2ul * ls).v[row] = x2 / (1.0 + exp(-x2));
+            }
+            if (pc.batch_m > 3u) {
+                float x3 = tot.w * inv_hc;
+                OutRef(pc.lo_ptr + 3ul * ls).v[row] = x3 / (1.0 + exp(-x3));
+            }
+        } else if (pc.raw_ptr != 0ul) {
+            const uint64_t rs = uint64_t(pc.raw_stride) * 4ul;
+            OutRef(pc.raw_ptr).v[row] = tot.x;
+            if (pc.batch_m > 1u) OutRef(pc.raw_ptr + rs).v[row] = tot.y;
+            if (pc.batch_m > 2u) OutRef(pc.raw_ptr + 2ul * rs).v[row] = tot.z;
+            if (pc.batch_m > 3u) OutRef(pc.raw_ptr + 3ul * rs).v[row] = tot.w;
+        }
+    }
+}
