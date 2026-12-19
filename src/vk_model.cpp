@@ -4367,6 +4367,9 @@ void VkQwen4Model::forward_prefill(
                 vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
                 vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
 
+                const uint32_t idx_max_blocks = std::min<uint32_t>(
+                    kKvMaxPages * (kKvPageTokens / cfg_.idx_block),
+                    div_ceil(max_seq_len_, cfg_.idx_block));
                 QsaIndexPC ip{};
                 ip.q_raw_ptr         = qsa_idx_q_raw;
                 ip.k_raw_ptr         = qsa_idx_k_raw;
@@ -4381,7 +4384,7 @@ void VkQwen4Model::forward_prefill(
                 ip.sel_blocks_ptr    = qsa_idx_sel;
                 ip.pos               = pos0;
                 ip.n_tok             = B;
-                ip.max_blocks        = 8192u;
+                ip.max_blocks        = idx_max_blocks;
                 ip.mode              = 3u;
                 ip.eps               = cfg_.rms_eps;
                 vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_index.pipeline);
@@ -4397,16 +4400,35 @@ void VkQwen4Model::forward_prefill(
                 const uint32_t max_n_bid = (pos0 + B) >> 2u;
                 const bool use_sparse = (max_n_bid > kMaxSparseBlocks);
                 if (use_sparse) {
-                    ip.mode = 1u;
-                    vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-                    vkCmdDispatch(cmd_a, div_ceil(max_n_bid, 4u), B, 1);
-                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
-                    if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 17u);
+                    // Keep qsa_idx_scores strictly inside its existing 64 MiB (kPfChunkScale * 8 MiB) slice
+                    // in pf_work_pool_: sub-batch rows when max_blocks > 8192 (0 extra VRAM up to 128K).
+                    constexpr uint64_t kQsaIdxScoresBytes = kPfChunkScale * 8ull * kMiB;
+                    const uint32_t score_rows = std::max<uint32_t>(
+                        1u,
+                        static_cast<uint32_t>(kQsaIdxScoresBytes / (static_cast<uint64_t>(idx_max_blocks) * sizeof(float))));
+                    for (uint32_t t0 = 0u; t0 < B; t0 += score_rows) {
+                        const uint32_t sub_n = std::min<uint32_t>(score_rows, B - t0);
+                        const uint32_t sub_max_n_bid = std::min<uint32_t>((pos0 + t0 + sub_n) >> 2u, idx_max_blocks);
+                        if (sub_max_n_bid <= kMaxSparseBlocks) continue;
+                        ip.q_cur_ptr      = qsa_idx_q_cur + static_cast<uint64_t>(t0) * 2048ull;
+                        ip.sel_blocks_ptr = qsa_idx_sel + static_cast<uint64_t>(t0) * 2048ull;
+                        ip.pos            = pos0 + t0;
+                        ip.n_tok          = sub_n;
+                        ip.mode           = 1u;
+                        vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                        vkCmdDispatch(cmd_a, div_ceil(sub_max_n_bid, 4u), sub_n, 1);
+                        ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
-                    ip.mode = 2u;
-                    vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-                    vkCmdDispatch(cmd_a, B, 1, 1);
-                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                        ip.mode = 2u;
+                        vkCmdPushConstants(cmd_a, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                        vkCmdDispatch(cmd_a, sub_n, 1, 1);
+                        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                    }
+                    ip.q_cur_ptr      = qsa_idx_q_cur;
+                    ip.sel_blocks_ptr = qsa_idx_sel;
+                    ip.pos            = pos0;
+                    ip.n_tok          = B;
+                    if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 17u);
                     if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 18u);
                 } else if (do_pf_prof) {
                     tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 17u);
@@ -5945,6 +5967,9 @@ void VkQwen4Model::forward_verify(
             vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
             vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
 
+            const uint32_t idx_max_blocks = std::min<uint32_t>(
+                kKvMaxPages * (kKvPageTokens / cfg_.idx_block),
+                div_ceil(max_seq_len_, cfg_.idx_block));
             QsaIndexPC ip{};
             ip.q_raw_ptr         = qsa_idx_q_raw;
             ip.k_raw_ptr         = qsa_idx_k_raw;
@@ -5959,7 +5984,7 @@ void VkQwen4Model::forward_verify(
             ip.sel_blocks_ptr    = qsa_idx_sel;
             ip.pos               = pos0;
             ip.n_tok             = B;
-            ip.max_blocks        = 8192u;
+            ip.max_blocks        = idx_max_blocks;
             ip.mode              = 3u;
             ip.eps               = cfg_.rms_eps;
             vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_index.pipeline);

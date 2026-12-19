@@ -20,11 +20,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U3
     uint v[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
-    uint64_t k_q[8];
-    uint64_t v_q[8];
-    uint64_t k_s[8];
-    uint64_t v_s[8];
-    uint64_t idx_p[8];
+    uint64_t k_q[32];
+    uint64_t v_q[32];
+    uint64_t k_s[32];
+    uint64_t v_s[32];
+    uint64_t idx_p[32];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -45,6 +45,8 @@ layout(push_constant) uniform PushConstants {
     uint     mode; // 0=decode update, 1=block scores, 2=top512 select, 3=prefill q_norm+rope, 4=prefill k_pool
     float    eps;
     uint     _pad;
+    uint64_t tail_snap_ptr;
+    uint64_t tail_snap_stride;
 } pc;
 
 shared float s_sg[4];
@@ -164,7 +166,7 @@ void main() {
         uint qi = gl_WorkGroupID.x;
         if (qi >= pc.n_tok) return;
         uint pos_q = pc.pos + qi;
-        uint n_bid = (pos_q + 1u) >> 2u;
+        uint n_bid = min((pos_q + 1u) >> 2u, pc.max_blocks);
         if (n_bid <= 512u) return;
 
         F32Ref sc = F32Ref(pc.scores_ptr + uint64_t(qi) * uint64_t(pc.max_blocks) * 4ul);
@@ -257,6 +259,10 @@ void main() {
     } else if (pc.mode == 4u) {
         // Dispatch(1, 1, 1): batched K tail/pool over t = 0..n_tok-1
         KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+        F32RWRef tail_rw = F32RWRef(pc.tail_ptr);
+        float t0 = tail_rw.v[tid];
+        float t1 = tail_rw.v[128u + tid];
+        float t2 = tail_rw.v[256u + tid];
         for (uint t = 0u; t < pc.n_tok; ++t) {
             uint pos_t = pc.pos + t;
             uint64_t k_addr = pc.k_raw_ptr + uint64_t(t) * 512ul;
@@ -266,11 +272,11 @@ void main() {
             }
             uint slot = pos_t & 3u;
             if (slot < 3u) {
-                F32RWRef(pc.tail_ptr).v[slot * 128u + tid] = kr;
-                barrier();
+                if (slot == 0u) t0 = kr;
+                else if (slot == 1u) t1 = kr;
+                else t2 = kr;
             } else {
-                F32Ref tail = F32Ref(pc.tail_ptr);
-                float m = 0.25 * (tail.v[tid] + tail.v[128u + tid] + tail.v[256u + tid] + kr);
+                float m = 0.25 * (t0 + t1 + t2 + kr);
                 float sg_sq = subgroupAdd(m * m);
                 if (lane == 0u) s_sg[sg_id] = sg_sq;
                 barrier();
@@ -296,6 +302,15 @@ void main() {
                 F32RWRef(pt.idx_p[pg] + uint64_t(bi) * 512ul).v[tid] = s_vec[tid];
                 barrier();
             }
+            if (pc.tail_snap_ptr != 0ul && t + 1u < pc.n_tok) {
+                F32RWRef ts = F32RWRef(pc.tail_snap_ptr + uint64_t(t) * pc.tail_snap_stride);
+                ts.v[tid] = t0;
+                ts.v[128u + tid] = t1;
+                ts.v[256u + tid] = t2;
+            }
         }
+        tail_rw.v[tid] = t0;
+        tail_rw.v[128u + tid] = t1;
+        tail_rw.v[256u + tid] = t2;
     }
 }
