@@ -12,7 +12,11 @@
 //   k_s: 4 * 2 *  64 B =  512 B ( 32 uvec4)
 //   v_s: 4 * 2 *  64 B =  512 B ( 32 uvec4)
 // Total = 5120 B (5.0 KiB) per 4-token block.
-// Hot cache holds kKvHotBlocks = 2048 blocks per QSA layer (10.0 MiB/layer).
+// Hot cache holds pc.hot_blocks blocks per QSA layer (default 2048 = 10.0 MiB/layer).
+// Modes:
+//   0 = Phase 1+2 (Dispatch 1,1,1): pin hits, pick victims, emit compact miss list.
+//   1 = Invalidate all slots with logical block_id >= pc.min_block.
+//   2 = Phase 3 (Dispatch W,1,1): parallel multi-WG PCIe copy from pinned host RAM to VRAM hot cache.
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
@@ -53,27 +57,18 @@ layout(push_constant) uniform PushConstants {
     uint64_t page_table_ptr;
     uint64_t hot_desc_ptr;
     uint64_t sel_blocks_ptr;
-    uint     n_sel;      // number of selected blocks (<= 512)
-    uint     max_blocks; // block_slot capacity (<= 32768)
-    uint     min_block;  // mode=1 invalidate: drop slots with block_id >= min_block
-    uint     mode;       // 0 = promote top-N blocks (eviction-safe 2-phase); 1 = invalidate >= min_block
+    uint64_t miss_list_ptr; // uint32_t[1 + 2 * 512]: [0]=n_miss, [1..512]=b, [513..1024]=slot
+    uint     n_sel;         // number of selected blocks (<= 512)
+    uint     max_blocks;    // block_slot capacity (<= 32768)
+    uint     min_block;     // mode=1 invalidate: drop slots with block_id >= min_block
+    uint     mode;          // 0=promote P1+P2, 1=invalidate >= min_block, 2=copy P3
+    uint     hot_blocks;    // power-of-2 hot slot count (e.g. 2048 or 4096)
+    uint     _pad;
 } pc;
-
-const uint HOT_BLOCKS = 2048u;
-const uint HOT_MASK   = 2047u;
 
 shared uint s_miss_cnt;
 shared uint s_hit_cnt;
 shared uint s_miss_blocks[512];
-shared uint s_miss_slots[512];
-
-void copy_uvec4_span(uint64_t src_addr, uint64_t dst_addr, uint n_uvec4, uint tid) {
-    Uvec4Ref s = Uvec4Ref(src_addr);
-    Uvec4OutRef d = Uvec4OutRef(dst_addr);
-    for (uint i = tid; i < n_uvec4; i += 128u) {
-        d.v[i] = s.v[i];
-    }
-}
 
 void main() {
     uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
@@ -86,7 +81,7 @@ void main() {
     if (pc.mode == 1u) {
         // Invalidate all resident hot blocks with logical block_id >= pc.min_block
         // (used on PrefixCache restore and verify rollback so partial tail blocks never go stale).
-        for (uint s = tid; s < HOT_BLOCKS; s += 128u) {
+        for (uint s = tid; s < pc.hot_blocks; s += 128u) {
             uint b = slot_block.v[s];
             if (b != 0xFFFFFFFFu && b >= pc.min_block) {
                 if (b < pc.max_blocks) {
@@ -94,6 +89,44 @@ void main() {
                 }
                 slot_block.v[s] = 0xFFFFFFFFu;
                 slot_gen.v[s] = 0u;
+            }
+        }
+        return;
+    }
+
+    U32RWRef miss_list = U32RWRef(pc.miss_list_ptr);
+
+    if (pc.mode == 2u) {
+        // Phase 3: Parallel multi-workgroup copy of missed 4-token blocks from pinned host RAM to VRAM.
+        uint n_miss = miss_list.v[0];
+        if (gl_WorkGroupID.x >= n_miss) return;
+        KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+        for (uint k = gl_WorkGroupID.x; k < n_miss; k += gl_NumWorkGroups.x) {
+            uint b = miss_list.v[1u + k];
+            uint s = miss_list.v[513u + k];
+            uint pg = b >> 10u;       // 1024 blocks per 4096-token page
+            uint bi = b & 1023u;
+            uint64_t src_q_off = uint64_t(bi) * 2048ul; // 4 * 2 * 256 B
+            uint64_t src_s_off = uint64_t(bi) * 512ul;  // 4 * 2 *  64 B
+            uint64_t dst_q_off = uint64_t(s) * 2048ul;
+            uint64_t dst_s_off = uint64_t(s) * 512ul;
+
+            // Issue all PCIe host-RAM reads in flight before storing to VRAM hot cache.
+            uvec4 kq = Uvec4Ref(pt.k_q[pg] + src_q_off).v[tid];
+            uvec4 vq = Uvec4Ref(pt.v_q[pg] + src_q_off).v[tid];
+            uvec4 sc;
+            if (tid < 32u) {
+                sc = Uvec4Ref(pt.k_s[pg] + src_s_off).v[tid];
+            } else if (tid < 64u) {
+                sc = Uvec4Ref(pt.v_s[pg] + src_s_off).v[tid - 32u];
+            }
+
+            Uvec4OutRef(hd.hot_k_q + dst_q_off).v[tid] = kq;
+            Uvec4OutRef(hd.hot_v_q + dst_q_off).v[tid] = vq;
+            if (tid < 32u) {
+                Uvec4OutRef(hd.hot_k_s + dst_s_off).v[tid] = sc;
+            } else if (tid < 64u) {
+                Uvec4OutRef(hd.hot_v_s + dst_s_off).v[tid - 32u] = sc;
             }
         }
         return;
@@ -122,24 +155,25 @@ void main() {
             atomicAdd(s_hit_cnt, 1u);
         } else {
             uint m = atomicAdd(s_miss_cnt, 1u);
-            s_miss_blocks[m] = b;
+            if (m < 512u) s_miss_blocks[m] = b;
         }
     }
     barrier();
 
-    uint n_miss = s_miss_cnt;
+    uint n_miss = min(s_miss_cnt, 512u);
+    uint hot_mask = pc.hot_blocks - 1u;
 
     // Phase 2: Thread 0 assigns victims strictly from slots with slot_gen != cur_gen.
-    // Because HOT_BLOCKS = 2048 >= 4 * 512, at least 1536 slots are always eligible.
+    // Because hot_blocks >= 2048 >= 4 * 512, at least 1536 slots are always eligible.
     if (tid == 0u) {
-        uint cursor = meta.v[0] & HOT_MASK;
+        uint cursor = meta.v[0] & hot_mask;
         for (uint k = 0u; k < n_miss; ++k) {
             uint b = s_miss_blocks[k];
             while (slot_gen.v[cursor] == cur_gen) {
-                cursor = (cursor + 1u) & HOT_MASK;
+                cursor = (cursor + 1u) & hot_mask;
             }
             uint victim = cursor;
-            cursor = (cursor + 1u) & HOT_MASK;
+            cursor = (cursor + 1u) & hot_mask;
 
             uint old_b = slot_block.v[victim];
             if (old_b != 0xFFFFFFFFu && old_b < pc.max_blocks) {
@@ -148,30 +182,13 @@ void main() {
             slot_block.v[victim] = b;
             block_slot.v[b] = uint16_t(victim);
             slot_gen.v[victim] = cur_gen;
-            s_miss_slots[k] = victim;
+            miss_list.v[1u + k] = b;
+            miss_list.v[513u + k] = victim;
         }
+        miss_list.v[0] = n_miss;
         meta.v[0] = cursor;
         meta.v[1] = cur_gen;
         meta.v[2] = meta.v[2] + s_hit_cnt;
         meta.v[3] = meta.v[3] + n_miss;
-    }
-    barrier();
-
-    // Phase 3: Cooperatively copy missed 4-token blocks from pinned host RAM to VRAM hot cache.
-    KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
-    for (uint k = 0u; k < n_miss; ++k) {
-        uint b = s_miss_blocks[k];
-        uint s = s_miss_slots[k];
-        uint pg = b >> 10u;       // 1024 blocks per 4096-token page
-        uint bi = b & 1023u;
-        uint64_t src_q_off = uint64_t(bi) * 2048ul; // 4 * 2 * 256 B
-        uint64_t src_s_off = uint64_t(bi) * 512ul;  // 4 * 2 *  64 B
-        uint64_t dst_q_off = uint64_t(s) * 2048ul;
-        uint64_t dst_s_off = uint64_t(s) * 512ul;
-
-        copy_uvec4_span(pt.k_q[pg] + src_q_off, hd.hot_k_q + dst_q_off, 128u, tid);
-        copy_uvec4_span(pt.v_q[pg] + src_q_off, hd.hot_v_q + dst_q_off, 128u, tid);
-        copy_uvec4_span(pt.k_s[pg] + src_s_off, hd.hot_k_s + dst_s_off,  32u, tid);
-        copy_uvec4_span(pt.v_s[pg] + src_s_off, hd.hot_v_s + dst_s_off,  32u, tid);
     }
 }

@@ -167,18 +167,112 @@ void main() {
 
         KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
         uint64_t page_base = pt.idx_p[pg] + uint64_t(bi0) * 256ul;
-        F32RWRef sc_out = F32RWRef(pc.scores_ptr + uint64_t(qi) * uint64_t(pc.max_blocks) * 4ul);
+        uint64_t sc_base = pc.scores_ptr + uint64_t(qi) * uint64_t(pc.max_blocks) * 4ul;
+        F32RWRef sc_out = F32RWRef(sc_base);
 
-        for (uint i = 0u; i < count; ++i) {
-            uvec2 kh = U32Vec2Ref(page_base + uint64_t(i) * 256ul).v[lane];
-            vec4 k4 = vec4(unpackHalf2x16(kh.x), unpackHalf2x16(kh.y));
-            float d0 = subgroupAdd(dot(k4, q0));
-            float d1 = subgroupAdd(dot(k4, q1));
-            float d2 = subgroupAdd(dot(k4, q2));
-            float d3 = subgroupAdd(dot(k4, q3));
+        if (count == 8u) {
+            // Software-pipelined 4+4 block unroll: keep 4x256B loads in flight per subgroup
+            // and overlap the second batch of loads with the first batch's reductions.
+            uvec2 kh0 = U32Vec2Ref(page_base + 0ul).v[lane];
+            uvec2 kh1 = U32Vec2Ref(page_base + 256ul).v[lane];
+            uvec2 kh2 = U32Vec2Ref(page_base + 512ul).v[lane];
+            uvec2 kh3 = U32Vec2Ref(page_base + 768ul).v[lane];
+
+            uvec2 kh4 = U32Vec2Ref(page_base + 1024ul).v[lane];
+            uvec2 kh5 = U32Vec2Ref(page_base + 1280ul).v[lane];
+            uvec2 kh6 = U32Vec2Ref(page_base + 1536ul).v[lane];
+            uvec2 kh7 = U32Vec2Ref(page_base + 1792ul).v[lane];
+
+            float sc0, sc1, sc2, sc3;
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh0.x), unpackHalf2x16(kh0.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc0 = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh1.x), unpackHalf2x16(kh1.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc1 = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh2.x), unpackHalf2x16(kh2.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc2 = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh3.x), unpackHalf2x16(kh3.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc3 = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+
+            float sc4v, sc5v, sc6v, sc7v;
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh4.x), unpackHalf2x16(kh4.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc4v = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh5.x), unpackHalf2x16(kh5.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc5v = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh6.x), unpackHalf2x16(kh6.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc6v = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+            {
+                vec4 k4 = vec4(unpackHalf2x16(kh7.x), unpackHalf2x16(kh7.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                sc7v = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+            }
+
             if (lane == 0u) {
-                float sc = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
-                sc_out.v[b0 + i] = sc;
+                sc_out.v[b0 + 0u] = sc0;
+                sc_out.v[b0 + 1u] = sc1;
+                sc_out.v[b0 + 2u] = sc2;
+                sc_out.v[b0 + 3u] = sc3;
+                sc_out.v[b0 + 4u] = sc4v;
+                sc_out.v[b0 + 5u] = sc5v;
+                sc_out.v[b0 + 6u] = sc6v;
+                sc_out.v[b0 + 7u] = sc7v;
+            }
+        } else {
+            for (uint i = 0u; i < count; ++i) {
+                uvec2 kh = U32Vec2Ref(page_base + uint64_t(i) * 256ul).v[lane];
+                vec4 k4 = vec4(unpackHalf2x16(kh.x), unpackHalf2x16(kh.y));
+                float d0 = subgroupAdd(dot(k4, q0));
+                float d1 = subgroupAdd(dot(k4, q1));
+                float d2 = subgroupAdd(dot(k4, q2));
+                float d3 = subgroupAdd(dot(k4, q3));
+                if (lane == 0u) {
+                    float sc = max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0);
+                    sc_out.v[b0 + i] = sc;
+                }
             }
         }
     } else if (pc.mode == 2u) {

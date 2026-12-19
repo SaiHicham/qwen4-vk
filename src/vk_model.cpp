@@ -299,12 +299,15 @@ struct KvPromotePC {
     uint64_t page_table_ptr = 0;
     uint64_t hot_desc_ptr = 0;
     uint64_t sel_blocks_ptr = 0;
+    uint64_t miss_list_ptr = 0;
     uint32_t n_sel = 0;
     uint32_t max_blocks = 0;
     uint32_t min_block = 0;
     uint32_t mode = 0;
+    uint32_t hot_blocks = 0;
+    uint32_t _pad = 0;
 };
-static_assert(sizeof(KvPromotePC) == 40);
+static_assert(sizeof(KvPromotePC) == 56);
 
 struct QsaIndexPC {
     uint64_t q_raw_ptr = 0;
@@ -672,7 +675,9 @@ struct VkQwen4Model::CmdState {
 
 enum class DenseProfKind : uint8_t {
     F32 = 0, BF16, Q8_0, Q4_K, Q5_K, Q6_K_Trunk, Q6_K_Head, IQ4_XS,
-    RMSNorm, HC, HC_WriteRN, HC_Down, HC_Up, PLE, GDN, GDN_Scan, GDN_Norm, QSA, RouterSiLU, Transfer, Count
+    RMSNorm, HC, HC_WriteRN, HC_Down, HC_Up, PLE, GDN, GDN_Scan, GDN_Norm, QSA,
+    QSA_Idx1, QSA_Idx2, KV_P12, KV_P3, QSA_Dec,
+    RouterSiLU, Transfer, Count
 };
 
 struct VkQwen4Model::DenseProfiler {
@@ -858,6 +863,20 @@ VkQwen4Model::VkQwen4Model(
       kv_offload_([]() {
           const char* s = std::getenv("QWEN4_KV_OFFLOAD");
           return (s == nullptr || s[0] == '\0') ? true : (std::strcmp(s, "0") != 0);
+      }()),
+      kv_hot_blocks_([]() -> uint32_t {
+          const char* s = std::getenv("QWEN4_KV_HOT_BLOCKS");
+          if (s == nullptr || s[0] == '\0') return kKvHotBlocks;
+          const long v = std::strtol(s, nullptr, 10);
+          if (v >= 2048 && v <= 8192 && (v & (v - 1)) == 0) return static_cast<uint32_t>(v);
+          return kKvHotBlocks;
+      }()),
+      kv_promote_wgs_([]() -> uint32_t {
+          const char* s = std::getenv("QWEN4_KV_PROMOTE_WGS");
+          if (s == nullptr || s[0] == '\0') return 128u;
+          const long v = std::strtol(s, nullptr, 10);
+          if (v >= 1 && v <= 512) return static_cast<uint32_t>(v);
+          return 128u;
       }()),
       enable_mtp_(enable_mtp) {
     try {
@@ -1089,6 +1108,10 @@ VkQwen4Model::VkQwen4Model(
         layers_.resize(total_model_layers);
         states_.resize(total_model_layers);
         if (has_mtp) mtp_layer_index_ = cfg_.n_trunk_layers;
+        if (kv_offload_) {
+            d_kv_miss_list_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                            1025ull * sizeof(uint32_t), GgmlType::I32);
+        }
 
         const uint64_t gdn_S_bytes = static_cast<uint64_t>(cfg_.ssm_v_heads) *
                                      cfg_.ssm_state_size * cfg_.ssm_state_size * sizeof(float);
@@ -1181,16 +1204,16 @@ VkQwen4Model::VkQwen4Model(
                         div_ceil(max_seq_len_, cfg_.idx_block));
                     kv_hot_max_blocks_ = max_blk;
                     // 4 tokens x 2 KV heads: k_q(2048B) + v_q(2048B) + k_s(512B) + v_s(512B) = 5120 B/block
-                    const uint64_t hq_b = static_cast<uint64_t>(kKvHotBlocks) * 2048ull;
-                    const uint64_t hs_b = static_cast<uint64_t>(kKvHotBlocks) * 512ull;
-                    const uint64_t hot_bytes = 2ull * hq_b + 2ull * hs_b; // 10.0 MiB/layer
+                    const uint64_t hq_b = static_cast<uint64_t>(kv_hot_blocks_) * 2048ull;
+                    const uint64_t hs_b = static_cast<uint64_t>(kv_hot_blocks_) * 512ull;
+                    const uint64_t hot_bytes = 2ull * hq_b + 2ull * hs_b;
                     st.kv_hot_slab = alloc_->alloc(MemoryPoolKind::DeviceLocal, hot_bytes, GgmlType::I8);
                     const uint64_t bs_bytes = static_cast<uint64_t>(max_blk) * sizeof(uint16_t);
                     st.kv_block_slot = alloc_->alloc(MemoryPoolKind::DeviceLocal, bs_bytes, GgmlType::I16);
                     st.kv_slot_block = alloc_->alloc(MemoryPoolKind::DeviceLocal,
-                                                     static_cast<uint64_t>(kKvHotBlocks) * sizeof(uint32_t), GgmlType::I32);
+                                                     static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
                     st.kv_slot_last_gen = alloc_->alloc(MemoryPoolKind::DeviceLocal,
-                                                        static_cast<uint64_t>(kKvHotBlocks) * sizeof(uint32_t), GgmlType::I32);
+                                                        static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
                     st.rb_kv_hot_meta = alloc_->alloc(MemoryPoolKind::ReBar, 4ull * sizeof(uint32_t), GgmlType::I32);
                     std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
                     st.rb_kv_hot_desc = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvHotDesc), GgmlType::I8);
@@ -1203,7 +1226,7 @@ VkQwen4Model::VkQwen4Model(
                     hd->slot_block_ptr    = st.kv_slot_block.addr;
                     hd->slot_last_gen_ptr = st.kv_slot_last_gen.addr;
                     hd->meta_ptr          = st.rb_kv_hot_meta.addr;
-                    state_bytes_ += hot_bytes + bs_bytes + 2ull * kKvHotBlocks * sizeof(uint32_t);
+                    state_bytes_ += hot_bytes + bs_bytes + 2ull * kv_hot_blocks_ * sizeof(uint32_t);
                 }
             }
 
@@ -1502,7 +1525,10 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       allocated_kv_pages_(other.allocated_kv_pages_),
       max_kv_pages_(other.max_kv_pages_),
       kv_offload_(other.kv_offload_),
+      kv_hot_blocks_(other.kv_hot_blocks_),
+      kv_promote_wgs_(other.kv_promote_wgs_),
       kv_hot_max_blocks_(other.kv_hot_max_blocks_),
+      d_kv_miss_list_(other.d_kv_miss_list_),
       kv_page_slabs_(std::move(other.kv_page_slabs_)),
       kv_host_page_slabs_(std::move(other.kv_host_page_slabs_)),
       rb_pf_stage_pt_(other.rb_pf_stage_pt_),
@@ -2198,14 +2224,18 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         const uint32_t n_bid = (pos + 1u) >> 2u;
         const bool use_sparse = (n_bid > kMaxSparseBlocks);
         if (use_sparse) {
+            const uint32_t pq_i1 = active_prof_ ? active_prof_->mark(cmd) : 0u;
             ip.mode = 1u;
             vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
             vkCmdDispatch(cmd, div_ceil(n_bid, 32u), 1, 1);
+            if (active_prof_) active_prof_->add(pq_i1, active_prof_->mark(cmd), DenseProfKind::QSA_Idx1);
             ctx_->cmd_barrier_compute_to_compute(cmd);
 
+            const uint32_t pq_i2 = active_prof_ ? active_prof_->mark(cmd) : 0u;
             ip.mode = 2u;
             vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
             vkCmdDispatch(cmd, 1, 1, 1);
+            if (active_prof_) active_prof_->add(pq_i2, active_prof_->mark(cmd), DenseProfKind::QSA_Idx2);
             ctx_->cmd_barrier_compute_to_compute(cmd);
 
             if (kv_offload_) {
@@ -2213,23 +2243,39 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
                 pp.page_table_ptr = st.rb_kv_page_table.addr;
                 pp.hot_desc_ptr   = st.rb_kv_hot_desc.addr;
                 pp.sel_blocks_ptr = d_idx_sel_blocks_.addr;
+                pp.miss_list_ptr  = d_kv_miss_list_.addr;
                 pp.n_sel          = kMaxSparseBlocks;
                 pp.max_blocks     = kv_hot_max_blocks_;
                 pp.min_block      = 0u;
                 pp.mode           = 0u;
+                pp.hot_blocks     = kv_hot_blocks_;
+                const uint32_t pq_kp12 = active_prof_ ? active_prof_->mark(cmd) : 0u;
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
                 vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
                 vkCmdDispatch(cmd, 1, 1, 1);
+                if (active_prof_) active_prof_->add(pq_kp12, active_prof_->mark(cmd), DenseProfKind::KV_P12);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                pp.mode = 2u;
+                const uint32_t pq_kp3 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+                vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                vkCmdDispatch(cmd, kv_promote_wgs_, 1, 1);
+                if (active_prof_) active_prof_->add(pq_kp3, active_prof_->mark(cmd), DenseProfKind::KV_P3);
                 ctx_->cmd_barrier_compute_to_compute(cmd);
             }
         }
 
+        const uint32_t pq_qd = active_prof_ ? active_prof_->mark(cmd) : 0u;
         qp.mode = 1u;
         qp.use_sparse = use_sparse ? 1u : 0u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
         vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
-        if (active_prof_) active_prof_->add(pq_qsa0, active_prof_->mark(cmd), DenseProfKind::QSA);
+        if (active_prof_) {
+            const uint32_t pq_end = active_prof_->mark(cmd);
+            active_prof_->add(pq_qd, pq_end, DenseProfKind::QSA_Dec);
+            active_prof_->add(pq_qsa0, pq_end, DenseProfKind::QSA);
+        }
         ctx_->cmd_barrier_compute_to_compute(cmd);
 
         cmd_gemv(cmd, lw.attn_output, cfg_.n_head * cfg_.v_head_dim, N, d_qsa_attn_out_.addr, d_block_out_.addr);
@@ -3038,6 +3084,11 @@ void VkQwen4Model::forward_token(
         show(DenseProfKind::GDN_Scan, "GDN_s");
         show(DenseProfKind::GDN_Norm, "GDN_n");
         show(DenseProfKind::QSA, "QSA");
+        show(DenseProfKind::QSA_Idx1, "QSA_i1");
+        show(DenseProfKind::QSA_Idx2, "QSA_i2");
+        show(DenseProfKind::KV_P12, "KV_p12");
+        show(DenseProfKind::KV_P3, "KV_p3");
+        show(DenseProfKind::QSA_Dec, "QSA_dec");
         show(DenseProfKind::RMSNorm, "RMSNorm");
         show(DenseProfKind::HC, "HC");
         show(DenseProfKind::HC_WriteRN, "HC_wrn");
@@ -3258,13 +3309,20 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
             pp.page_table_ptr = st.rb_kv_page_table.addr;
             pp.hot_desc_ptr   = st.rb_kv_hot_desc.addr;
             pp.sel_blocks_ptr = d_idx_sel_blocks_.addr;
+            pp.miss_list_ptr  = d_kv_miss_list_.addr;
             pp.n_sel          = kMaxSparseBlocks;
             pp.max_blocks     = kv_hot_max_blocks_;
             pp.min_block      = 0u;
             pp.mode           = 0u;
+            pp.hot_blocks     = kv_hot_blocks_;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
             vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
             vkCmdDispatch(cmd, 1, 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+
+            pp.mode = 2u;
+            vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+            vkCmdDispatch(cmd, kv_promote_wgs_, 1, 1);
             ctx_->cmd_barrier_compute_to_compute(cmd);
         }
 
@@ -8004,6 +8062,7 @@ void VkQwen4Model::load_state_from_host(const HostCheckpoint& cp) {
             pp.max_blocks   = kv_hot_max_blocks_;
             pp.min_block    = min_blk;
             pp.mode         = 1u;
+            pp.hot_blocks   = kv_hot_blocks_;
             vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
             vkCmdDispatch(cmd, 1, 1, 1);
         }
@@ -8057,6 +8116,7 @@ bool VkQwen4Model::restore_verify_row(uint32_t row_idx, bool restore_mtp) {
             pp.max_blocks   = kv_hot_max_blocks_;
             pp.min_block    = min_blk;
             pp.mode         = 1u;
+            pp.hot_blocks   = kv_hot_blocks_;
             vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
             vkCmdDispatch(cmd, 1, 1, 1);
         }
