@@ -289,8 +289,22 @@ struct QsaDecodePC {
     uint32_t mode = 0;
     float eps = 1e-6f;
     uint32_t use_sparse = 0;
+    uint64_t hot_ptr = 0;
+    uint32_t hot_max_blocks = 0;
+    uint32_t _pad_hot = 0;
 };
-static_assert(sizeof(QsaDecodePC) == 96);
+static_assert(sizeof(QsaDecodePC) == 112);
+
+struct KvPromotePC {
+    uint64_t page_table_ptr = 0;
+    uint64_t hot_desc_ptr = 0;
+    uint64_t sel_blocks_ptr = 0;
+    uint32_t n_sel = 0;
+    uint32_t max_blocks = 0;
+    uint32_t min_block = 0;
+    uint32_t mode = 0;
+};
+static_assert(sizeof(KvPromotePC) == 40);
 
 struct QsaIndexPC {
     uint64_t q_raw_ptr = 0;
@@ -766,6 +780,7 @@ void VkQwen4Model::Pipelines::destroy(const VkContext& ctx) {
     ctx.destroy_pipeline(gdn_step);
     ctx.destroy_pipeline(qsa_decode);
     ctx.destroy_pipeline(qsa_index);
+    ctx.destroy_pipeline(kv_promote);
 
     ctx.destroy_pipeline(f32_to_f16);
     ctx.destroy_pipeline(dequant_dense_f16);
@@ -840,6 +855,10 @@ VkQwen4Model::VkQwen4Model(
       cfg_(Qwen4Config::from_gguf(archive)),
       max_seq_len_(std::min<uint32_t>(std::max<uint32_t>(1u, max_seq_len), kKvMaxPages * kKvPageTokens)),
       max_kv_pages_(std::min<uint32_t>(kKvMaxPages, div_ceil(max_seq_len_, kKvPageTokens))),
+      kv_offload_([]() {
+          const char* s = std::getenv("QWEN4_KV_OFFLOAD");
+          return (s == nullptr || s[0] == '\0') ? true : (std::strcmp(s, "0") != 0);
+      }()),
       enable_mtp_(enable_mtp) {
     try {
         VkAllocatorConfig acfg;
@@ -952,6 +971,7 @@ VkQwen4Model::VkQwen4Model(
         pipes_.gdn_step        = ctx_->create_compute_pipeline(spv("gdn_step"),        sizeof(GdnStepPC));
         pipes_.qsa_decode    = ctx_->create_compute_pipeline(spv("qsa_decode"),    sizeof(QsaDecodePC));
         pipes_.qsa_index     = ctx_->create_compute_pipeline(spv("qsa_index"),     sizeof(QsaIndexPC));
+        pipes_.kv_promote    = ctx_->create_compute_pipeline(spv("kv_promote"),    sizeof(KvPromotePC));
 
         pipes_.f32_to_f16        = ctx_->create_compute_pipeline(spv("f32_to_f16"),        sizeof(F32ToF16PC));
         pipes_.dequant_dense_f16 = ctx_->create_compute_pipeline(spv("dequant_dense_f16"), sizeof(DequantDensePC));
@@ -1155,6 +1175,36 @@ VkQwen4Model::VkQwen4Model(
                 st.qsa_idx_tail = alloc_->alloc(MemoryPoolKind::DeviceLocal, tail_bytes, GgmlType::F32);
                 st.qsa_idx_dead = alloc_->alloc(MemoryPoolKind::DeviceLocal, dead_bytes, GgmlType::F32);
                 state_bytes_ += tail_bytes + dead_bytes;
+                if (kv_offload_) {
+                    const uint32_t max_blk = std::min<uint32_t>(
+                        kKvMaxPages * (kKvPageTokens / cfg_.idx_block),
+                        div_ceil(max_seq_len_, cfg_.idx_block));
+                    kv_hot_max_blocks_ = max_blk;
+                    // 4 tokens x 2 KV heads: k_q(2048B) + v_q(2048B) + k_s(512B) + v_s(512B) = 5120 B/block
+                    const uint64_t hq_b = static_cast<uint64_t>(kKvHotBlocks) * 2048ull;
+                    const uint64_t hs_b = static_cast<uint64_t>(kKvHotBlocks) * 512ull;
+                    const uint64_t hot_bytes = 2ull * hq_b + 2ull * hs_b; // 10.0 MiB/layer
+                    st.kv_hot_slab = alloc_->alloc(MemoryPoolKind::DeviceLocal, hot_bytes, GgmlType::I8);
+                    const uint64_t bs_bytes = static_cast<uint64_t>(max_blk) * sizeof(uint16_t);
+                    st.kv_block_slot = alloc_->alloc(MemoryPoolKind::DeviceLocal, bs_bytes, GgmlType::I16);
+                    st.kv_slot_block = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                     static_cast<uint64_t>(kKvHotBlocks) * sizeof(uint32_t), GgmlType::I32);
+                    st.kv_slot_last_gen = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                        static_cast<uint64_t>(kKvHotBlocks) * sizeof(uint32_t), GgmlType::I32);
+                    st.rb_kv_hot_meta = alloc_->alloc(MemoryPoolKind::ReBar, 4ull * sizeof(uint32_t), GgmlType::I32);
+                    std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
+                    st.rb_kv_hot_desc = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvHotDesc), GgmlType::I8);
+                    auto* hd = static_cast<KvHotDesc*>(st.rb_kv_hot_desc.mapped);
+                    hd->hot_k_q           = st.kv_hot_slab.addr;
+                    hd->hot_v_q           = st.kv_hot_slab.addr + hq_b;
+                    hd->hot_k_s           = st.kv_hot_slab.addr + 2ull * hq_b;
+                    hd->hot_v_s           = st.kv_hot_slab.addr + 2ull * hq_b + hs_b;
+                    hd->block_slot_ptr    = st.kv_block_slot.addr;
+                    hd->slot_block_ptr    = st.kv_slot_block.addr;
+                    hd->slot_last_gen_ptr = st.kv_slot_last_gen.addr;
+                    hd->meta_ptr          = st.rb_kv_hot_meta.addr;
+                    state_bytes_ += hot_bytes + bs_bytes + 2ull * kKvHotBlocks * sizeof(uint32_t);
+                }
             }
 
             lw.ffn_gate_inp       = upload_req(p + "ffn_gate_inp.weight");
@@ -1344,7 +1394,9 @@ VkQwen4Model::VkQwen4Model(
                                    (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
             const uint64_t idx_b = static_cast<uint64_t>(kKvPageTokens / cfg_.idx_block) *
                                    cfg_.idx_dim * sizeof(uint16_t);
-            kv_page_bytes_ = static_cast<uint64_t>(n_qsa_layers) * (kq_b + vq_b + ks_b + vs_b + idx_b);
+            kv_page_bytes_ = kv_offload_
+                                 ? (static_cast<uint64_t>(n_qsa_layers) * idx_b)
+                                 : (static_cast<uint64_t>(n_qsa_layers) * (kq_b + vq_b + ks_b + vs_b + idx_b));
             kv_reserve_bytes_ = (max_kv_pages_ > 1u)
                                     ? static_cast<uint64_t>(max_kv_pages_ - 1u) * kv_page_bytes_
                                     : 0ull;
@@ -1449,7 +1501,11 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       d_idx_sel_blocks_(other.d_idx_sel_blocks_),
       allocated_kv_pages_(other.allocated_kv_pages_),
       max_kv_pages_(other.max_kv_pages_),
+      kv_offload_(other.kv_offload_),
+      kv_hot_max_blocks_(other.kv_hot_max_blocks_),
       kv_page_slabs_(std::move(other.kv_page_slabs_)),
+      kv_host_page_slabs_(std::move(other.kv_host_page_slabs_)),
+      rb_pf_stage_pt_(other.rb_pf_stage_pt_),
       d_router_logits_(other.d_router_logits_),
       d_sh_gate_(other.d_sh_gate_),
       d_sh_up_(other.d_sh_up_),
@@ -1948,21 +2004,68 @@ void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
 
     while (allocated_kv_pages_ < needed_pages) {
         const uint32_t pg = allocated_kv_pages_;
-        GpuTensor page_slab = alloc_->alloc_dedicated_slab(static_cast<uint64_t>(n_qsa) * per_layer, GgmlType::I8);
-        kv_page_slabs_.push_back(page_slab);
-        state_bytes_ += page_slab.bytes;
+        if (kv_offload_) {
+            const uint64_t host_per_layer = kq_bytes + vq_bytes + ks_bytes + vs_bytes;
+            GpuTensor host_slab = alloc_->alloc_dedicated_host_slab(
+                static_cast<uint64_t>(n_qsa) * host_per_layer, GgmlType::I8);
+            GpuTensor idx_slab = alloc_->alloc_dedicated_slab(
+                static_cast<uint64_t>(n_qsa) * idx_bytes, GgmlType::F16);
+            kv_host_page_slabs_.push_back(host_slab);
+            kv_page_slabs_.push_back(idx_slab);
+            state_bytes_ += idx_slab.bytes;
 
-        uint64_t off = 0;
-        for (size_t l = 0; l < layers_.size(); ++l) {
-            if (layers_[l].is_recurrent) continue;
-            auto* pt = static_cast<KvPageTable*>(states_[l].rb_kv_page_table.mapped);
-            pt->k_q[pg]   = page_slab.addr + off; off += kq_bytes;
-            pt->v_q[pg]   = page_slab.addr + off; off += vq_bytes;
-            pt->k_s[pg]   = page_slab.addr + off; off += ks_bytes;
-            pt->v_s[pg]   = page_slab.addr + off; off += vs_bytes;
-            pt->idx_p[pg] = page_slab.addr + off; off += idx_bytes;
+            uint64_t hoff = 0;
+            uint64_t ioff = 0;
+            for (size_t l = 0; l < layers_.size(); ++l) {
+                if (layers_[l].is_recurrent) continue;
+                auto* pt = static_cast<KvPageTable*>(states_[l].rb_kv_page_table.mapped);
+                pt->k_q[pg]   = host_slab.addr + hoff; hoff += kq_bytes;
+                pt->v_q[pg]   = host_slab.addr + hoff; hoff += vq_bytes;
+                pt->k_s[pg]   = host_slab.addr + hoff; hoff += ks_bytes;
+                pt->v_s[pg]   = host_slab.addr + hoff; hoff += vs_bytes;
+                pt->idx_p[pg] = idx_slab.addr  + ioff; ioff += idx_bytes;
+            }
+        } else {
+            GpuTensor page_slab = alloc_->alloc_dedicated_slab(static_cast<uint64_t>(n_qsa) * per_layer, GgmlType::I8);
+            kv_page_slabs_.push_back(page_slab);
+            state_bytes_ += page_slab.bytes;
+
+            uint64_t off = 0;
+            for (size_t l = 0; l < layers_.size(); ++l) {
+                if (layers_[l].is_recurrent) continue;
+                auto* pt = static_cast<KvPageTable*>(states_[l].rb_kv_page_table.mapped);
+                pt->k_q[pg]   = page_slab.addr + off; off += kq_bytes;
+                pt->v_q[pg]   = page_slab.addr + off; off += vq_bytes;
+                pt->k_s[pg]   = page_slab.addr + off; off += ks_bytes;
+                pt->v_s[pg]   = page_slab.addr + off; off += vs_bytes;
+                pt->idx_p[pg] = page_slab.addr + off; off += idx_bytes;
+            }
         }
         ++allocated_kv_pages_;
+    }
+}
+
+void VkQwen4Model::kv_hot_stats(uint64_t& hits, uint64_t& misses) const {
+    hits = 0;
+    misses = 0;
+    if (!kv_offload_) return;
+    for (const auto& st : states_) {
+        if (st.rb_kv_hot_meta.mapped != nullptr) {
+            const auto* m = static_cast<const uint32_t*>(st.rb_kv_hot_meta.mapped);
+            hits   += m[2];
+            misses += m[3];
+        }
+    }
+}
+
+void VkQwen4Model::reset_kv_hot_stats() {
+    if (!kv_offload_) return;
+    for (auto& st : states_) {
+        if (st.rb_kv_hot_meta.mapped != nullptr) {
+            auto* m = static_cast<uint32_t*>(st.rb_kv_hot_meta.mapped);
+            m[2] = 0u;
+            m[3] = 0u;
+        }
     }
 }
 
@@ -1986,6 +2089,14 @@ void VkQwen4Model::reset_state() {
         }
         if (st.qsa_idx_dead.buffer != VK_NULL_HANDLE) {
             vkCmdFillBuffer(cmd, st.qsa_idx_dead.buffer, st.qsa_idx_dead.buffer_offset, st.qsa_idx_dead.bytes, 0);
+        }
+        if (kv_offload_ && st.kv_block_slot.buffer != VK_NULL_HANDLE) {
+            vkCmdFillBuffer(cmd, st.kv_block_slot.buffer, st.kv_block_slot.buffer_offset, st.kv_block_slot.bytes, 0xFFFFFFFFu);
+            vkCmdFillBuffer(cmd, st.kv_slot_block.buffer, st.kv_slot_block.buffer_offset, st.kv_slot_block.bytes, 0xFFFFFFFFu);
+            vkCmdFillBuffer(cmd, st.kv_slot_last_gen.buffer, st.kv_slot_last_gen.buffer_offset, st.kv_slot_last_gen.bytes, 0u);
+            if (st.rb_kv_hot_meta.mapped != nullptr) {
+                std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
+            }
         }
     }
     vkCmdFillBuffer(cmd, d_ple_hist_.buffer, d_ple_hist_.buffer_offset, d_ple_hist_.bytes, 0);
@@ -2055,6 +2166,8 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         qp.mode              = 0u;
         qp.eps               = cfg_.rms_eps;
         qp.use_sparse        = 0u;
+        qp.hot_ptr           = kv_offload_ ? st.rb_kv_hot_desc.addr : 0ull;
+        qp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
         const uint32_t pq_qsa0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
@@ -2094,6 +2207,21 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
             vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
             vkCmdDispatch(cmd, 1, 1, 1);
             ctx_->cmd_barrier_compute_to_compute(cmd);
+
+            if (kv_offload_) {
+                KvPromotePC pp{};
+                pp.page_table_ptr = st.rb_kv_page_table.addr;
+                pp.hot_desc_ptr   = st.rb_kv_hot_desc.addr;
+                pp.sel_blocks_ptr = d_idx_sel_blocks_.addr;
+                pp.n_sel          = kMaxSparseBlocks;
+                pp.max_blocks     = kv_hot_max_blocks_;
+                pp.min_block      = 0u;
+                pp.mode           = 0u;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+                vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                vkCmdDispatch(cmd, 1, 1, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+            }
         }
 
         qp.mode = 1u;
@@ -3022,31 +3150,50 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
         if (ref_qsa_layer == UINT32_MAX) ref_qsa_layer = l;
 
         for (uint32_t pg = 0; pg < 3u; ++pg) {
-            const GpuTensor& slab = kv_page_slabs_[pg];
-            uint64_t off = static_cast<uint64_t>(qsa_idx) * per_layer;
-            auto make_view = [&](uint64_t bytes) {
-                GpuTensor v;
-                v.addr = slab.addr + off;
-                v.bytes = bytes;
-                v.buffer = slab.buffer;
-                v.buffer_offset = off;
-                v.pool = MemoryPoolKind::DeviceLocal;
-                off += bytes;
-                return v;
-            };
-            GpuTensor tkq = make_view(kq_bytes);
-            GpuTensor tvq = make_view(vq_bytes);
-            GpuTensor tks = make_view(ks_bytes);
-            GpuTensor tvs = make_view(vs_bytes);
-            GpuTensor tip = make_view(idx_bytes);
-
-            alloc_->upload_to_device(tkq, h_kq[pg].data(), kq_bytes);
-            alloc_->upload_to_device(tvq, h_vq[pg].data(), vq_bytes);
-            alloc_->upload_to_device(tks, h_ks[pg].data(), ks_bytes);
-            alloc_->upload_to_device(tvs, h_vs[pg].data(), vs_bytes);
             std::vector<uint16_t> h_ip16(page_i_elems);
             for (size_t i = 0; i < page_i_elems; ++i) h_ip16[i] = fp32_to_fp16(h_ip[pg][i]);
-            alloc_->upload_to_device(tip, h_ip16.data(), idx_bytes);
+            if (kv_offload_) {
+                const uint64_t host_per_layer = kq_bytes + vq_bytes + ks_bytes + vs_bytes;
+                auto* dst = static_cast<uint8_t*>(kv_host_page_slabs_[pg].mapped) +
+                            static_cast<uint64_t>(qsa_idx) * host_per_layer;
+                std::memcpy(dst, h_kq[pg].data(), kq_bytes); dst += kq_bytes;
+                std::memcpy(dst, h_vq[pg].data(), vq_bytes); dst += vq_bytes;
+                std::memcpy(dst, h_ks[pg].data(), ks_bytes); dst += ks_bytes;
+                std::memcpy(dst, h_vs[pg].data(), vs_bytes);
+                const GpuTensor& islab = kv_page_slabs_[pg];
+                const uint64_t ioff = static_cast<uint64_t>(qsa_idx) * idx_bytes;
+                GpuTensor tip{};
+                tip.addr = islab.addr + ioff;
+                tip.bytes = idx_bytes;
+                tip.buffer = islab.buffer;
+                tip.buffer_offset = ioff;
+                tip.pool = MemoryPoolKind::DeviceLocal;
+                alloc_->upload_to_device(tip, h_ip16.data(), idx_bytes);
+            } else {
+                const GpuTensor& slab = kv_page_slabs_[pg];
+                uint64_t off = static_cast<uint64_t>(qsa_idx) * per_layer;
+                auto make_view = [&](uint64_t bytes) {
+                    GpuTensor v;
+                    v.addr = slab.addr + off;
+                    v.bytes = bytes;
+                    v.buffer = slab.buffer;
+                    v.buffer_offset = off;
+                    v.pool = MemoryPoolKind::DeviceLocal;
+                    off += bytes;
+                    return v;
+                };
+                GpuTensor tkq = make_view(kq_bytes);
+                GpuTensor tvq = make_view(vq_bytes);
+                GpuTensor tks = make_view(ks_bytes);
+                GpuTensor tvs = make_view(vs_bytes);
+                GpuTensor tip = make_view(idx_bytes);
+
+                alloc_->upload_to_device(tkq, h_kq[pg].data(), kq_bytes);
+                alloc_->upload_to_device(tvq, h_vq[pg].data(), vq_bytes);
+                alloc_->upload_to_device(tks, h_ks[pg].data(), ks_bytes);
+                alloc_->upload_to_device(tvs, h_vs[pg].data(), vs_bytes);
+                alloc_->upload_to_device(tip, h_ip16.data(), idx_bytes);
+            }
         }
         ++qsa_idx;
     }
@@ -3106,6 +3253,21 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
         vkCmdDispatch(cmd, 1, 1, 1);
         ctx_->cmd_barrier_compute_to_compute(cmd);
 
+        if (kv_offload_) {
+            KvPromotePC pp{};
+            pp.page_table_ptr = st.rb_kv_page_table.addr;
+            pp.hot_desc_ptr   = st.rb_kv_hot_desc.addr;
+            pp.sel_blocks_ptr = d_idx_sel_blocks_.addr;
+            pp.n_sel          = kMaxSparseBlocks;
+            pp.max_blocks     = kv_hot_max_blocks_;
+            pp.min_block      = 0u;
+            pp.mode           = 0u;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+            vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+            vkCmdDispatch(cmd, 1, 1, 1);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+
         QsaDecodePC qp{};
         qp.q_full_ptr        = d_qsa_q_full_.addr;
         qp.k_cur_ptr         = d_qsa_k_cur_.addr;
@@ -3121,6 +3283,8 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
         qp.mode              = 1u;
         qp.eps               = cfg_.rms_eps;
         qp.use_sparse        = 1u;
+        qp.hot_ptr           = kv_offload_ ? st.rb_kv_hot_desc.addr : 0ull;
+        qp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
         vkCmdDispatch(cmd, NH, 1, 1);
@@ -3325,6 +3489,27 @@ void VkQwen4Model::ensure_prefill_buffers() {
     pf_work_pool_addr_   = base + off_work_pool;
     pf_R_buf_            = pf_slab_.buffer;
     pf_R_buf_off_        = pf_slab_.buffer_offset + off_R;
+    if (kv_offload_ && rb_pf_stage_pt_.buffer == VK_NULL_HANDLE) {
+        // Alias the 160 MiB contiguous dead region [pf_xn_, pf_xn_f16_, pf_hc_gate_raw_]
+        // (64 + 32 + 64 = 160 MiB = 32 pages x 5.0 MiB) during qsa_prefill_fa.
+        rb_pf_stage_pt_ = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvPageTable), GgmlType::I8);
+        auto* spt = static_cast<KvPageTable*>(rb_pf_stage_pt_.mapped);
+        std::memset(spt, 0, sizeof(KvPageTable));
+        const uint64_t kq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
+        const uint64_t vq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
+        const uint64_t ks_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                              (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
+        const uint64_t vs_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                              (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+        const uint64_t pg_b = kq_b + vq_b + ks_b + vs_b;
+        for (uint32_t pg = 0; pg < kKvMaxPages; ++pg) {
+            const uint64_t pbase = pf_xn_addr_ + static_cast<uint64_t>(pg) * pg_b;
+            spt->k_q[pg] = pbase;
+            spt->v_q[pg] = pbase + kq_b;
+            spt->k_s[pg] = pbase + kq_b + vq_b;
+            spt->v_s[pg] = pbase + kq_b + vq_b + ks_b;
+        }
+    }
 
     const uint64_t scatter_stride = align_up_256_u64(static_cast<uint64_t>(kPrefillChunk) * sizeof(TokScatterEntry));
     rb_pf_init_R_      = alloc_->alloc(MemoryPoolKind::ReBar, static_cast<uint64_t>(kPrefillChunk) * D * sizeof(float), GgmlType::F32);
@@ -4440,6 +4625,45 @@ void VkQwen4Model::forward_prefill(
                 static const bool qsa_gqa8 = (env_u32_hex_or_dec("QWEN4_QSA_GQA8", 1u) != 0u);
                 static const bool qsa_fa = (env_u32_hex_or_dec("QWEN4_QSA_FA", 1u) != 0u);
                 const bool use_fa = qsa_fa && (B >= 8u) && (pipes_.qsa_prefill_fa.pipeline != VK_NULL_HANDLE);
+                // Stage this QSA layer's host-RAM K/V pages into the dead 160 MiB [pf_xn_..pf_hc_gate_raw_]
+                // VRAM scratch region via sequential DMA so qsa_prefill_fa reads at full VRAM bandwidth.
+                if (kv_offload_ && (B >= 8u) && rb_pf_stage_pt_.buffer != VK_NULL_HANDLE &&
+                    (pf_hc_down_addr_ - pf_xn_addr_) >= (static_cast<uint64_t>(kKvMaxPages) * 5ull * kMiB)) {
+                    uint32_t qsa_layer_ord = 0u;
+                    for (uint32_t li = 0u; li < l; ++li) {
+                        if (!layers_[li].is_recurrent) ++qsa_layer_ord;
+                    }
+                    const uint32_t active_pages = std::min<uint32_t>(
+                        allocated_kv_pages_, div_ceil(pos0 + B, kKvPageTokens));
+                    const uint64_t pg_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                                          (cfg_.head_dim + cfg_.v_head_dim) +
+                                          static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                                          ((cfg_.head_dim + cfg_.v_head_dim) / kKvQ8Group) * sizeof(uint16_t);
+                    const uint64_t src_off = static_cast<uint64_t>(qsa_layer_ord) * pg_b;
+                    const uint64_t dst_base = (pf_xn_addr_ - pf_slab_.addr) + pf_slab_.buffer_offset;
+                    {
+                        VkMemoryBarrier2 mb{};
+                        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        VkDependencyInfo dep{};
+                        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                        dep.memoryBarrierCount = 1;
+                        dep.pMemoryBarriers = &mb;
+                        vkCmdPipelineBarrier2(cmd_a, &dep);
+                    }
+                    for (uint32_t pg = 0u; pg < active_pages; ++pg) {
+                        VkBufferCopy cp{};
+                        cp.srcOffset = kv_host_page_slabs_[pg].buffer_offset + src_off;
+                        cp.dstOffset = dst_base + static_cast<uint64_t>(pg) * pg_b;
+                        cp.size = pg_b;
+                        vkCmdCopyBuffer(cmd_a, kv_host_page_slabs_[pg].buffer, pf_slab_.buffer, 1, &cp);
+                    }
+                    ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+                    qp.page_table_ptr = rb_pf_stage_pt_.addr;
+                }
                 if (use_fa) {
                     qp.mode = 0u;
                     qp.use_sparse = use_sparse ? 1u : 0u;
@@ -7770,6 +7994,21 @@ void VkQwen4Model::load_state_from_host(const HostCheckpoint& cp) {
         vkCmdCopyBuffer(cmd, hc_host_snap_.buffer, r.src->buffer, 1, &c);
     }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
+    if (kv_offload_) {
+        const uint32_t min_blk = cp.pos >> 2u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+        for (const auto& st : states_) {
+            if (st.rb_kv_hot_desc.addr == 0ull) continue;
+            KvPromotePC pp{};
+            pp.hot_desc_ptr = st.rb_kv_hot_desc.addr;
+            pp.max_blocks   = kv_hot_max_blocks_;
+            pp.min_block    = min_blk;
+            pp.mode         = 1u;
+            vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+            vkCmdDispatch(cmd, 1, 1, 1);
+        }
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(load_state_from_host)");
     ctx_->submit_and_wait(cmd);
 
@@ -7808,6 +8047,21 @@ bool VkQwen4Model::restore_verify_row(uint32_t row_idx, bool restore_mtp) {
         }
     }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
+    if (kv_offload_) {
+        const uint32_t min_blk = (snap_pos_ + row_idx + 1u) >> 2u;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+        for (const auto& st : states_) {
+            if (st.rb_kv_hot_desc.addr == 0ull) continue;
+            KvPromotePC pp{};
+            pp.hot_desc_ptr = st.rb_kv_hot_desc.addr;
+            pp.max_blocks   = kv_hot_max_blocks_;
+            pp.min_block    = min_blk;
+            pp.mode         = 1u;
+            vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+            vkCmdDispatch(cmd, 1, 1, 1);
+        }
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore_verify_row)");
     ctx_->submit_and_wait(cmd);
     pos_ = snap_pos_ + row_idx + 1u;

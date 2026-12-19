@@ -116,7 +116,7 @@ VkExpertCache VkExpertCache::create(
         constexpr uint64_t kWddmHardCap = 6550ull << 20;      // strictly <= 6,550 MiB (< 6.6 GiB)
         const uint64_t kSafetyReserve = (has_mtp_pool ? 1200ull : 850ull) << 20; // stay below ~5.80 GiB Windows physical thrashing cliff + lazy prefill/verify snap
         constexpr uint64_t kForceScratchBytes = 48ull << 20;  // 4 x 12 MiB quad-buffered scratch ring
-        const uint64_t kDefaultTargetCacheRaw = (has_mtp_pool ? 3495ull : 3750ull) << 20;
+        const uint64_t kDefaultTargetCacheRaw = (has_mtp_pool ? 3495ull : 3600ull) << 20;
         const uint64_t kDefaultTargetCache = (kDefaultTargetCacheRaw > extra_vram_reserve_bytes)
                                                  ? (kDefaultTargetCacheRaw - extra_vram_reserve_bytes)
                                                  : 0ull;

@@ -86,6 +86,15 @@ public:
         ggml_type type = GgmlType::F32,
         const uint32_t ne[4] = nullptr);
 
+    // Allocate an exact-sized pinned HOST_CACHED|HOST_COHERENT slab with BDA for offloaded KV pages.
+    GpuTensor alloc_dedicated_host_slab(
+        uint64_t bytes,
+        ggml_type type = GgmlType::F32,
+        const uint32_t ne[4] = nullptr);
+
+    void begin_upload_batch();
+    void end_upload_batch();
+
     void upload_to_device(const GpuTensor& dst, const void* src_data, uint64_t bytes);
 
     GpuTensor upload_tensor(const TensorView& tv, MemoryPoolKind pool = MemoryPoolKind::DeviceLocal);
@@ -123,6 +132,12 @@ private:
         bool map_host);
 
     void cleanup();
+    void flush_upload_batch();
+
+    struct PendingCopy {
+        VkBuffer dst_buffer = VK_NULL_HANDLE;
+        VkBufferCopy region{};
+    };
 
     VkContext& ctx_;
     VkPhysicalDeviceMemoryProperties mem_props_{};
@@ -144,6 +159,8 @@ private:
     void* staging_mapped_ = nullptr;
     uint64_t ring_head_ = 0;
     uint64_t staging_upload_chunks_ = 0;
+    bool upload_batch_active_ = false;
+    std::vector<PendingCopy> pending_copies_;
     VkCommandBuffer upload_cmd_ = VK_NULL_HANDLE;
 };
 

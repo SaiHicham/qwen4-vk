@@ -1,0 +1,177 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// VRAM hot-block cache manager for host-RAM offloaded QSA K/V pages.
+// Block geometry (4 tokens x 2 KV heads):
+//   k_q: 4 * 2 * 256 B = 2048 B (128 uvec4)
+//   v_q: 4 * 2 * 256 B = 2048 B (128 uvec4)
+//   k_s: 4 * 2 *  64 B =  512 B ( 32 uvec4)
+//   v_s: 4 * 2 *  64 B =  512 B ( 32 uvec4)
+// Total = 5120 B (5.0 KiB) per 4-token block.
+// Hot cache holds kKvHotBlocks = 2048 blocks per QSA layer (10.0 MiB/layer).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32RWRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16RWRef {
+    uint16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Uvec4Ref {
+    uvec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer Uvec4OutRef {
+    uvec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
+    uint64_t k_q[32];
+    uint64_t v_q[32];
+    uint64_t k_s[32];
+    uint64_t v_s[32];
+    uint64_t idx_p[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvHotDescRef {
+    uint64_t hot_k_q;
+    uint64_t hot_v_q;
+    uint64_t hot_k_s;
+    uint64_t hot_v_s;
+    uint64_t block_slot_ptr;    // uint16_t[max_blocks], 0xFFFF = not cached
+    uint64_t slot_block_ptr;    // uint32_t[2048], 0xFFFFFFFF = free
+    uint64_t slot_last_gen_ptr; // uint32_t[2048]
+    uint64_t meta_ptr;          // uint32_t[4]: [0]=cursor, [1]=gen, [2]=hits, [3]=misses
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t page_table_ptr;
+    uint64_t hot_desc_ptr;
+    uint64_t sel_blocks_ptr;
+    uint     n_sel;      // number of selected blocks (<= 512)
+    uint     max_blocks; // block_slot capacity (<= 32768)
+    uint     min_block;  // mode=1 invalidate: drop slots with block_id >= min_block
+    uint     mode;       // 0 = promote top-N blocks (eviction-safe 2-phase); 1 = invalidate >= min_block
+} pc;
+
+const uint HOT_BLOCKS = 2048u;
+const uint HOT_MASK   = 2047u;
+
+shared uint s_miss_cnt;
+shared uint s_hit_cnt;
+shared uint s_miss_blocks[512];
+shared uint s_miss_slots[512];
+
+void copy_uvec4_span(uint64_t src_addr, uint64_t dst_addr, uint n_uvec4, uint tid) {
+    Uvec4Ref s = Uvec4Ref(src_addr);
+    Uvec4OutRef d = Uvec4OutRef(dst_addr);
+    for (uint i = tid; i < n_uvec4; i += 128u) {
+        d.v[i] = s.v[i];
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    KvHotDescRef hd = KvHotDescRef(pc.hot_desc_ptr);
+    U16RWRef block_slot = U16RWRef(hd.block_slot_ptr);
+    U32RWRef slot_block = U32RWRef(hd.slot_block_ptr);
+    U32RWRef slot_gen   = U32RWRef(hd.slot_last_gen_ptr);
+    U32RWRef meta       = U32RWRef(hd.meta_ptr);
+
+    if (pc.mode == 1u) {
+        // Invalidate all resident hot blocks with logical block_id >= pc.min_block
+        // (used on PrefixCache restore and verify rollback so partial tail blocks never go stale).
+        for (uint s = tid; s < HOT_BLOCKS; s += 128u) {
+            uint b = slot_block.v[s];
+            if (b != 0xFFFFFFFFu && b >= pc.min_block) {
+                if (b < pc.max_blocks) {
+                    block_slot.v[b] = uint16_t(0xFFFFu);
+                }
+                slot_block.v[s] = 0xFFFFFFFFu;
+                slot_gen.v[s] = 0u;
+            }
+        }
+        return;
+    }
+
+    // mode == 0u: Two-phase eviction-safe promotion of sel_blocks[0..n_sel-1].
+    if (tid == 0u) {
+        s_miss_cnt = 0u;
+        s_hit_cnt = 0u;
+    }
+    barrier();
+
+    uint cur_gen = meta.v[1] + 1u;
+    if (cur_gen == 0u) cur_gen = 1u; // avoid 0 sentinel
+
+    uint n_sel = min(pc.n_sel, 512u);
+    U32Ref sel = U32Ref(pc.sel_blocks_ptr);
+
+    // Phase 1: Pin every currently-resident hit with cur_gen BEFORE any eviction runs.
+    for (uint i = tid; i < n_sel; i += 128u) {
+        uint b = sel.v[i];
+        if (b >= pc.max_blocks) continue;
+        uint s = uint(block_slot.v[b]);
+        if (s != 0xFFFFu) {
+            slot_gen.v[s] = cur_gen;
+            atomicAdd(s_hit_cnt, 1u);
+        } else {
+            uint m = atomicAdd(s_miss_cnt, 1u);
+            s_miss_blocks[m] = b;
+        }
+    }
+    barrier();
+
+    uint n_miss = s_miss_cnt;
+
+    // Phase 2: Thread 0 assigns victims strictly from slots with slot_gen != cur_gen.
+    // Because HOT_BLOCKS = 2048 >= 4 * 512, at least 1536 slots are always eligible.
+    if (tid == 0u) {
+        uint cursor = meta.v[0] & HOT_MASK;
+        for (uint k = 0u; k < n_miss; ++k) {
+            uint b = s_miss_blocks[k];
+            while (slot_gen.v[cursor] == cur_gen) {
+                cursor = (cursor + 1u) & HOT_MASK;
+            }
+            uint victim = cursor;
+            cursor = (cursor + 1u) & HOT_MASK;
+
+            uint old_b = slot_block.v[victim];
+            if (old_b != 0xFFFFFFFFu && old_b < pc.max_blocks) {
+                block_slot.v[old_b] = uint16_t(0xFFFFu);
+            }
+            slot_block.v[victim] = b;
+            block_slot.v[b] = uint16_t(victim);
+            slot_gen.v[victim] = cur_gen;
+            s_miss_slots[k] = victim;
+        }
+        meta.v[0] = cursor;
+        meta.v[1] = cur_gen;
+        meta.v[2] = meta.v[2] + s_hit_cnt;
+        meta.v[3] = meta.v[3] + n_miss;
+    }
+    barrier();
+
+    // Phase 3: Cooperatively copy missed 4-token blocks from pinned host RAM to VRAM hot cache.
+    KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+    for (uint k = 0u; k < n_miss; ++k) {
+        uint b = s_miss_blocks[k];
+        uint s = s_miss_slots[k];
+        uint pg = b >> 10u;       // 1024 blocks per 4096-token page
+        uint bi = b & 1023u;
+        uint64_t src_q_off = uint64_t(bi) * 2048ul; // 4 * 2 * 256 B
+        uint64_t src_s_off = uint64_t(bi) * 512ul;  // 4 * 2 *  64 B
+        uint64_t dst_q_off = uint64_t(s) * 2048ul;
+        uint64_t dst_s_off = uint64_t(s) * 512ul;
+
+        copy_uvec4_span(pt.k_q[pg] + src_q_off, hd.hot_k_q + dst_q_off, 128u, tid);
+        copy_uvec4_span(pt.v_q[pg] + src_q_off, hd.hot_v_q + dst_q_off, 128u, tid);
+        copy_uvec4_span(pt.k_s[pg] + src_s_off, hd.hot_k_s + dst_s_off,  32u, tid);
+        copy_uvec4_span(pt.v_s[pg] + src_s_off, hd.hot_v_s + dst_s_off,  32u, tid);
+    }
+}

@@ -107,6 +107,9 @@ void VkAllocator::cleanup() {
 
     vkDeviceWaitIdle(dev);
 
+    pending_copies_.clear();
+    upload_batch_active_ = false;
+
     if (upload_cmd_ != VK_NULL_HANDLE) {
         ctx_.free_cmd_buffer(upload_cmd_);
         upload_cmd_ = VK_NULL_HANDLE;
@@ -360,6 +363,92 @@ GpuTensor VkAllocator::alloc_dedicated_slab(
     return t;
 }
 
+GpuTensor VkAllocator::alloc_dedicated_host_slab(
+    uint64_t bytes,
+    ggml_type type,
+    const uint32_t ne[4]) {
+    if (bytes == 0 || bytes > kMaxSlabBytes) {
+        throw std::runtime_error("alloc_dedicated_host_slab: size out of range: " + std::to_string(bytes));
+    }
+    const uint64_t aligned = align_up(std::max<uint64_t>(bytes, kSubAllocAlignment), 65536ull);
+    host_cached_slabs_.push_back(create_slab(aligned, kSlabBufferUsage, host_cached_mem_info_, true, true));
+    Slab& s = host_cached_slabs_.back();
+    s.cursor = s.capacity;
+
+    GpuTensor t;
+    t.addr = s.base_addr;
+    t.bytes = bytes;
+    t.type = type;
+    if (ne != nullptr) {
+        for (int i = 0; i < 4; ++i) t.ne[i] = ne[i];
+    } else {
+        t.ne[0] = static_cast<uint32_t>(std::min<uint64_t>(bytes, UINT32_MAX));
+        t.ne[1] = 1;
+        t.ne[2] = 1;
+        t.ne[3] = 1;
+    }
+    t.pool = MemoryPoolKind::HostCached;
+    t.buffer = s.buffer;
+    t.buffer_offset = 0;
+    t.mapped = s.mapped;
+    return t;
+}
+
+void VkAllocator::begin_upload_batch() {
+    if (!pending_copies_.empty()) {
+        flush_upload_batch();
+    }
+    ring_head_ = 0;
+    upload_batch_active_ = true;
+}
+
+void VkAllocator::end_upload_batch() {
+    if (!pending_copies_.empty()) {
+        flush_upload_batch();
+    }
+    upload_batch_active_ = false;
+}
+
+void VkAllocator::flush_upload_batch() {
+    if (pending_copies_.empty()) {
+        ring_head_ = 0;
+        return;
+    }
+
+    vk_check(vkResetCommandBuffer(upload_cmd_, 0), "vkResetCommandBuffer(upload)");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(upload_cmd_, &cbbi), "vkBeginCommandBuffer(upload)");
+
+    // Group copy regions by distinct destination buffer so each slab gets a single vkCmdCopyBuffer.
+    std::vector<VkBuffer> unique_bufs;
+    unique_bufs.reserve(16);
+    for (const auto& pc : pending_copies_) {
+        if (std::find(unique_bufs.begin(), unique_bufs.end(), pc.dst_buffer) == unique_bufs.end()) {
+            unique_bufs.push_back(pc.dst_buffer);
+        }
+    }
+    std::vector<VkBufferCopy> group;
+    group.reserve(pending_copies_.size());
+    for (VkBuffer buf : unique_bufs) {
+        group.clear();
+        for (const auto& pc : pending_copies_) {
+            if (pc.dst_buffer == buf) {
+                group.push_back(pc.region);
+            }
+        }
+        vkCmdCopyBuffer(upload_cmd_, staging_buf_, buf, static_cast<uint32_t>(group.size()), group.data());
+    }
+
+    ctx_.cmd_barrier_transfer_to_compute(upload_cmd_);
+    vk_check(vkEndCommandBuffer(upload_cmd_), "vkEndCommandBuffer(upload)");
+
+    ctx_.submit_and_wait(upload_cmd_);
+    pending_copies_.clear();
+    ring_head_ = 0;
+}
+
 void VkAllocator::upload_to_device(const GpuTensor& dst, const void* src_data, uint64_t bytes) {
     if (bytes == 0) return;
     if (src_data == nullptr) {
@@ -379,11 +468,12 @@ void VkAllocator::upload_to_device(const GpuTensor& dst, const void* src_data, u
 
     const uint8_t* src_bytes = static_cast<const uint8_t*>(src_data);
     uint64_t copied = 0;
+    const bool auto_flush = !upload_batch_active_;
 
     while (copied < bytes) {
-        uint64_t tail_avail = staging_ring_bytes_ - ring_head_;
+        uint64_t tail_avail = (ring_head_ < staging_ring_bytes_) ? (staging_ring_bytes_ - ring_head_) : 0ull;
         if (tail_avail < kSubAllocAlignment) {
-            ring_head_ = 0;
+            flush_upload_batch();
             tail_avail = staging_ring_bytes_;
         }
 
@@ -391,26 +481,23 @@ void VkAllocator::upload_to_device(const GpuTensor& dst, const void* src_data, u
         const uint64_t ring_off = ring_head_;
         std::memcpy(static_cast<uint8_t*>(staging_mapped_) + ring_off, src_bytes + copied, static_cast<size_t>(chunk));
 
-        vk_check(vkResetCommandBuffer(upload_cmd_, 0), "vkResetCommandBuffer(upload)");
-        VkCommandBufferBeginInfo cbbi{};
-        cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vk_check(vkBeginCommandBuffer(upload_cmd_, &cbbi), "vkBeginCommandBuffer(upload)");
-
         VkBufferCopy region{};
         region.srcOffset = ring_off;
         region.dstOffset = dst.buffer_offset + copied;
         region.size = chunk;
-        vkCmdCopyBuffer(upload_cmd_, staging_buf_, dst.buffer, 1, &region);
+        pending_copies_.push_back(PendingCopy{dst.buffer, region});
 
-        ctx_.cmd_barrier_transfer_to_compute(upload_cmd_);
-        vk_check(vkEndCommandBuffer(upload_cmd_), "vkEndCommandBuffer(upload)");
-
-        ctx_.submit_and_wait(upload_cmd_);
-
-        ring_head_ = (ring_off + align_up(chunk, kSubAllocAlignment)) % staging_ring_bytes_;
+        ring_head_ += align_up(chunk, kSubAllocAlignment);
         copied += chunk;
         ++staging_upload_chunks_;
+
+        if (ring_head_ >= staging_ring_bytes_) {
+            flush_upload_batch();
+        }
+    }
+
+    if (auto_flush && !pending_copies_.empty()) {
+        flush_upload_batch();
     }
 }
 

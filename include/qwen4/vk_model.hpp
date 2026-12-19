@@ -66,11 +66,24 @@ struct alignas(8) KvPageTable {
 };
 static_assert(sizeof(KvPageTable) == 1280, "KvPageTable size must match GLSL KvPageTableRef");
 
+struct alignas(8) KvHotDesc {
+    uint64_t hot_k_q = 0;
+    uint64_t hot_v_q = 0;
+    uint64_t hot_k_s = 0;
+    uint64_t hot_v_s = 0;
+    uint64_t block_slot_ptr = 0;    // uint16_t[max_blocks], 0xFFFF = not cached
+    uint64_t slot_block_ptr = 0;    // uint32_t[kKvHotBlocks], 0xFFFFFFFF = free
+    uint64_t slot_last_gen_ptr = 0; // uint32_t[kKvHotBlocks]
+    uint64_t meta_ptr = 0;          // uint32_t[4]: [0]=cursor, [1]=gen, [2]=hits, [3]=misses
+};
+static_assert(sizeof(KvHotDesc) == 64, "KvHotDesc size must match GLSL KvHotDescRef");
+
 class VkQwen4Model {
 public:
     static constexpr uint32_t kKvPageTokens = 4096u;
     static constexpr uint32_t kKvMaxPages = 32u;
     static constexpr uint32_t kKvQ8Group = 8u;
+    static constexpr uint32_t kKvHotBlocks = 2048u;
     static constexpr uint32_t kMaxSparseBlocks = 512u;
     static constexpr uint32_t kPrefillChunk = 2048u;
     static constexpr uint32_t kMaxPrefillMicroBatches = 48u;
@@ -211,6 +224,9 @@ public:
     uint64_t kv_page_bytes() const { return kv_page_bytes_; }
     uint32_t max_kv_pages() const { return max_kv_pages_; }
     uint64_t kv_reserve_bytes() const { return kv_reserve_bytes_; }
+    bool kv_offload_enabled() const { return kv_offload_; }
+    void kv_hot_stats(uint64_t& hits, uint64_t& misses) const;
+    void reset_kv_hot_stats();
     void save_state_to_host(HostCheckpoint& out);
     void load_state_from_host(const HostCheckpoint& cp);
 
@@ -281,6 +297,12 @@ private:
         GpuTensor rb_kv_page_table; // [1] KvPageTable (ReBAR)
         GpuTensor qsa_idx_tail;      // [3, 128] F32 (DeviceLocal)
         GpuTensor qsa_idx_dead;      // [128] F32 (DeviceLocal)
+        GpuTensor kv_hot_slab;       // [2048 blocks * 5 KiB] (DeviceLocal, when kv_offload_)
+        GpuTensor kv_block_slot;     // [max_blocks] uint16_t (DeviceLocal)
+        GpuTensor kv_slot_block;     // [2048] uint32_t (DeviceLocal)
+        GpuTensor kv_slot_last_gen;  // [2048] uint32_t (DeviceLocal)
+        GpuTensor rb_kv_hot_meta;    // [4] uint32_t (ReBAR: cursor, gen, hits, misses)
+        GpuTensor rb_kv_hot_desc;    // [1] KvHotDesc (ReBAR)
         uint64_t  snap_S_off = 0;
         uint64_t  snap_conv_off = 0;
         uint64_t  snap_idx_tail_off = 0;
@@ -372,6 +394,7 @@ private:
         ComputePipeline gdn_step;
         ComputePipeline qsa_decode;
         ComputePipeline qsa_index;
+        ComputePipeline kv_promote;
 
         ComputePipeline f32_to_f16;
         ComputePipeline dequant_dense_f16;
@@ -556,7 +579,11 @@ private:
 
     uint32_t allocated_kv_pages_ = 0;
     uint32_t max_kv_pages_ = 0;
+    bool kv_offload_ = false;
+    uint32_t kv_hot_max_blocks_ = 0;
     std::vector<GpuTensor> kv_page_slabs_;
+    std::vector<GpuTensor> kv_host_page_slabs_;
+    GpuTensor rb_pf_stage_pt_; // [1] KvPageTable pointing at pf_xn_ 160 MiB staging region
 
     // MoE + shared expert scratch
     GpuTensor d_router_logits_;

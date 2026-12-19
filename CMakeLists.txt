@@ -72,8 +72,11 @@ endif()
 
 set(QWEN4_SHADER_NAMES
     f32_gemv.comp
+    f32_gemv_pack2.comp
     bf16_gemv.comp
+    bf16_gemv_pack4.comp
     q8_0_gemv.comp
+    q8_0_gate_up_silu.comp
     q4_k_gemv.comp
     q5_k_gemv.comp
     q6_k_gemv.comp
@@ -84,22 +87,34 @@ set(QWEN4_SHADER_NAMES
     iq2_s_moe.comp
     iq3_xxs_moe.comp
     iq3_s_moe.comp
+    q4_k_moe.comp
     rms_norm.comp
     hc_mix_gate.comp
+    hc_prefill_ops.comp
     hc_write.comp
+    hc_write_rms_norm.comp
+    hc_down_silu.comp
+    hc_up_mix.comp
     ple_layer1.comp
     silu_mul.comp
     softmax_topk8.comp
+    argmax_f32.comp
+    emb_lookup_bf16.comp
     gdn_step.comp
     qsa_decode.comp
     qsa_index.comp
+    kv_promote.comp
     f32_to_f16.comp
     dequant_dense_f16.comp
     dequant_iq_f16.comp
     coop_gemm.comp
+    coop_gemm_dense.comp
     moe_batch_ops.comp
+    verify_moe_group.comp
     gdn_prefill.comp
     qsa_prefill.comp
+    qsa_prefill_fa.comp
+    emb_bcast.comp
 )
 
 set(QWEN4_SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
@@ -118,6 +133,87 @@ foreach(SHADER_NAME IN LISTS QWEN4_SHADER_NAMES)
     )
     list(APPEND QWEN4_SPV_FILES "${SHADER_DST}")
 endforeach()
+
+set(COOP_GEMM_DENSE_BM64_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/coop_gemm_dense.comp")
+foreach(DVARIANT IN ITEMS
+    "bm64:-DCOOP_BM64"
+    "bm128:-DCOOP_BM128"
+    "bm128_bn128:-DCOOP_BM128_BN128"
+    "bm64_bn128:-DCOOP_BM64_BN128"
+)
+    string(REPLACE ":" ";" DVPAIR "${DVARIANT}")
+    list(GET DVPAIR 0 DVNAME)
+    list(GET DVPAIR 1 DVFLAGS_STR)
+    string(REPLACE ";" ";" DVFLAGS "${DVFLAGS_STR}")
+    set(DV_DST "${QWEN4_SHADER_OUTPUT_DIR}/coop_gemm_dense_${DVNAME}.spv")
+    add_custom_command(
+        OUTPUT "${DV_DST}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QWEN4_SHADER_OUTPUT_DIR}"
+        COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O ${DVFLAGS} "${COOP_GEMM_DENSE_BM64_SRC}" -o "${DV_DST}"
+        DEPENDS "${COOP_GEMM_DENSE_BM64_SRC}"
+        COMMENT "Compiling SPIR-V shader coop_gemm_dense_${DVNAME}.comp"
+        VERBATIM
+    )
+    list(APPEND QWEN4_SPV_FILES "${DV_DST}")
+endforeach()
+
+set(COOP_GEMM_IQ_VARIANTS
+    "iq3_s:IQ_QTYPE_IQ3_S:"
+    "iq3_xxs:IQ_QTYPE_IQ3_XXS:"
+    "iq2_xxs:IQ_QTYPE_IQ2_XXS:"
+    "iq2_xs:IQ_QTYPE_IQ2_XS:"
+    "iq2_s:IQ_QTYPE_IQ2_S:-DNO_LDS_LUT"
+    "iq1_m:IQ_QTYPE_IQ1_M:-DNO_LDS_LUT"
+)
+foreach(VARIANT IN LISTS COOP_GEMM_IQ_VARIANTS)
+    string(REPLACE ":" ";" VPAIR "${VARIANT}")
+    list(GET VPAIR 0 VNAME)
+    list(GET VPAIR 1 VDEF)
+    list(GET VPAIR 2 VEXTRA)
+    set(SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/coop_gemm_iq.comp")
+    set(SHADER_DST "${QWEN4_SHADER_OUTPUT_DIR}/coop_gemm_${VNAME}.spv")
+    add_custom_command(
+        OUTPUT "${SHADER_DST}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QWEN4_SHADER_OUTPUT_DIR}"
+        COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "-D${VDEF}" ${VEXTRA} "${SHADER_SRC}" -o "${SHADER_DST}"
+        DEPENDS "${SHADER_SRC}"
+        COMMENT "Compiling SPIR-V shader coop_gemm_${VNAME}.comp"
+        VERBATIM
+    )
+    list(APPEND QWEN4_SPV_FILES "${SHADER_DST}")
+    set(SHADER_DST_64 "${QWEN4_SHADER_OUTPUT_DIR}/coop_gemm_${VNAME}_bm64.spv")
+    add_custom_command(
+        OUTPUT "${SHADER_DST_64}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QWEN4_SHADER_OUTPUT_DIR}"
+        COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "-D${VDEF}" ${VEXTRA} -DCOOP_BM64 "${SHADER_SRC}" -o "${SHADER_DST_64}"
+        DEPENDS "${SHADER_SRC}"
+        COMMENT "Compiling SPIR-V shader coop_gemm_${VNAME}_bm64.comp"
+        VERBATIM
+    )
+    list(APPEND QWEN4_SPV_FILES "${SHADER_DST_64}")
+    set(SHADER_DST_128 "${QWEN4_SHADER_OUTPUT_DIR}/coop_gemm_${VNAME}_bm128.spv")
+    add_custom_command(
+        OUTPUT "${SHADER_DST_128}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QWEN4_SHADER_OUTPUT_DIR}"
+        COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "-D${VDEF}" ${VEXTRA} -DCOOP_BM128 "${SHADER_SRC}" -o "${SHADER_DST_128}"
+        DEPENDS "${SHADER_SRC}"
+        COMMENT "Compiling SPIR-V shader coop_gemm_${VNAME}_bm128.comp"
+        VERBATIM
+    )
+    list(APPEND QWEN4_SPV_FILES "${SHADER_DST_128}")
+endforeach()
+
+add_custom_command(
+    OUTPUT "${QWEN4_SHADER_OUTPUT_DIR}/gdn_prefill_zbar_c4.spv"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${QWEN4_SHADER_OUTPUT_DIR}"
+    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O -DGDN_COLS_PER_SG_4 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gdn_prefill_zbar.comp" -o "${QWEN4_SHADER_OUTPUT_DIR}/gdn_prefill_zbar_c4.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gdn_prefill_zbar.comp"
+    COMMENT "Compiling SPIR-V shader gdn_prefill_zbar_c4.comp"
+    VERBATIM
+)
+list(APPEND QWEN4_SPV_FILES
+    "${QWEN4_SHADER_OUTPUT_DIR}/gdn_prefill_zbar_c4.spv"
+)
 
 add_custom_target(qwen4_shaders ALL DEPENDS ${QWEN4_SPV_FILES})
 
