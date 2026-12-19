@@ -133,39 +133,268 @@ int32_t sample_token(const std::vector<float>& logits, const SampleParams& sp, s
     return cand[n - 1].second;
 }
 
+int32_t verify_sample_token(const std::vector<float>& logits, const SampleParams& sp,
+                            std::mt19937_64& rng, int32_t draft_id, bool* accepted_out) {
+    if (sp.temperature <= 0.0f) {
+        const int32_t best = argmax_f32(logits);
+        if (accepted_out) *accepted_out = (best == draft_id);
+        return best;
+    }
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) {
+        if (std::isfinite(logits[i])) cand.emplace_back(logits[i] / sp.temperature, static_cast<int32_t>(i));
+    }
+    if (cand.empty()) {
+        if (accepted_out) *accepted_out = false;
+        return -1;
+    }
+    const size_t keep = (sp.top_k > 0) ? std::min<size_t>(static_cast<size_t>(sp.top_k), cand.size()) : cand.size();
+    std::partial_sort(cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(keep), cand.end(),
+                      [](const auto& a, const auto& b) {
+                          if (a.first != b.first) return a.first > b.first;
+                          return a.second < b.second;
+                      });
+    cand.resize(keep);
+
+    const float mx = cand.front().first;
+    double sum = 0.0;
+    std::vector<double> probs(cand.size());
+    for (size_t i = 0; i < cand.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(cand[i].first - mx));
+        sum += probs[i];
+    }
+    for (auto& p : probs) p /= sum;
+
+    size_t n = probs.size();
+    if (sp.top_p < 1.0f) {
+        double acc = 0.0;
+        n = 0;
+        while (n < probs.size() && acc < static_cast<double>(sp.top_p)) { acc += probs[n]; ++n; }
+        n = std::max<size_t>(1, n);
+        double s2 = 0.0;
+        for (size_t i = 0; i < n; ++i) s2 += probs[i];
+        for (size_t i = 0; i < n; ++i) probs[i] /= s2;
+    }
+
+    size_t draft_idx = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (cand[i].second == draft_id) { draft_idx = i; break; }
+    }
+    const double p_draft = (draft_idx < n) ? probs[draft_idx] : 0.0;
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    if (draft_idx < n && dist(rng) <= p_draft) {
+        if (accepted_out) *accepted_out = true;
+        return draft_id;
+    }
+    if (accepted_out) *accepted_out = false;
+    // Sample from residual (p_target - 1_{draft})_+
+    if (draft_idx < n) probs[draft_idx] = 0.0;
+    double rem_sum = 0.0;
+    for (size_t i = 0; i < n; ++i) rem_sum += probs[i];
+    if (rem_sum <= 0.0) return cand[0].second;
+    const double u = dist(rng) * rem_sum;
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        acc += probs[i];
+        if (u <= acc) return cand[i].second;
+    }
+    return cand[n - 1].second;
+}
+
+std::vector<int32_t> load_draft_vocab_bin(const std::string& path, bool quiet_if_missing) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        if (quiet_if_missing) return {};
+        throw std::runtime_error("failed to open draft vocab: " + path);
+    }
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0 || (sz % static_cast<std::streamsize>(sizeof(int32_t))) != 0) {
+        throw std::runtime_error("invalid draft vocab file size: " + path);
+    }
+    f.seekg(0, std::ios::beg);
+    std::vector<int32_t> ids(static_cast<size_t>(sz) / sizeof(int32_t));
+    if (!f.read(reinterpret_cast<char*>(ids.data()), sz)) {
+        throw std::runtime_error("failed reading draft vocab: " + path);
+    }
+    return ids;
+}
+
 // ---------------------------------------------------------------------------
-// chat template (mirrors tokenizer.chat_template for text-only turns)
+// chat template (mirrors GGUF tokenizer.chat_template with anti-injection)
 // ---------------------------------------------------------------------------
+
+struct ChatToolCall {
+    std::string id;
+    std::string name;
+    json arguments = json::object(); // parsed object
+};
 
 struct ChatMsg {
     std::string role;
     std::string content;
+    std::string reasoning;
+    std::string tool_call_id;
+    std::string name;
+    std::vector<ChatToolCall> tool_calls;
 };
 
-// effort: "off" | "low" | "high" | "xhigh"
-std::string render_chat(const std::vector<ChatMsg>& msgs, const std::string& effort, bool add_gen) {
-    std::string out;
-    out += "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n";
-    for (const auto& m : msgs) {
-        if (m.role == "assistant") {
-            out += "<|im_start|>assistant\n";
-            if (effort == "off") out += " thinking</think>";
-            else out += " thinking";
-            out += m.content + "<|im_end|>\n";
-        } else if (m.role == "tool") {
-            out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
-        } else if (m.role == "system" || m.role == "developer") {
-            out += "<|im_start|>system\n" + m.content + "<|im_end|>\n";
+struct ToolDef {
+    std::string name;
+    json spec;       // normalized {"type":"function","function":{...}}
+    json properties; // parameters.properties object (may be null)
+};
+
+// Reorder consecutive role=="tool" runs to match preceding assistant tool_calls[].id
+// when every explicit tool_call_id resolves (matches GGUF tokenizer.chat_template).
+std::vector<ChatMsg> reorder_tool_messages(const std::vector<ChatMsg>& in) {
+    std::vector<ChatMsg> out;
+    out.reserve(in.size());
+    std::vector<std::string> call_ids;
+    std::vector<std::pair<int, size_t>> pending; // (position, index in `in`)
+    bool unresolved = false;
+    auto flush_pending = [&]() {
+        if (pending.empty()) return;
+        if (!unresolved) {
+            std::stable_sort(pending.begin(), pending.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        for (const auto& p : pending) out.push_back(in[p.second]);
+        pending.clear();
+        unresolved = false;
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        const auto& m = in[i];
+        if (m.role != "tool") {
+            flush_pending();
+            if (m.role == "assistant") {
+                call_ids.clear();
+                for (const auto& tc : m.tool_calls) {
+                    if (!tc.id.empty()) call_ids.push_back(tc.id);
+                }
+            }
+            out.push_back(m);
         } else {
-            out += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
+            int pos = -1;
+            if (!m.tool_call_id.empty()) {
+                for (size_t k = 0; k < call_ids.size(); ++k) {
+                    if (call_ids[k] == m.tool_call_id) { pos = static_cast<int>(k); break; }
+                }
+            }
+            if (pos < 0) unresolved = true;
+            pending.emplace_back(pos, i);
+        }
+    }
+    flush_pending();
+    return out;
+}
+
+std::string trim_copy(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string render_tools_block(const std::vector<ToolDef>& tools, const std::string& forced_fn, bool required) {
+    std::string out = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                      "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const auto& t : tools) {
+        out += t.spec.dump() + "\n";
+    }
+    out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+           "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    if (!forced_fn.empty()) {
+        out += "\n\nYou must call the function `" + forced_fn + "`.";
+    } else if (required) {
+        out += "\n\nYou must call at least one function from <tools>.";
+    }
+    return out;
+}
+
+// Encode chat using template framing (parse_special=true) and data text (parse_special=false)
+// so message content / tool results / parameter values can never inject control tokens.
+std::vector<int32_t> encode_chat_prompt(const Tokenizer& tok,
+                                        const std::vector<ChatMsg>& raw_msgs,
+                                        const std::vector<ToolDef>& tools,
+                                        const std::string& forced_fn,
+                                        bool required,
+                                        const std::string& effort,
+                                        bool add_gen) {
+    std::vector<int32_t> ids;
+    auto add_ctrl = [&](const std::string& s) {
+        if (s.empty()) return;
+        const auto v = tok.encode(s, true);
+        ids.insert(ids.end(), v.begin(), v.end());
+    };
+    auto add_text = [&](const std::string& s) {
+        if (s.empty()) return;
+        const auto v = tok.encode(s, false);
+        ids.insert(ids.end(), v.begin(), v.end());
+    };
+
+    const auto msgs = reorder_tool_messages(raw_msgs);
+
+    // Header system turn (mirrors GGUF tokenizer.chat_template lines 126-131)
+    add_ctrl("<|im_start|>system\n");
+    add_text("Reasoning effort is set to " + effort + ".");
+    if (!tools.empty()) {
+        add_text("\n\n");
+        add_text(render_tools_block(tools, forced_fn, required));
+    }
+    add_ctrl("<|im_end|>\n");
+
+    for (const auto& m : msgs) {
+        const std::string role = (m.role == "developer") ? "system" : m.role;
+        if (role == "system" || role == "user") {
+            add_ctrl("<|im_start|>");
+            add_text(role + "\n" + m.content);
+            add_ctrl("<|im_end|>\n");
+        } else if (role == "assistant") {
+            add_ctrl("<|im_start|>assistant\n<think>");
+            const std::string r_trim = trim_copy(m.reasoning);
+            const std::string c_trim = trim_copy(m.content);
+            if (effort == "off" && r_trim.empty()) {
+                add_ctrl("</think>");
+            } else {
+                add_text(r_trim);
+                add_ctrl("</think>");
+            }
+            add_text(c_trim);
+            for (const auto& tc : m.tool_calls) {
+                add_ctrl("<tool_call>");
+                add_text("\n<function=" + tc.name + ">\n");
+                if (tc.arguments.is_object()) {
+                    for (auto it = tc.arguments.begin(); it != tc.arguments.end(); ++it) {
+                        add_text("<parameter=" + it.key() + ">\n");
+                        if (it.value().is_string()) {
+                            add_text(it.value().get<std::string>());
+                        } else {
+                            add_text(it.value().dump());
+                        }
+                        add_text("\n</parameter>\n");
+                    }
+                }
+                add_text("</function>\n");
+                add_ctrl("</tool_call>");
+            }
+            add_ctrl("<|im_end|>\n");
+        } else if (role == "tool") {
+            add_ctrl("<|im_start|>tool\n");
+            add_text(m.content + "\n");
+            add_ctrl("<|im_end|>\n");
+        } else {
+            add_ctrl("<|im_start|>");
+            add_text("user\n" + m.content);
+            add_ctrl("<|im_end|>\n");
         }
     }
     if (add_gen) {
-        out += "<|im_start|>assistant\n";
-        out += " thinking";
-        if (effort == "off") out += "</think>";
+        add_ctrl("<|im_start|>assistant\n<think>");
+        if (effort == "off") add_ctrl("</think>");
     }
-    return out;
+    return ids;
 }
 
 std::string effort_from_request(const json& req, const std::string& server_default) {
@@ -182,42 +411,280 @@ std::string effort_from_request(const json& req, const std::string& server_defau
     return norm(v.get<std::string>());
 }
 
+std::vector<ToolDef> parse_tools_req(const json& req, bool& disable_tools, bool& required_tools, std::string& forced_fn) {
+    disable_tools = false;
+    required_tools = false;
+    forced_fn.clear();
+    std::vector<ToolDef> tools;
+    if (req.contains("tool_choice")) {
+        const auto& tc = req["tool_choice"];
+        if (tc.is_string()) {
+            const std::string s = tc.get<std::string>();
+            if (s == "none") disable_tools = true;
+            else if (s == "required") required_tools = true;
+        } else if (tc.is_object()) {
+            if (tc.contains("function") && tc["function"].is_object()) {
+                forced_fn = tc["function"].value("name", "");
+                if (!forced_fn.empty()) required_tools = true;
+            }
+        }
+    }
+    if (disable_tools || !req.contains("tools") || !req["tools"].is_array()) {
+        return tools;
+    }
+    for (const auto& item : req["tools"]) {
+        if (!item.is_object()) continue;
+        json spec;
+        if (item.value("type", "") == "function" && item.contains("function") && item["function"].is_object()) {
+            spec = item;
+        } else if (item.contains("function") && item["function"].is_object()) {
+            spec = json{{"type", "function"}, {"function", item["function"]}};
+        } else {
+            spec = json{{"type", "function"}, {"function", item}};
+        }
+        const auto& fn = spec["function"];
+        if (!fn.is_object()) continue;
+        ToolDef td;
+        td.name = fn.value("name", "");
+        if (td.name.empty()) continue;
+        td.spec = std::move(spec);
+        if (fn.contains("parameters") && fn["parameters"].is_object() &&
+            fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object()) {
+            td.properties = fn["parameters"]["properties"];
+        }
+        tools.push_back(std::move(td));
+    }
+    return tools;
+}
+
+// Schema-aware parameter decoding: pure type:"string" values stay verbatim.
+json decode_param_value(const std::string& raw_val, const json& prop_schema) {
+    auto is_strict_type = [](const json& sch, const char* tname) -> bool {
+        if (!sch.is_object() || !sch.contains("type")) return false;
+        const auto& ty = sch["type"];
+        return ty.is_string() && ty.get<std::string>() == tname;
+    };
+    auto allows_type = [](const json& sch, const char* tname) -> bool {
+        if (!sch.is_object() || !sch.contains("type")) return false;
+        const auto& ty = sch["type"];
+        if (ty.is_string()) return ty.get<std::string>() == tname;
+        if (ty.is_array()) {
+            for (const auto& e : ty) {
+                if (e.is_string() && e.get<std::string>() == tname) return true;
+            }
+        }
+        return false;
+    };
+
+    if (is_strict_type(prop_schema, "string")) {
+        return json(raw_val);
+    }
+
+    const std::string trimmed = trim_copy(raw_val);
+    if (is_strict_type(prop_schema, "integer")) {
+        try {
+            size_t idx = 0;
+            const long long v = std::stoll(trimmed, &idx, 10);
+            if (idx == trimmed.size()) return json(v);
+        } catch (...) {}
+        return json(raw_val);
+    }
+    if (is_strict_type(prop_schema, "number")) {
+        try {
+            size_t idx = 0;
+            const double v = std::stod(trimmed, &idx);
+            if (idx == trimmed.size() && std::isfinite(v)) return json(v);
+        } catch (...) {}
+        return json(raw_val);
+    }
+    if (is_strict_type(prop_schema, "boolean")) {
+        if (trimmed == "true") return json(true);
+        if (trimmed == "false") return json(false);
+        return json(raw_val);
+    }
+    if (is_strict_type(prop_schema, "null")) {
+        if (trimmed == "null") return json(nullptr);
+        return json(raw_val);
+    }
+    if (is_strict_type(prop_schema, "object")) {
+        try {
+            auto parsed = json::parse(trimmed);
+            if (parsed.is_object()) return parsed;
+        } catch (...) {}
+        return json(raw_val);
+    }
+    if (is_strict_type(prop_schema, "array")) {
+        try {
+            auto parsed = json::parse(trimmed);
+            if (parsed.is_array()) return parsed;
+        } catch (...) {}
+        return json(raw_val);
+    }
+    if (prop_schema.is_object() && prop_schema.contains("type") && prop_schema["type"].is_array()) {
+        if (allows_type(prop_schema, "null") && trimmed == "null") return json(nullptr);
+        if (allows_type(prop_schema, "boolean")) {
+            if (trimmed == "true") return json(true);
+            if (trimmed == "false") return json(false);
+        }
+        if (allows_type(prop_schema, "integer")) {
+            try {
+                size_t idx = 0;
+                const long long v = std::stoll(trimmed, &idx, 10);
+                if (idx == trimmed.size()) return json(v);
+            } catch (...) {}
+        }
+        if (allows_type(prop_schema, "number")) {
+            try {
+                size_t idx = 0;
+                const double v = std::stod(trimmed, &idx);
+                if (idx == trimmed.size() && std::isfinite(v)) return json(v);
+            } catch (...) {}
+        }
+        if (allows_type(prop_schema, "object") || allows_type(prop_schema, "array")) {
+            try {
+                auto parsed = json::parse(trimmed);
+                if ((parsed.is_object() && allows_type(prop_schema, "object")) ||
+                    (parsed.is_array() && allows_type(prop_schema, "array"))) return parsed;
+            } catch (...) {}
+        }
+        if (allows_type(prop_schema, "string")) return json(raw_val);
+    }
+    // No schema type provided: keep as string unless it is an explicit JSON object/array/bool/null/number.
+    try {
+        auto parsed = json::parse(trimmed);
+        if (parsed.is_object() || parsed.is_array() || parsed.is_boolean() ||
+            parsed.is_null() || parsed.is_number()) {
+            return parsed;
+        }
+    } catch (...) {}
+    return json(raw_val);
+}
+
+bool parse_qwen4_tool_call_body(const std::string& body,
+                                 const std::vector<ToolDef>& tools,
+                                 std::string& name_out,
+                                 json& args_out) {
+    name_out.clear();
+    args_out = json::object();
+    const size_t fn_pos = body.find("<function=");
+    if (fn_pos == std::string::npos) return false;
+    const size_t fn_name_start = fn_pos + 10;
+    const size_t fn_gt = body.find('>', fn_name_start);
+    if (fn_gt == std::string::npos) return false;
+    name_out = trim_copy(body.substr(fn_name_start, fn_gt - fn_name_start));
+    if (name_out.empty()) return false;
+
+    const size_t fn_end = body.rfind("</function>");
+    const size_t inner_start = fn_gt + 1;
+    const size_t inner_end = (fn_end != std::string::npos && fn_end >= inner_start) ? fn_end : body.size();
+    const std::string inner = body.substr(inner_start, inner_end - inner_start);
+
+    json properties = json::object();
+    for (const auto& t : tools) {
+        if (t.name == name_out && t.properties.is_object()) {
+            properties = t.properties;
+            break;
+        }
+    }
+
+    size_t cur = 0;
+    while (cur < inner.size()) {
+        const size_t p_start = inner.find("<parameter=", cur);
+        if (p_start == std::string::npos) break;
+        const size_t p_name_start = p_start + 11;
+        const size_t p_gt = inner.find('>', p_name_start);
+        if (p_gt == std::string::npos) break;
+        const std::string param_name = trim_copy(inner.substr(p_name_start, p_gt - p_name_start));
+        size_t val_start = p_gt + 1;
+        if (val_start < inner.size() && inner[val_start] == '\r') ++val_start;
+        if (val_start < inner.size() && inner[val_start] == '\n') ++val_start;
+
+        // Find the closing </parameter> that precedes either another \n<parameter= or end of function body.
+        size_t close_pos = std::string::npos;
+        size_t search = val_start;
+        while (true) {
+            const size_t cand = inner.find("</parameter>", search);
+            if (cand == std::string::npos) break;
+            size_t after = cand + 12;
+            while (after < inner.size() && (inner[after] == ' ' || inner[after] == '\t' ||
+                                            inner[after] == '\r' || inner[after] == '\n')) ++after;
+            if (after == inner.size() || inner.compare(after, 11, "<parameter=") == 0) {
+                close_pos = cand;
+                break;
+            }
+            search = cand + 12;
+        }
+        if (close_pos == std::string::npos) return false; // malformed / truncated parameter
+
+        size_t val_end = close_pos;
+        if (val_end > val_start && inner[val_end - 1] == '\n') --val_end;
+        if (val_end > val_start && inner[val_end - 1] == '\r') --val_end;
+        const std::string raw_val = inner.substr(val_start, val_end - val_start);
+
+        const json sch = (properties.is_object() && properties.contains(param_name))
+                             ? properties[param_name]
+                             : json();
+        args_out[param_name] = decode_param_value(raw_val, sch);
+        cur = close_pos + 12;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // generation
 // ---------------------------------------------------------------------------
 
+struct EmittedToolCall {
+    int index = 0;
+    std::string id;
+    std::string name;
+    std::string arguments; // JSON string
+};
+
 struct GenPiece {
     bool reasoning = false;
+    bool has_tool_call = false;
     std::string text;
+    EmittedToolCall tool_call;
 };
 
 struct GenResult {
     std::string content;
     std::string reasoning;
+    std::vector<EmittedToolCall> tool_calls;
     std::string finish_reason = "stop";
     int prompt_tokens = 0;
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
+    uint64_t mtp_drafts = 0;
+    uint64_t mtp_accepted = 0;
+    double mtp_draft_ms = 0.0;
 };
 
 class Generator {
 public:
-    Generator(VkQwen4Model& model, const Tokenizer& tok, uint32_t max_seq)
-        : model_(model), tok_(tok), max_seq_(max_seq) {
+    Generator(VkQwen4Model& model, const Tokenizer& tok, uint32_t max_seq,
+              int spec = 0, float spec_min_p = 0.0f)
+        : model_(model), tok_(tok), max_seq_(max_seq), spec_(spec), spec_min_p_(spec_min_p) {
         eos_im_end_ = require_token("<|im_end|>");
         eos_endoftext_ = require_token("<|endoftext|>");
-        think_start_ = require_token(" thinking");
+        think_start_ = require_token("<think>");
         think_end_ = require_token("</think>");
+        tool_call_start_ = require_token("<tool_call>");
+        tool_call_end_ = require_token("</tool_call>");
     }
 
     int32_t think_end_id() const { return think_end_; }
     int32_t think_start_id() const { return think_start_; }
 
-    // on_piece (optional) is called for every emitted text piece.
+    // on_piece (optional) is called for every emitted text piece or completed tool call.
     GenResult generate(const std::vector<int32_t>& prompt, int max_tokens, const SampleParams& sp,
                        const std::vector<std::string>& stops, bool reasoning_on,
-                       int reasoning_budget, const std::function<void(const GenPiece&)>& on_piece);
+                       int reasoning_budget,
+                       const std::vector<ToolDef>& tools,
+                       const std::string& call_id_prefix,
+                       const std::function<void(const GenPiece&)>& on_piece);
 
 private:
     int32_t require_token(const std::string& text) const {
@@ -229,15 +696,21 @@ private:
     VkQwen4Model& model_;
     const Tokenizer& tok_;
     uint32_t max_seq_;
+    int spec_ = 0;
+    float spec_min_p_ = 0.0f;
     int32_t eos_im_end_ = -1;
     int32_t eos_endoftext_ = -1;
     int32_t think_start_ = -1;
     int32_t think_end_ = -1;
+    int32_t tool_call_start_ = -1;
+    int32_t tool_call_end_ = -1;
 };
 
 GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens, const SampleParams& sp,
                               const std::vector<std::string>& stops, bool reasoning_on,
                               int reasoning_budget,
+                              const std::vector<ToolDef>& tools,
+                              const std::string& call_id_prefix,
                               const std::function<void(const GenPiece&)>& on_piece) {
     GenResult res;
     res.prompt_tokens = static_cast<int>(prompt.size());
@@ -253,11 +726,39 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
     model_.forward_prefill(prompt, true, &logits, &pf);
     res.prefill_ms = pf.total_ms;
 
+    const bool spec_on = (spec_ > 0) && model_.mtp_available();
+    if (spec_on) {
+        const uint32_t p = static_cast<uint32_t>(prompt.size());
+        const uint32_t chunk = VkQwen4Model::kPrefillChunk;
+        const uint32_t window = 128u;
+        const uint32_t chunk_start = ((p - 1u) / chunk) * chunk;
+        uint32_t j0 = (p > window) ? (p - window) : 1u;
+        j0 = std::max(1u, (j0 / 4u) * 4u);
+        if (j0 <= chunk_start) j0 = chunk_start + 1u;
+        if (j0 < p) {
+            std::vector<int32_t> wu_ids;
+            std::vector<VkDeviceAddress> wu_seeds;
+            wu_ids.reserve(p - j0);
+            wu_seeds.reserve(p - j0);
+            for (uint32_t j = j0; j < p; ++j) {
+                wu_ids.push_back(prompt[j]);
+                wu_seeds.push_back(model_.prefill_row_addr(j - 1u - chunk_start));
+            }
+            model_.catchup_mtp_batch(wu_ids.data(), wu_seeds.data(),
+                                     static_cast<uint32_t>(wu_ids.size()), false);
+        }
+    }
+
     std::mt19937_64 rng(sp.seed ? sp.seed : 1234);
     int32_t next = sample_token(logits, sp, rng);
 
     bool in_think = reasoning_on;
     int think_tokens = 0;
+    const bool parse_tools = !tools.empty();
+    bool in_tool_call = false;
+    bool at_line_start = true; // true at content start or after newline (+ optional spaces/tabs)
+    std::string tool_call_buf;
+    std::string tool_byte_pending;
     std::string byte_pending;  // incomplete UTF-8
     std::string content_all;
     std::string reasoning_all;
@@ -265,7 +766,28 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
     auto emit = [&](bool reasoning, const std::string& delta) {
         if (delta.empty()) return;
         if (reasoning) reasoning_all += delta; else content_all += delta;
-        if (on_piece) on_piece(GenPiece{reasoning, delta});
+        if (on_piece) {
+            GenPiece gp;
+            gp.reasoning = reasoning;
+            gp.text = delta;
+            on_piece(gp);
+        }
+    };
+    auto emit_tool_call = [&](const EmittedToolCall& tc) {
+        res.tool_calls.push_back(tc);
+        if (on_piece) {
+            GenPiece gp;
+            gp.has_tool_call = true;
+            gp.tool_call = tc;
+            on_piece(gp);
+        }
+    };
+    auto update_line_start = [&](const std::string& s) {
+        for (char c : s) {
+            if (c == '\n' || c == '\r') at_line_start = true;
+            else if (c == ' ' || c == '\t') { /* preserve at_line_start */ }
+            else at_line_start = false;
+        }
     };
 
     // stop-sequence safe streaming: hold back a tail that could be a stop prefix
@@ -274,35 +796,86 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
     std::string content_pending;
     bool stop_hit = false;
 
-    for (int i = 0; i < max_tokens; ++i) {
-        if (next < 0) { res.finish_reason = "error"; break; }
-        if (next == eos_im_end_ || next == eos_endoftext_) { res.finish_reason = "stop"; break; }
-
-        // reasoning budget: force-close thinking instead of starving the answer
-        if (in_think && think_tokens >= reasoning_budget) next = think_end_;
-
-        std::string piece = tok_.decode_token(next);
+    // Emit one committed token; returns: 0=continue, 1=done (EOS/stop/length/error), 2=budget forced think_end_
+    auto emit_tok = [&](int32_t& tok) -> int {
+        if (tok < 0) { res.finish_reason = "error"; return 1; }
+        if (tok == eos_im_end_ || tok == eos_endoftext_) {
+            // Never emit a broken truncated call if EOS arrives mid-<tool_call>.
+            if (in_tool_call) {
+                in_tool_call = false;
+                tool_call_buf.clear();
+                tool_byte_pending.clear();
+            }
+            res.finish_reason = "stop";
+            return 1;
+        }
+        bool forced_think_end = false;
+        if (in_think && think_tokens >= reasoning_budget && tok != think_end_) {
+            tok = think_end_;
+            forced_think_end = true;
+        }
         if (in_think) {
-            if (next == think_end_) {
+            if (tok == think_end_) {
                 in_think = false;
+                at_line_start = true;
+                byte_pending.clear();
             } else {
-                // strip an accidental start marker
-                if (next == think_start_) piece.clear();
+                std::string piece = (tok == think_start_) ? std::string() : tok_.decode_token(tok);
                 byte_pending += piece;
                 const size_t ok = utf8_valid_prefix(byte_pending);
                 emit(true, byte_pending.substr(0, ok));
                 byte_pending.erase(0, ok);
                 ++think_tokens;
             }
+        } else if (in_tool_call) {
+            if (tok == tool_call_end_) {
+                if (!tool_byte_pending.empty()) {
+                    tool_call_buf += tool_byte_pending;
+                    tool_byte_pending.clear();
+                }
+                std::string fn_name;
+                json fn_args;
+                if (parse_qwen4_tool_call_body(tool_call_buf, tools, fn_name, fn_args)) {
+                    EmittedToolCall tc;
+                    tc.index = static_cast<int>(res.tool_calls.size());
+                    tc.id = call_id_prefix + "_" + std::to_string(tc.index);
+                    tc.name = std::move(fn_name);
+                    tc.arguments = fn_args.dump();
+                    emit_tool_call(tc);
+                }
+                in_tool_call = false;
+                tool_call_buf.clear();
+                at_line_start = true;
+            } else {
+                tool_byte_pending += tok_.decode_token(tok);
+                const size_t ok = utf8_valid_prefix(tool_byte_pending);
+                tool_call_buf += tool_byte_pending.substr(0, ok);
+                tool_byte_pending.erase(0, ok);
+            }
+        } else if (parse_tools && tok == tool_call_start_) {
+            // Note: Qwen4's native template emits the type=3 <tool_call> control token
+            // immediately after content with no preceding newline (e.g., "parameters.<tool_call>").
+            // Flush any buffered content before entering tool call mode.
+            if (!content_pending.empty()) {
+                emit(false, content_pending);
+                content_pending.clear();
+            }
+            byte_pending.clear();
+            in_tool_call = true;
+            tool_call_buf.clear();
+            tool_byte_pending.clear();
         } else {
-            if (next == think_end_ || next == think_start_) piece.clear();
+            std::string piece;
+            if (tok != think_end_ && tok != think_start_) {
+                piece = tok_.decode_token(tok);
+            }
             byte_pending += piece;
             const size_t ok = utf8_valid_prefix(byte_pending);
             const std::string delta = byte_pending.substr(0, ok);
             byte_pending.erase(0, ok);
+            if (!delta.empty()) update_line_start(delta);
             content_pending += delta;
 
-            // stop-sequence check over the pending tail
             size_t cut = std::string::npos;
             for (const auto& s : stops) {
                 if (s.empty()) continue;
@@ -320,17 +893,163 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
                 content_pending.erase(0, safe);
             }
         }
-
-        if (stop_hit) break;
+        if (stop_hit) return 1;
         ++res.completion_tokens;
-        if (i + 1 >= max_tokens) { res.finish_reason = "length"; break; }
+        if (res.completion_tokens >= max_tokens) {
+            // Cut off by max_tokens: if mid-<tool_call>, keep finish_reason="length" and discard partial call.
+            if (in_tool_call) {
+                in_tool_call = false;
+                tool_call_buf.clear();
+                tool_byte_pending.clear();
+            }
+            res.finish_reason = "length";
+            return 1;
+        }
+        return forced_think_end ? 2 : 0;
+    };
 
-        VkForwardTimings ft{};
-        model_.forward_token(next, true, &logits, &ft);
-        res.decode_ms += ft.total_ms;
-        next = sample_token(logits, sp, rng);
+    while (res.completion_tokens < max_tokens) {
+        const int st_first = emit_tok(next);
+        if (st_first == 1) break;
+
+        const int rem = max_tokens - res.completion_tokens;
+        const int cur_spec = spec_on ? std::min(spec_, rem - 1) : 0;
+        if (cur_spec <= 0) {
+            VkForwardTimings ft{};
+            model_.forward_token(next, true, &logits, &ft);
+            res.decode_ms += ft.total_ms;
+            next = sample_token(logits, sp, rng);
+            continue;
+        }
+
+        const auto td0 = clk::now();
+        VkDeviceAddress seed = 0;
+        if (model_.prefill_last_rows() > 0u) {
+            const uint32_t seed_row = model_.prefill_last_rows() - 1;
+            model_.copy_prefill_row_to_seed(seed_row);
+            seed = model_.prefill_row_addr(seed_row);
+        } else {
+            model_.copy_current_R_to_seed();
+            seed = model_.mtp_seed_addr();
+        }
+        model_.snapshot_state();
+
+        std::vector<int32_t> drafts;
+        std::vector<float> draft_probs;
+        double draft_call_ms = 0.0;
+        model_.draft_mtp_steps(next, seed, static_cast<uint32_t>(cur_spec),
+                               drafts, draft_probs, &draft_call_ms, false);
+        const int orig_drafts = static_cast<int>(drafts.size());
+        int keep = orig_drafts;
+        if (spec_min_p_ > 0.0f && orig_drafts > 1) {
+            for (int k = 0; k < orig_drafts; ++k) {
+                if (draft_probs[static_cast<size_t>(k)] < spec_min_p_) {
+                    keep = std::max(1, k);
+                    break;
+                }
+            }
+            drafts.resize(static_cast<size_t>(keep));
+        }
+        res.mtp_drafts += static_cast<uint64_t>(keep);
+        res.mtp_draft_ms += draft_call_ms;
+
+        std::vector<int32_t> verify;
+        verify.reserve(static_cast<size_t>(keep) + 1);
+        verify.push_back(next);
+        for (int32_t d : drafts) verify.push_back(d);
+
+        std::vector<std::vector<float>> row_logits;
+        std::vector<float> last_logits;
+        VkPrefillTimings vt{};
+        model_.forward_prefill_rows(verify, &row_logits, &last_logits, &vt);
+
+        int r = 0;
+        int32_t bonus = -1;
+        for (int k = 0; k < keep; ++k) {
+            bool acc = false;
+            const int32_t cand = verify_sample_token(row_logits[static_cast<size_t>(k)], sp, rng,
+                                                     drafts[static_cast<size_t>(k)], &acc);
+            if (acc) {
+                ++r;
+            } else {
+                bonus = cand;
+                break;
+            }
+        }
+        if (r == keep) {
+            bonus = sample_token(row_logits[static_cast<size_t>(r)], sp, rng);
+        }
+
+        // Emit up to `r` accepted drafts, stopping early if EOS/stop/length/think-budget reached.
+        bool finished = false;
+        int r_commit = 0;
+        bool override_next = false;
+        for (int k = 0; k < r; ++k) {
+            int32_t tok_k = drafts[static_cast<size_t>(k)];
+            if (in_think && think_tokens >= reasoning_budget && tok_k != think_end_) {
+                next = think_end_;
+                override_next = true;
+                break;
+            }
+            const int est = emit_tok(tok_k);
+            if (est == 1) {
+                if (res.finish_reason == "length") ++r_commit;
+                res.mtp_accepted += static_cast<uint64_t>(r_commit);
+                finished = true;
+                break;
+            }
+            ++r_commit;
+        }
+        if (finished) {
+            res.decode_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+            break;
+        }
+        res.mtp_accepted += static_cast<uint64_t>(r_commit);
+        if (!override_next) next = bonus;
+
+        if (r_commit == keep && keep == orig_drafts) {
+            const VkDeviceAddress cu_seed = model_.prefill_row_addr(static_cast<uint32_t>(keep - 1));
+            model_.catchup_mtp_batch(&verify.back(), &cu_seed, 1u, false);
+        } else if (r_commit == keep) {
+            model_.restore_mtp_snapshot();
+            std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(keep + 1));
+            cu_seeds[0] = model_.mtp_seed_addr();
+            for (int j = 1; j <= keep; ++j) {
+                cu_seeds[static_cast<size_t>(j)] = model_.prefill_row_addr(static_cast<uint32_t>(j - 1));
+            }
+            model_.catchup_mtp_batch(verify.data(), cu_seeds.data(),
+                                     static_cast<uint32_t>(keep + 1), false);
+        } else {
+            if (model_.restore_verify_row(static_cast<uint32_t>(r_commit))) {
+                std::vector<VkDeviceAddress> cu_seeds(static_cast<size_t>(r_commit + 1));
+                cu_seeds[0] = model_.mtp_seed_addr();
+                for (int k = 1; k <= r_commit; ++k) {
+                    cu_seeds[static_cast<size_t>(k)] = model_.prefill_row_addr(static_cast<uint32_t>(k - 1));
+                }
+                model_.catchup_mtp_batch(verify.data(), cu_seeds.data(),
+                                         static_cast<uint32_t>(r_commit + 1), false);
+            } else {
+                model_.restore_state();
+                std::vector<int32_t> replay(verify.begin(), verify.begin() + r_commit + 1);
+                std::vector<std::vector<float>> rr;
+                std::vector<float> rl;
+                VkPrefillTimings rt{};
+                model_.forward_prefill_rows(replay, &rr, &rl, &rt);
+                std::vector<VkDeviceAddress> cu_seeds(replay.size());
+                cu_seeds[0] = model_.mtp_seed_addr();
+                for (size_t k = 1; k < replay.size(); ++k) {
+                    cu_seeds[k] = model_.prefill_row_addr(static_cast<uint32_t>(k - 1));
+                }
+                model_.catchup_mtp_batch(replay.data(), cu_seeds.data(),
+                                         static_cast<uint32_t>(replay.size()), false);
+            }
+        }
+        res.decode_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
     }
     if (!content_pending.empty()) emit(false, content_pending);
+    if (!res.tool_calls.empty() && res.finish_reason == "stop") {
+        res.finish_reason = "tool_calls";
+    }
     res.content = content_all;
     res.reasoning = reasoning_all;
     return res;
@@ -419,8 +1138,9 @@ void send_sse_headers(SOCKET s) {
 
 class Qwen4Server {
 public:
-    Qwen4Server(VkQwen4Model& model, const Tokenizer& tok, uint32_t max_seq, std::string default_effort)
-        : gen_(model, tok, max_seq), model_(model), tok_(tok), default_effort_(std::move(default_effort)) {}
+    Qwen4Server(VkQwen4Model& model, const Tokenizer& tok, uint32_t max_seq, std::string default_effort,
+                int spec = 0, float spec_min_p = 0.0f)
+        : gen_(model, tok, max_seq, spec, spec_min_p), model_(model), tok_(tok), default_effort_(std::move(default_effort)) {}
 
     int run(uint16_t port) {
         WSADATA wsa{};
@@ -508,6 +1228,10 @@ private:
         const bool reasoning_on = effort != "off";
         const int reasoning_budget = req.value("reasoning_budget_tokens", 2048);
         const bool stream = req.value("stream", false);
+        bool include_usage = false;
+        if (req.contains("stream_options") && req["stream_options"].is_object()) {
+            include_usage = req["stream_options"].value("include_usage", false);
+        }
         const int max_tokens = req.value("max_tokens", req.value("max_completion_tokens", 512));
         SampleParams sp;
         sp.temperature = req.value("temperature", 0.0f);
@@ -521,29 +1245,67 @@ private:
                 for (const auto& x : req["stop"]) if (x.is_string()) stops.push_back(x.get<std::string>());
             }
         }
+        bool disable_tools = false;
+        bool required_tools = false;
+        std::string forced_fn;
+        const std::vector<ToolDef> tools = parse_tools_req(req, disable_tools, required_tools, forced_fn);
+
         std::vector<ChatMsg> msgs;
         if (req.contains("messages")) {
             for (const auto& m : req["messages"]) {
                 ChatMsg cm;
                 cm.role = m.value("role", "user");
+                cm.tool_call_id = m.value("tool_call_id", "");
+                cm.name = m.value("name", "");
+                if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+                    cm.reasoning = m["reasoning_content"].get<std::string>();
+                } else if (m.contains("reasoning") && m["reasoning"].is_string()) {
+                    cm.reasoning = m["reasoning"].get<std::string>();
+                }
                 if (m.contains("content")) {
                     if (m["content"].is_string()) cm.content = m["content"].get<std::string>();
                     else if (m["content"].is_array()) {
                         for (const auto& part : m["content"]) {
-                            if (part.value("type", "") == "text") cm.content += part.value("text", "");
+                            if (part.is_string()) cm.content += part.get<std::string>();
+                            else if (part.is_object() && part.value("type", "") == "text") cm.content += part.value("text", "");
                         }
+                    }
+                }
+                if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                    for (const auto& tc : m["tool_calls"]) {
+                        if (!tc.is_object()) continue;
+                        ChatToolCall ctc;
+                        ctc.id = tc.value("id", "");
+                        const json& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                        ctc.name = fn.value("name", "");
+                        if (fn.contains("arguments")) {
+                            const auto& a = fn["arguments"];
+                            if (a.is_object()) {
+                                ctc.arguments = a;
+                            } else if (a.is_string()) {
+                                const std::string as = trim_copy(a.get<std::string>());
+                                if (!as.empty()) {
+                                    try {
+                                        auto parsed = json::parse(as);
+                                        if (parsed.is_object()) ctc.arguments = std::move(parsed);
+                                    } catch (...) {}
+                                }
+                            }
+                        }
+                        if (!ctc.name.empty()) cm.tool_calls.push_back(std::move(ctc));
                     }
                 }
                 msgs.push_back(std::move(cm));
             }
         }
-        const std::string text = render_chat(msgs, effort, true);
-        std::vector<int32_t> prompt = tok_.encode(text, true);
+        std::vector<int32_t> prompt = encode_chat_prompt(tok_, msgs, tools, forced_fn, required_tools, effort, true);
 
         std::lock_guard<std::mutex> lock(gen_mutex_);
         ++requests_;
 
-        const std::string id = "chatcmpl-" + std::to_string(requests_.load());
+        const uint64_t req_num = requests_.load();
+        const std::string id = "chatcmpl-" + std::to_string(req_num);
+        const std::string call_id_prefix = "call_" + std::to_string(req_num);
         const int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -560,26 +1322,65 @@ private:
                 ch["id"] = id; ch["object"] = "chat.completion.chunk"; ch["created"] = created;
                 ch["model"] = kModelId;
                 json delta;
-                if (p.reasoning) delta["reasoning_content"] = p.text; else delta["content"] = p.text;
+                if (p.has_tool_call) {
+                    delta["tool_calls"] = json::array({json{
+                        {"index", p.tool_call.index},
+                        {"id", p.tool_call.id},
+                        {"type", "function"},
+                        {"function", json{
+                            {"name", p.tool_call.name},
+                            {"arguments", p.tool_call.arguments}
+                        }}
+                    }});
+                } else if (p.reasoning) {
+                    delta["reasoning_content"] = p.text;
+                } else {
+                    delta["content"] = p.text;
+                }
                 ch["choices"] = json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", nullptr}}});
                 send_all(s, "data: " + ch.dump() + "\n\n");
             };
-            const GenResult r = gen_.generate(prompt, max_tokens, sp, stops, reasoning_on, reasoning_budget, on_piece);
+            const GenResult r = gen_.generate(prompt, max_tokens, sp, stops, reasoning_on, reasoning_budget,
+                                              tools, call_id_prefix, on_piece);
             json fin;
             fin["id"] = id; fin["object"] = "chat.completion.chunk"; fin["created"] = created;
             fin["model"] = kModelId;
             fin["choices"] = json::array({json{{"index", 0}, {"delta", json::object()}, {"finish_reason", r.finish_reason}}});
             send_all(s, "data: " + fin.dump() + "\n\n");
+            if (include_usage) {
+                json u;
+                u["id"] = id; u["object"] = "chat.completion.chunk"; u["created"] = created;
+                u["model"] = kModelId;
+                u["choices"] = json::array();
+                u["usage"] = json{{"prompt_tokens", r.prompt_tokens},
+                                  {"completion_tokens", r.completion_tokens},
+                                  {"total_tokens", r.prompt_tokens + r.completion_tokens}};
+                send_all(s, "data: " + u.dump() + "\n\n");
+            }
             send_all(s, "data: [DONE]\n\n");
             update_rates(r);
         } else {
-            const GenResult r = gen_.generate(prompt, max_tokens, sp, stops, reasoning_on, reasoning_budget, nullptr);
+            const GenResult r = gen_.generate(prompt, max_tokens, sp, stops, reasoning_on, reasoning_budget,
+                                              tools, call_id_prefix, nullptr);
             json resp;
             resp["id"] = id; resp["object"] = "chat.completion"; resp["created"] = created;
             resp["model"] = kModelId;
             json msg;
             msg["role"] = "assistant";
-            msg["content"] = r.content;
+            if (!r.tool_calls.empty()) {
+                msg["content"] = r.content.empty() ? json(nullptr) : json(r.content);
+                json tcs = json::array();
+                for (const auto& tc : r.tool_calls) {
+                    tcs.push_back(json{
+                        {"id", tc.id},
+                        {"type", "function"},
+                        {"function", json{{"name", tc.name}, {"arguments", tc.arguments}}}
+                    });
+                }
+                msg["tool_calls"] = std::move(tcs);
+            } else {
+                msg["content"] = r.content;
+            }
             if (!r.reasoning.empty() || reasoning_on) msg["reasoning_content"] = r.reasoning;
             resp["choices"] = json::array({json{{"index", 0}, {"message", msg}, {"finish_reason", r.finish_reason}}});
             resp["usage"] = json{{"prompt_tokens", r.prompt_tokens},
@@ -597,6 +1398,8 @@ private:
         if (r.decode_ms > 0 && r.completion_tokens > 0) {
             last_decode_tok_s_ = 1000.0 * static_cast<double>(r.completion_tokens) / r.decode_ms;
         }
+        mtp_drafts_ += r.mtp_drafts;
+        mtp_accepted_ += r.mtp_accepted;
     }
 
     Generator gen_;
@@ -614,7 +1417,7 @@ private:
 void print_usage(const char* argv0) {
     std::printf("Usage: %s [--model <shard1>] [--ple <shard2>] [--shards <p1> <p2>] [--port N]\n"
                 "          [--max-seq M] [--cache-mib N] [--shader-dir <dir>] [--reasoning-effort none|low|high]\n"
-                "          [--spec K] [--draft-vocab <path>] [--validation]\n",
+                "          [--spec K] [--spec-min-p P] [--draft-vocab <path|full>] [--validation]\n",
                 argv0);
 }
 
@@ -633,8 +1436,9 @@ int main(int argc, char** argv) {
         uint64_t cache_mib = 0;
         int port = 8080;
         std::string effort = "none";
-        int spec = 0;
-        std::string draft_vocab;
+        int spec = 3;
+        float spec_min_p = -1.0f;
+        std::string draft_vocab_path;
         bool validation = false;
 
         for (int i = 1; i < argc; ++i) {
@@ -650,13 +1454,15 @@ int main(int argc, char** argv) {
             else if (arg == "--cache-mib" && i + 1 < argc) cache_mib = std::stoull(argv[++i]);
             else if (arg == "--reasoning-effort" && i + 1 < argc) effort = argv[++i];
             else if (arg == "--spec" && i + 1 < argc) spec = std::stoi(argv[++i]);
-            else if (arg == "--draft-vocab" && i + 1 < argc) draft_vocab = argv[++i];
+            else if (arg == "--spec-min-p" && i + 1 < argc) spec_min_p = std::stof(argv[++i]);
+            else if (arg == "--draft-vocab" && i + 1 < argc) draft_vocab_path = argv[++i];
             else if (arg == "--validation") validation = true;
             else if (arg == "-h" || arg == "--help") { print_usage(argv[0]); return 0; }
             else { std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str()); print_usage(argv[0]); return 2; }
         }
         if (shards.empty()) { shards.push_back(model_path); shards.push_back(ple_path); }
-        if (spec != 0) std::fprintf(stderr, "[server] --spec is not wired into the server yet; running without speculation\n");
+        const float resolved_spec_min_p = (spec_min_p >= 0.0f) ? spec_min_p : (spec >= 3 ? 0.5f : 0.0f);
+        const bool enable_mtp = (spec > 0);
 
         GgufArchive arch = GgufArchive::open(shards);
         Tokenizer tok = Tokenizer::from_gguf(arch);
@@ -665,10 +1471,40 @@ int main(int argc, char** argv) {
         vcfg.enable_validation = validation;
         vcfg.prefer_dedicated_compute = true;
         VkContext ctx(vcfg);
-        VkQwen4Model model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib);
+        VkQwen4Model model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp);
+
+        size_t draft_vocab_sz = 0;
+        if (enable_mtp && model.mtp_available()) {
+            std::vector<int32_t> vocab;
+            if (draft_vocab_path == "full" || draft_vocab_path == "none") {
+                // Keep full vocab
+            } else if (!draft_vocab_path.empty()) {
+                vocab = load_draft_vocab_bin(draft_vocab_path, false);
+            } else {
+                for (const char* cand : {
+                         "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\strata-rx7600\\terminal\\data\\draft_vocab_en.bin",
+                         "..\\strata-rx7600\\terminal\\data\\draft_vocab_en.bin",
+                         "data\\draft_vocab_en.bin"}) {
+                    vocab = load_draft_vocab_bin(cand, true);
+                    if (!vocab.empty()) {
+                        draft_vocab_path = cand;
+                        break;
+                    }
+                }
+            }
+            if (!vocab.empty()) {
+                model.set_draft_vocab(vocab);
+                draft_vocab_sz = vocab.size();
+            }
+        } else if (enable_mtp && !model.mtp_available()) {
+            std::fprintf(stderr, "[server] MTP head not found in GGUF; running with --spec 0\n");
+            spec = 0;
+        }
 
         std::printf("[server] model loaded: %s\n", arch.get_str("general.name").value_or("Qwen4").c_str());
         std::printf("[server] device: %s\n", ctx.device_name().c_str());
+        std::printf("[server] spec=%d spec_min_p=%.2f draft_vocab=%zu\n",
+                    spec, resolved_spec_min_p, draft_vocab_sz);
         const auto snap = model.memory_budget();
         uint64_t dev = 0;
         for (const auto& h : snap.heaps) {
@@ -677,7 +1513,7 @@ int main(int argc, char** argv) {
         std::printf("[server] DEVICE_LOCAL: %.2f MiB\n", static_cast<double>(dev) / (1024.0 * 1024.0));
         std::fflush(stdout);
 
-        Qwen4Server server(model, tok, max_seq, effort);
+        Qwen4Server server(model, tok, max_seq, effort, spec, resolved_spec_min_p);
         return server.run(static_cast<uint16_t>(port));
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Fatal error: %s\n", ex.what());
