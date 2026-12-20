@@ -1722,6 +1722,11 @@ int main(int argc, char** argv) {
         vcfg.prefer_dedicated_compute = true;
         VkContext ctx(vcfg);
         VkQwen4Model model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp);
+        const uint64_t released_mmap = model.release_redundant_shard_mappings(arch);
+        if (released_mmap > 0) {
+            std::printf("[server] released redundant shard mmap: %.2f GiB\n",
+                        static_cast<double>(released_mmap) / (1024.0 * 1024.0 * 1024.0));
+        }
 
         size_t draft_vocab_sz = 0;
         if (enable_mtp && model.mtp_available()) {

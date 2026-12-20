@@ -1077,6 +1077,8 @@ VkQwen4Model::VkQwen4Model(
 
         token_embd_ = &archive.require_tensor("token_embd.weight");
         ple_table_  = &archive.require_tensor("per_layer_token_embd.weight");
+        token_embd_shard_ = token_embd_->shard_index;
+        ple_table_shard_  = ple_table_->shard_index;
 
         const auto t_up0 = std::chrono::steady_clock::now();
         alloc_->begin_upload_batch();
@@ -1393,6 +1395,22 @@ VkQwen4Model::VkQwen4Model(
             snap_total_bytes_ = rebuild_snap_regions();
         }
 
+        // Copy token_embd_ into private RAM when not already copied above (enables releasing
+        // shard 0's redundant 14.47 GiB mmap on both --spec 0 and --spec 1).
+        if (host_embd_ptr_ == nullptr && requested_cache_mib != 1 && token_embd_ != nullptr && token_embd_->data != nullptr) {
+            const uint64_t eb_cap = (token_embd_->nbytes + 4095ull) & ~4095ull;
+            host_embd_ptr_ = VirtualAlloc(nullptr, static_cast<SIZE_T>(eb_cap),
+                                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (host_embd_ptr_ != nullptr) {
+                std::memcpy(host_embd_ptr_, token_embd_->data, static_cast<size_t>(token_embd_->nbytes));
+            }
+        }
+        if (host_embd_ptr_ != nullptr && token_embd_ != nullptr) {
+            token_embd_host_view_ = *token_embd_;
+            token_embd_host_view_.data = static_cast<const uint8_t*>(host_embd_ptr_);
+            token_embd_ = &token_embd_host_view_;
+        }
+
         h_emb_.resize(N);
         h_ple_emb_.resize(N);
         h_mixed_.resize(N);
@@ -1443,6 +1461,42 @@ VkQwen4Model::VkQwen4Model(
                 static_cast<uint64_t>(expert_cache_->host_expert_bda().size()) * sizeof(HostExpertBda);
             d_host_expert_bda_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, hb_bytes, GgmlType::I8);
             alloc_->upload_to_device(d_host_expert_bda_, expert_cache_->host_expert_bda().data(), hb_bytes);
+
+            // Redirect CPU MoE pool views directly at host_slabs_ so shard 0 mmap is no longer read.
+            expert_gate_host_views_.resize(n_exp_layers);
+            expert_up_host_views_.resize(n_exp_layers);
+            expert_down_host_views_.resize(n_exp_layers);
+            bool all_ok = true;
+            for (uint32_t l = 0; l < n_exp_layers; ++l) {
+                const uint8_t* gp = nullptr;
+                const uint8_t* up = nullptr;
+                const uint8_t* dp = nullptr;
+                if (!expert_cache_->host_expert_cpu_ptrs(l, gp, up, dp)) {
+                    all_ok = false;
+                    break;
+                }
+                expert_gate_host_views_[l] = *gate_views[l];
+                expert_gate_host_views_[l].data = gp;
+                expert_up_host_views_[l] = *up_views[l];
+                expert_up_host_views_[l].data = up;
+                expert_down_host_views_[l] = *down_views[l];
+                expert_down_host_views_[l].data = dp;
+            }
+            if (all_ok) {
+                for (uint32_t l = 0; l < n_exp_layers; ++l) {
+                    expert_gate_views_[l] = &expert_gate_host_views_[l];
+                    expert_up_views_[l]   = &expert_up_host_views_[l];
+                    expert_down_views_[l] = &expert_down_host_views_[l];
+                    layers_[l].ffn_gate_exps = &expert_gate_host_views_[l];
+                    layers_[l].ffn_up_exps   = &expert_up_host_views_[l];
+                    layers_[l].ffn_down_exps = &expert_down_host_views_[l];
+                }
+                has_host_expert_views_ = true;
+            } else {
+                expert_gate_host_views_.clear();
+                expert_up_host_views_.clear();
+                expert_down_host_views_.clear();
+            }
         }
         auto* meta_dst = static_cast<LayerCacheMeta*>(rb_layer_cache_meta_.mapped);
         for (uint32_t l = 0; l < n_exp_layers; ++l) {
@@ -1591,6 +1645,13 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       expert_gate_views_(std::move(other.expert_gate_views_)),
       expert_up_views_(std::move(other.expert_up_views_)),
       expert_down_views_(std::move(other.expert_down_views_)),
+      expert_gate_host_views_(std::move(other.expert_gate_host_views_)),
+      expert_up_host_views_(std::move(other.expert_up_host_views_)),
+      expert_down_host_views_(std::move(other.expert_down_host_views_)),
+      has_host_expert_views_(other.has_host_expert_views_),
+      token_embd_host_view_(std::move(other.token_embd_host_view_)),
+      token_embd_shard_(other.token_embd_shard_),
+      ple_table_shard_(other.ple_table_shard_),
       cmd_state_(std::move(other.cmd_state_)),
       dense_weight_bytes_(other.dense_weight_bytes_),
       dense_tensor_count_(other.dense_tensor_count_),
@@ -1650,6 +1711,9 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
     other.host_embd_addr_ = 0;
     // snap_regions_ holds pointers into members that moved: rebuild them against this object.
     rebuild_snap_regions();
+    if (host_embd_ptr_ != nullptr) {
+        token_embd_ = &token_embd_host_view_;
+    }
 }
 
 uint64_t VkQwen4Model::rebuild_snap_regions() {
@@ -2069,6 +2133,20 @@ void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
         }
         ++allocated_kv_pages_;
     }
+}
+
+uint64_t VkQwen4Model::release_redundant_shard_mappings(GgufArchive& archive) {
+    if (!has_host_expert_views_) return 0;
+    uint64_t released = 0;
+    const size_t n_shards = archive.shards().size();
+    for (size_t s = 0; s < n_shards; ++s) {
+        // Never unmap the shard holding the demand-paged ngram PLE table.
+        if (s == static_cast<size_t>(ple_table_shard_)) continue;
+        // Never unmap token_embd_'s shard unless copied into private host_embd_ptr_.
+        if (s == static_cast<size_t>(token_embd_shard_) && host_embd_ptr_ == nullptr) continue;
+        released += archive.release_shard_mapping(s);
+    }
+    return released;
 }
 
 void VkQwen4Model::kv_hot_stats(uint64_t& hits, uint64_t& misses) const {

@@ -116,9 +116,9 @@ public:
     uint64_t size() const { return size_; }
     const std::string& path() const { return path_; }
     bool is_open() const { return view_ != nullptr; }
+    void close();
 
 private:
-    void close();
 
     std::string path_;
     void* file_handle_ = nullptr;
@@ -169,6 +169,10 @@ public:
 
     uint64_t total_file_bytes() const;
     uint64_t total_tensor_bytes() const;
+
+    // Unmaps a shard's read-only file mapping and nulls TensorView::data for tensors
+    // belonging to that shard (safe only once callers copied all needed tensors out).
+    uint64_t release_shard_mapping(size_t shard_idx);
 
 private:
     std::vector<MappedFile> mapped_shards_;

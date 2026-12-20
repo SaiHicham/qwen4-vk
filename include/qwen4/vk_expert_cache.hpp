@@ -181,6 +181,10 @@ public:
 
     bool has_host_bda() const { return has_host_bda_; }
     const std::vector<HostExpertBda>& host_expert_bda() const { return host_expert_bda_; }
+    bool host_expert_cpu_ptrs(uint32_t layer,
+                              const uint8_t*& gate_out,
+                              const uint8_t*& up_out,
+                              const uint8_t*& down_out) const;
     uint64_t max_pending_transfer_val() const;
     uint64_t publish_completed_transfers();
     void flush_pending_promotions();
@@ -244,6 +248,7 @@ private:
         uint64_t buffer_offset = 0;
 
         VkBuffer host_buf = VK_NULL_HANDLE;
+        const uint8_t* host_cpu_base = nullptr;
         uint64_t host_g_off = 0;
         uint64_t host_u_off = 0;
         uint64_t host_d_off = 0;

@@ -225,6 +225,10 @@ public:
     uint32_t max_kv_pages() const { return max_kv_pages_; }
     uint64_t kv_reserve_bytes() const { return kv_reserve_bytes_; }
     bool kv_offload_enabled() const { return kv_offload_; }
+    // Releases read-only GGUF shard mappings whose tensors are fully resident in VRAM or private
+    // host slabs (host_slabs_ + host_embd_ptr_). Never releases ple_table_'s shard.
+    // Call only when no external consumer (e.g. CPU reference model) still reads `archive`.
+    uint64_t release_redundant_shard_mappings(GgufArchive& archive);
     void kv_hot_stats(uint64_t& hits, uint64_t& misses) const;
     void reset_kv_hot_stats();
     void save_state_to_host(HostCheckpoint& out);
@@ -657,6 +661,13 @@ private:
     std::vector<const TensorView*> expert_gate_views_;
     std::vector<const TensorView*> expert_up_views_;
     std::vector<const TensorView*> expert_down_views_;
+    std::vector<TensorView> expert_gate_host_views_;
+    std::vector<TensorView> expert_up_host_views_;
+    std::vector<TensorView> expert_down_host_views_;
+    bool has_host_expert_views_ = false;
+    TensorView token_embd_host_view_{};
+    uint32_t token_embd_shard_ = UINT32_MAX;
+    uint32_t ple_table_shard_ = UINT32_MAX;
 
     struct CmdState;
     struct CmdDeleter { void operator()(CmdState* p) const; };

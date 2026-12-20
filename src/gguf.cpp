@@ -563,6 +563,20 @@ std::optional<std::vector<int64_t>> GgufArchive::get_i64_list(std::string_view k
     return std::nullopt;
 }
 
+uint64_t GgufArchive::release_shard_mapping(size_t shard_idx) {
+    if (shard_idx >= mapped_shards_.size() || !mapped_shards_[shard_idx].is_open()) {
+        return 0;
+    }
+    for (TensorView& tv : tensors_) {
+        if (tv.shard_index == shard_idx) {
+            tv.data = nullptr;
+        }
+    }
+    const uint64_t bytes = mapped_shards_[shard_idx].size();
+    mapped_shards_[shard_idx].close();
+    return bytes;
+}
+
 uint64_t GgufArchive::total_file_bytes() const {
     uint64_t sum = 0;
     for (const auto& s : shards_) sum += s.file_size;

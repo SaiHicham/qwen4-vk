@@ -375,6 +375,7 @@ VkExpertCache VkExpertCache::create(
                     LayerPool& lp = cache.layers_[l];
                     const auto& lo = layouts[l];
                     lp.host_buf = cache.host_slabs_[lo.slab_idx].buffer;
+                    lp.host_cpu_base = static_cast<const uint8_t*>(cache.host_slabs_[lo.slab_idx].host_ptr);
                     lp.host_g_off = lo.slab_off + lo.g_off;
                     lp.host_u_off = lo.slab_off + lo.u_off;
                     lp.host_d_off = lo.slab_off + lo.d_off;
@@ -452,6 +453,20 @@ VkExpertCache::VkExpertCache(VkExpertCache&& other) noexcept
 
 VkExpertCache::~VkExpertCache() {
     cleanup();
+}
+
+bool VkExpertCache::host_expert_cpu_ptrs(
+    uint32_t layer,
+    const uint8_t*& gate_out,
+    const uint8_t*& up_out,
+    const uint8_t*& down_out) const {
+    if (!has_host_bda_ || layer >= layers_.size()) return false;
+    const LayerPool& lp = layers_[layer];
+    if (lp.host_cpu_base == nullptr) return false;
+    gate_out = lp.host_cpu_base + lp.host_g_off;
+    up_out   = lp.host_cpu_base + lp.host_u_off;
+    down_out = lp.host_cpu_base + lp.host_d_off;
+    return true;
 }
 
 void VkExpertCache::cleanup() {
