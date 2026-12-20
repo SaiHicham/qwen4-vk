@@ -11,6 +11,17 @@
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
+#ifndef GQA_GROUP
+#define GQA_GROUP 4u
+#endif
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec2RWRef {
+    vec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec2Ref {
+    vec2 v[];
+};
+
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef {
     vec4 v[];
 };
@@ -73,8 +84,25 @@ layout(push_constant) uniform PushConstants {
     uint     use_sparse;        // 0 = dense [0..pos]; 1 = 512 blocks + tail
     uint64_t hot_ptr;           // 0 = normal VRAM pages; non-zero = KvHotDesc (host-RAM KV + VRAM hot blocks)
     uint     hot_max_blocks;    // capacity of block_slot[]
-    uint     _pad_hot;
+    uint     n_splits;          // split-K factor across 512 sparse blocks (1..32)
+    uint64_t split_scratch_ptr; // [16*32*256 F32 acc | 16*32*2 F32 (m,l)] = 516 KiB
 } pc;
+
+const uint MAX_SPLITS = 32u;
+const uint SPLIT_ML_OFF_BYTES = 16u * MAX_SPLITS * 256u * 4u; // 524288 B
+
+void unpack_i8_pair(uvec2 p, float s, out vec4 lo, out vec4 hi) {
+    lo = vec4(
+        float(bitfieldExtract(int(p.x),  0, 8)),
+        float(bitfieldExtract(int(p.x),  8, 8)),
+        float(bitfieldExtract(int(p.x), 16, 8)),
+        float(bitfieldExtract(int(p.x), 24, 8))) * s;
+    hi = vec4(
+        float(bitfieldExtract(int(p.y),  0, 8)),
+        float(bitfieldExtract(int(p.y),  8, 8)),
+        float(bitfieldExtract(int(p.y), 16, 8)),
+        float(bitfieldExtract(int(p.y), 24, 8))) * s;
+}
 
 shared float s_sg[4];
 shared float s_vec[256];
@@ -183,9 +211,43 @@ void main() {
                 }
             }
         }
-    } else {
-        // Dispatch(16, 1, 1): 4 Wave32 subgroups per Q head, zero barrier inside t loop.
-        // Each lane (0..31) owns 1 group of 8 elements [8*lane .. 8*lane+7].
+    } else if (pc.mode == 2u) {
+        // Split-K merge + sigmoid gate: Dispatch(16, 1, 1)
+        if (sg_id != 0u) return;
+        uint qh = wg;
+        uint n_splits = max(pc.n_splits, 1u);
+        F32Vec4Ref part_acc = F32Vec4Ref(pc.split_scratch_ptr);
+        F32Vec2Ref part_ml  = F32Vec2Ref(pc.split_scratch_ptr + uint64_t(SPLIT_ML_OFF_BYTES));
+        uint ml_base = qh * MAX_SPLITS;
+
+        float M = -3.402823466e38;
+        for (uint s = 0u; s < n_splits; ++s) {
+            vec2 ml = part_ml.v[ml_base + s];
+            if (ml.y > 0.0) M = max(M, ml.x);
+        }
+        float L = 0.0;
+        vec4 sum_lo = vec4(0.0);
+        vec4 sum_hi = vec4(0.0);
+        for (uint s = 0u; s < n_splits; ++s) {
+            vec2 ml = part_ml.v[ml_base + s];
+            if (ml.y > 0.0) {
+                float w = exp(ml.x - M);
+                L += ml.y * w;
+                uint a_base = (ml_base + s) * 64u;
+                sum_lo += w * part_acc.v[a_base + lane * 2u];
+                sum_hi += w * part_acc.v[a_base + lane * 2u + 1u];
+            }
+        }
+        float inv_l = (L > 0.0) ? (1.0 / L) : 0.0;
+        F32Vec4Ref gate4 = F32Vec4Ref(pc.q_full_ptr + uint64_t(qh) * 2048ul + 1024ul);
+        vec4 g_lo = vec4(1.0) / (vec4(1.0) + exp(-gate4.v[lane * 2u]));
+        vec4 g_hi = vec4(1.0) / (vec4(1.0) + exp(-gate4.v[lane * 2u + 1u]));
+
+        F32Vec4RWRef out4 = F32Vec4RWRef(pc.attn_out_ptr + uint64_t(qh) * 1024ul);
+        out4.v[lane * 2u]      = (sum_lo * inv_l) * g_lo;
+        out4.v[lane * 2u + 1u] = (sum_hi * inv_l) * g_hi;
+    } else if (pc.use_sparse == 0u) {
+        // Dense short-context path: Dispatch(16, 1, 1)
         uint qh = wg;
         uint kh = qh >> 3u;
         const float attn_scale = 0.0625; // 1.0 / sqrt(256.0)
@@ -200,196 +262,51 @@ void main() {
         vec4 acc_hi = vec4(0.0);
         bool is_first = true;
 
-        if (pc.use_sparse == 0u) {
-            bool use_hot = (pc.hot_ptr != 0ul);
-            KvHotDescRef hd = KvHotDescRef(pc.hot_ptr);
-            for (uint t = sg_id; t <= pc.pos; t += 4u) {
-                uint64_t kq_addr, ks_addr, vq_addr, vs_addr;
-                uint blk = t >> 2u;
-                uint hs = (use_hot && blk < pc.hot_max_blocks) ? uint(U16Ref(hd.block_slot_ptr).v[blk]) : 0xFFFFu;
-                if (hs != 0xFFFFu) {
-                    uint r = t & 3u;
-                    uint64_t hq_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 256ul;
-                    uint64_t hs_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 64ul;
-                    kq_addr = hd.hot_k_q + hq_off;
-                    ks_addr = hd.hot_k_s + hs_off;
-                    vq_addr = hd.hot_v_q + hq_off;
-                    vs_addr = hd.hot_v_s + hs_off;
-                } else {
-                    uint pg = t >> 12u;
-                    uint pi = t & 4095u;
-                    uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
-                    uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
-                    kq_addr = pt.k_q[pg] + q_off;
-                    ks_addr = pt.k_s[pg] + s_off;
-                    vq_addr = pt.v_q[pg] + q_off;
-                    vs_addr = pt.v_s[pg] + s_off;
-                }
-
-                uvec2 kq_p = Uvec2Ref(kq_addr).v[lane];
-                float ks = float(F16RWRef(ks_addr).v[lane]) * (1.0 / 127.0);
-                vec4 k_lo = vec4(
-                    float(bitfieldExtract(int(kq_p.x),  0, 8)),
-                    float(bitfieldExtract(int(kq_p.x),  8, 8)),
-                    float(bitfieldExtract(int(kq_p.x), 16, 8)),
-                    float(bitfieldExtract(int(kq_p.x), 24, 8))) * ks;
-                vec4 k_hi = vec4(
-                    float(bitfieldExtract(int(kq_p.y),  0, 8)),
-                    float(bitfieldExtract(int(kq_p.y),  8, 8)),
-                    float(bitfieldExtract(int(kq_p.y), 16, 8)),
-                    float(bitfieldExtract(int(kq_p.y), 24, 8))) * ks;
-                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
-
-                float new_m = max(m_i, score);
-                float alpha = is_first ? 0.0 : exp(m_i - new_m);
-                float p = exp(score - new_m);
-
-                uvec2 vq_p = Uvec2Ref(vq_addr).v[lane];
-                float vs = float(F16RWRef(vs_addr).v[lane]) * (1.0 / 127.0);
-                vec4 v_lo = vec4(
-                    float(bitfieldExtract(int(vq_p.x),  0, 8)),
-                    float(bitfieldExtract(int(vq_p.x),  8, 8)),
-                    float(bitfieldExtract(int(vq_p.x), 16, 8)),
-                    float(bitfieldExtract(int(vq_p.x), 24, 8))) * vs;
-                vec4 v_hi = vec4(
-                    float(bitfieldExtract(int(vq_p.y),  0, 8)),
-                    float(bitfieldExtract(int(vq_p.y),  8, 8)),
-                    float(bitfieldExtract(int(vq_p.y), 16, 8)),
-                    float(bitfieldExtract(int(vq_p.y), 24, 8))) * vs;
-
-                l_i = l_i * alpha + p;
-                acc_lo = acc_lo * alpha + p * v_lo;
-                acc_hi = acc_hi * alpha + p * v_hi;
-                m_i = new_m;
-                is_first = false;
-            }
-        } else {
-            U32Ref sel = U32Ref(pc.sel_blocks_ptr);
-            bool use_hot = (pc.hot_ptr != 0ul);
-            KvHotDescRef hd = KvHotDescRef(pc.hot_ptr);
-            for (uint bi = 0u; bi < 512u; ++bi) {
-                uint blk = sel.v[bi];
-                uint64_t kq_addr, ks_addr, vq_addr, vs_addr;
-                if (use_hot) {
-                    // kv_promote guarantees every selected block is resident in VRAM hot cache
-                    uint hs = uint(U16Ref(hd.block_slot_ptr).v[blk]);
-                    uint64_t hq_off = ((uint64_t(hs) * 4ul + uint64_t(sg_id)) * 2ul + uint64_t(kh)) * 256ul;
-                    uint64_t hs_off = ((uint64_t(hs) * 4ul + uint64_t(sg_id)) * 2ul + uint64_t(kh)) * 64ul;
-                    kq_addr = hd.hot_k_q + hq_off;
-                    ks_addr = hd.hot_k_s + hs_off;
-                    vq_addr = hd.hot_v_q + hq_off;
-                    vs_addr = hd.hot_v_s + hs_off;
-                } else {
-                    uint t = blk * 4u + sg_id;
-                    uint pg = t >> 12u;
-                    uint pi = t & 4095u;
-                    uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
-                    uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
-                    kq_addr = pt.k_q[pg] + q_off;
-                    ks_addr = pt.k_s[pg] + s_off;
-                    vq_addr = pt.v_q[pg] + q_off;
-                    vs_addr = pt.v_s[pg] + s_off;
-                }
-
-                uvec2 kq_p = Uvec2Ref(kq_addr).v[lane];
-                float ks = float(F16RWRef(ks_addr).v[lane]) * (1.0 / 127.0);
-                vec4 k_lo = vec4(
-                    float(bitfieldExtract(int(kq_p.x),  0, 8)),
-                    float(bitfieldExtract(int(kq_p.x),  8, 8)),
-                    float(bitfieldExtract(int(kq_p.x), 16, 8)),
-                    float(bitfieldExtract(int(kq_p.x), 24, 8))) * ks;
-                vec4 k_hi = vec4(
-                    float(bitfieldExtract(int(kq_p.y),  0, 8)),
-                    float(bitfieldExtract(int(kq_p.y),  8, 8)),
-                    float(bitfieldExtract(int(kq_p.y), 16, 8)),
-                    float(bitfieldExtract(int(kq_p.y), 24, 8))) * ks;
-                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
-
-                float new_m = max(m_i, score);
-                float alpha = is_first ? 0.0 : exp(m_i - new_m);
-                float p = exp(score - new_m);
-
-                uvec2 vq_p = Uvec2Ref(vq_addr).v[lane];
-                float vs = float(F16RWRef(vs_addr).v[lane]) * (1.0 / 127.0);
-                vec4 v_lo = vec4(
-                    float(bitfieldExtract(int(vq_p.x),  0, 8)),
-                    float(bitfieldExtract(int(vq_p.x),  8, 8)),
-                    float(bitfieldExtract(int(vq_p.x), 16, 8)),
-                    float(bitfieldExtract(int(vq_p.x), 24, 8))) * vs;
-                vec4 v_hi = vec4(
-                    float(bitfieldExtract(int(vq_p.y),  0, 8)),
-                    float(bitfieldExtract(int(vq_p.y),  8, 8)),
-                    float(bitfieldExtract(int(vq_p.y), 16, 8)),
-                    float(bitfieldExtract(int(vq_p.y), 24, 8))) * vs;
-
-                l_i = l_i * alpha + p;
-                acc_lo = acc_lo * alpha + p * v_lo;
-                acc_hi = acc_hi * alpha + p * v_hi;
-                m_i = new_m;
-                is_first = false;
+        bool use_hot = (pc.hot_ptr != 0ul);
+        KvHotDescRef hd = KvHotDescRef(pc.hot_ptr);
+        for (uint t = sg_id; t <= pc.pos; t += 4u) {
+            uint64_t kq_addr, ks_addr, vq_addr, vs_addr;
+            uint blk = t >> 2u;
+            uint hs = (use_hot && blk < pc.hot_max_blocks) ? uint(U16Ref(hd.block_slot_ptr).v[blk]) : 0xFFFFu;
+            if (hs != 0xFFFFu) {
+                uint r = t & 3u;
+                uint64_t hq_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 256ul;
+                uint64_t hs_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 64ul;
+                kq_addr = hd.hot_k_q + hq_off;
+                ks_addr = hd.hot_k_s + hs_off;
+                vq_addr = hd.hot_v_q + hq_off;
+                vs_addr = hd.hot_v_s + hs_off;
+            } else {
+                uint pg = t >> 12u;
+                uint pi = t & 4095u;
+                uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
+                uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
+                kq_addr = pt.k_q[pg] + q_off;
+                ks_addr = pt.k_s[pg] + s_off;
+                vq_addr = pt.v_q[pg] + q_off;
+                vs_addr = pt.v_s[pg] + s_off;
             }
 
-            uint tail_start = ((pc.pos + 1u) >> 2u) * 4u;
-            uint t = tail_start + sg_id;
-            if (t <= pc.pos) {
-                uint64_t kq_addr, ks_addr, vq_addr, vs_addr;
-                uint blk = t >> 2u;
-                uint hs = (use_hot && blk < pc.hot_max_blocks) ? uint(U16Ref(hd.block_slot_ptr).v[blk]) : 0xFFFFu;
-                if (hs != 0xFFFFu) {
-                    uint r = t & 3u;
-                    uint64_t hq_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 256ul;
-                    uint64_t hs_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 64ul;
-                    kq_addr = hd.hot_k_q + hq_off;
-                    ks_addr = hd.hot_k_s + hs_off;
-                    vq_addr = hd.hot_v_q + hq_off;
-                    vs_addr = hd.hot_v_s + hs_off;
-                } else {
-                    uint pg = t >> 12u;
-                    uint pi = t & 4095u;
-                    uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
-                    uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
-                    kq_addr = pt.k_q[pg] + q_off;
-                    ks_addr = pt.k_s[pg] + s_off;
-                    vq_addr = pt.v_q[pg] + q_off;
-                    vs_addr = pt.v_s[pg] + s_off;
-                }
+            uvec2 kq_p = Uvec2Ref(kq_addr).v[lane];
+            float ks = float(F16RWRef(ks_addr).v[lane]) * (1.0 / 127.0);
+            vec4 k_lo, k_hi;
+            unpack_i8_pair(kq_p, ks, k_lo, k_hi);
+            float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
 
-                uvec2 kq_p = Uvec2Ref(kq_addr).v[lane];
-                float ks = float(F16RWRef(ks_addr).v[lane]) * (1.0 / 127.0);
-                vec4 k_lo = vec4(
-                    float(bitfieldExtract(int(kq_p.x),  0, 8)),
-                    float(bitfieldExtract(int(kq_p.x),  8, 8)),
-                    float(bitfieldExtract(int(kq_p.x), 16, 8)),
-                    float(bitfieldExtract(int(kq_p.x), 24, 8))) * ks;
-                vec4 k_hi = vec4(
-                    float(bitfieldExtract(int(kq_p.y),  0, 8)),
-                    float(bitfieldExtract(int(kq_p.y),  8, 8)),
-                    float(bitfieldExtract(int(kq_p.y), 16, 8)),
-                    float(bitfieldExtract(int(kq_p.y), 24, 8))) * ks;
-                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
+            float new_m = max(m_i, score);
+            float alpha = is_first ? 0.0 : exp(m_i - new_m);
+            float p = exp(score - new_m);
 
-                float new_m = max(m_i, score);
-                float alpha = exp(m_i - new_m);
-                float p = exp(score - new_m);
+            uvec2 vq_p = Uvec2Ref(vq_addr).v[lane];
+            float vs = float(F16RWRef(vs_addr).v[lane]) * (1.0 / 127.0);
+            vec4 v_lo, v_hi;
+            unpack_i8_pair(vq_p, vs, v_lo, v_hi);
 
-                uvec2 vq_p = Uvec2Ref(vq_addr).v[lane];
-                float vs = float(F16RWRef(vs_addr).v[lane]) * (1.0 / 127.0);
-                vec4 v_lo = vec4(
-                    float(bitfieldExtract(int(vq_p.x),  0, 8)),
-                    float(bitfieldExtract(int(vq_p.x),  8, 8)),
-                    float(bitfieldExtract(int(vq_p.x), 16, 8)),
-                    float(bitfieldExtract(int(vq_p.x), 24, 8))) * vs;
-                vec4 v_hi = vec4(
-                    float(bitfieldExtract(int(vq_p.y),  0, 8)),
-                    float(bitfieldExtract(int(vq_p.y),  8, 8)),
-                    float(bitfieldExtract(int(vq_p.y), 16, 8)),
-                    float(bitfieldExtract(int(vq_p.y), 24, 8))) * vs;
-
-                l_i = l_i * alpha + p;
-                acc_lo = acc_lo * alpha + p * v_lo;
-                acc_hi = acc_hi * alpha + p * v_hi;
-                m_i = new_m;
-            }
+            l_i = l_i * alpha + p;
+            acc_lo = acc_lo * alpha + p * v_lo;
+            acc_hi = acc_hi * alpha + p * v_hi;
+            m_i = new_m;
+            is_first = false;
         }
 
         if (lane == 0u) {
@@ -425,6 +342,229 @@ void main() {
             F32Vec4RWRef out4 = F32Vec4RWRef(pc.attn_out_ptr + uint64_t(qh) * 1024ul);
             out4.v[lane * 2u]      = (sum_lo * inv_l) * g_lo;
             out4.v[lane * 2u + 1u] = (sum_hi * inv_l) * g_hi;
+        }
+    } else {
+        // Sparse Split-K Flash-Decoding + GQA head sharing:
+        // Dispatch(16 / GQA_GROUP, n_splits, 1). Each WG shares sel/block_slot/K/V loads across
+        // GQA_GROUP query heads belonging to the same KV head kh, pipelining 2 blocks in flight.
+        uint n_splits = max(pc.n_splits, 1u);
+        uint sp = gl_WorkGroupID.y;
+        uint qh_base = wg * GQA_GROUP;
+        uint kh = qh_base >> 3u;
+        const float attn_scale = 0.0625; // 1.0 / sqrt(256.0)
+
+        vec4 q_lo[GQA_GROUP];
+        vec4 q_hi[GQA_GROUP];
+        float m_i[GQA_GROUP];
+        float l_i[GQA_GROUP];
+        vec4 acc_lo[GQA_GROUP];
+        vec4 acc_hi[GQA_GROUP];
+        for (uint g_i = 0u; g_i < GQA_GROUP; ++g_i) {
+            F32Vec4Ref q_in4 = F32Vec4Ref(pc.q_cur_ptr + uint64_t(qh_base + g_i) * 1024ul);
+            q_lo[g_i] = q_in4.v[lane * 2u];
+            q_hi[g_i] = q_in4.v[lane * 2u + 1u];
+            m_i[g_i] = -3.402823466e38;
+            l_i[g_i] = 0.0;
+            acc_lo[g_i] = vec4(0.0);
+            acc_hi[g_i] = vec4(0.0);
+        }
+        bool is_first = true;
+
+        uint chunk = (512u + n_splits - 1u) / n_splits;
+        uint b_start = sp * chunk;
+        uint b_end = min(b_start + chunk, 512u);
+
+        U32Ref sel = U32Ref(pc.sel_blocks_ptr);
+        bool use_hot = (pc.hot_ptr != 0ul);
+        KvHotDescRef hd = KvHotDescRef(pc.hot_ptr);
+
+        if (use_hot) {
+            U16Ref bslot = U16Ref(hd.block_slot_ptr);
+            uint64_t lane_off_q = uint64_t(sg_id) * 512ul + uint64_t(kh) * 256ul;
+            uint64_t lane_off_s = uint64_t(sg_id) * 128ul + uint64_t(kh) * 64ul;
+            for (uint bi = b_start; bi < b_end; bi += 2u) {
+                uint blk0 = sel.v[bi];
+                uint hs0 = uint(bslot.v[blk0]);
+                uint64_t hq0 = uint64_t(hs0) * 2048ul + lane_off_q;
+                uint64_t hs_o0 = uint64_t(hs0) * 512ul + lane_off_s;
+
+                bool has1 = (bi + 1u < b_end);
+                uint blk1 = has1 ? sel.v[bi + 1u] : blk0;
+                uint hs1 = has1 ? uint(bslot.v[blk1]) : hs0;
+                uint64_t hq1 = uint64_t(hs1) * 2048ul + lane_off_q;
+                uint64_t hs_o1 = uint64_t(hs1) * 512ul + lane_off_s;
+
+                // Issue K + V loads for both blocks in flight simultaneously.
+                uvec2 kq0 = Uvec2Ref(hd.hot_k_q + hq0).v[lane];
+                float16_t ks0_h = F16RWRef(hd.hot_k_s + hs_o0).v[lane];
+                uvec2 vq0 = Uvec2Ref(hd.hot_v_q + hq0).v[lane];
+                float16_t vs0_h = F16RWRef(hd.hot_v_s + hs_o0).v[lane];
+
+                uvec2 kq1 = uvec2(0u), vq1 = uvec2(0u);
+                float16_t ks1_h = float16_t(0.0), vs1_h = float16_t(0.0);
+                if (has1) {
+                    kq1 = Uvec2Ref(hd.hot_k_q + hq1).v[lane];
+                    ks1_h = F16RWRef(hd.hot_k_s + hs_o1).v[lane];
+                    vq1 = Uvec2Ref(hd.hot_v_q + hq1).v[lane];
+                    vs1_h = F16RWRef(hd.hot_v_s + hs_o1).v[lane];
+                }
+
+                // Block 0
+                {
+                    vec4 k_lo, k_hi, v_lo, v_hi;
+                    unpack_i8_pair(kq0, float(ks0_h) * (1.0 / 127.0), k_lo, k_hi);
+                    unpack_i8_pair(vq0, float(vs0_h) * (1.0 / 127.0), v_lo, v_hi);
+                    for (uint g_i = 0u; g_i < GQA_GROUP; ++g_i) {
+                        float score = subgroupAdd(dot(q_lo[g_i], k_lo) + dot(q_hi[g_i], k_hi)) * attn_scale;
+                        float new_m = max(m_i[g_i], score);
+                        float alpha = is_first ? 0.0 : exp(m_i[g_i] - new_m);
+                        float p = exp(score - new_m);
+                        l_i[g_i] = l_i[g_i] * alpha + p;
+                        acc_lo[g_i] = acc_lo[g_i] * alpha + p * v_lo;
+                        acc_hi[g_i] = acc_hi[g_i] * alpha + p * v_hi;
+                        m_i[g_i] = new_m;
+                    }
+                    is_first = false;
+                }
+                // Block 1
+                if (has1) {
+                    vec4 k_lo, k_hi, v_lo, v_hi;
+                    unpack_i8_pair(kq1, float(ks1_h) * (1.0 / 127.0), k_lo, k_hi);
+                    unpack_i8_pair(vq1, float(vs1_h) * (1.0 / 127.0), v_lo, v_hi);
+                    for (uint g_i = 0u; g_i < GQA_GROUP; ++g_i) {
+                        float score = subgroupAdd(dot(q_lo[g_i], k_lo) + dot(q_hi[g_i], k_hi)) * attn_scale;
+                        float new_m = max(m_i[g_i], score);
+                        float alpha = exp(m_i[g_i] - new_m);
+                        float p = exp(score - new_m);
+                        l_i[g_i] = l_i[g_i] * alpha + p;
+                        acc_lo[g_i] = acc_lo[g_i] * alpha + p * v_lo;
+                        acc_hi[g_i] = acc_hi[g_i] * alpha + p * v_hi;
+                        m_i[g_i] = new_m;
+                    }
+                }
+            }
+        } else {
+            for (uint bi = b_start; bi < b_end; ++bi) {
+                uint blk = sel.v[bi];
+                uint t = blk * 4u + sg_id;
+                uint pg = t >> 12u;
+                uint pi = t & 4095u;
+                uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
+                uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
+                uvec2 kq_p = Uvec2Ref(pt.k_q[pg] + q_off).v[lane];
+                float16_t ks_h = F16RWRef(pt.k_s[pg] + s_off).v[lane];
+                uvec2 vq_p = Uvec2Ref(pt.v_q[pg] + q_off).v[lane];
+                float16_t vs_h = F16RWRef(pt.v_s[pg] + s_off).v[lane];
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                unpack_i8_pair(kq_p, float(ks_h) * (1.0 / 127.0), k_lo, k_hi);
+                unpack_i8_pair(vq_p, float(vs_h) * (1.0 / 127.0), v_lo, v_hi);
+                for (uint g_i = 0u; g_i < GQA_GROUP; ++g_i) {
+                    float score = subgroupAdd(dot(q_lo[g_i], k_lo) + dot(q_hi[g_i], k_hi)) * attn_scale;
+                    float new_m = max(m_i[g_i], score);
+                    float alpha = is_first ? 0.0 : exp(m_i[g_i] - new_m);
+                    float p = exp(score - new_m);
+                    l_i[g_i] = l_i[g_i] * alpha + p;
+                    acc_lo[g_i] = acc_lo[g_i] * alpha + p * v_lo;
+                    acc_hi[g_i] = acc_hi[g_i] * alpha + p * v_hi;
+                    m_i[g_i] = new_m;
+                }
+                is_first = false;
+            }
+        }
+
+        // Tail tokens (0..3) processed only by the final split
+        if (sp + 1u == n_splits) {
+            uint tail_start = ((pc.pos + 1u) >> 2u) * 4u;
+            uint t = tail_start + sg_id;
+            if (t <= pc.pos) {
+                uint64_t kq_addr, ks_addr, vq_addr, vs_addr;
+                uint blk = t >> 2u;
+                uint hs = (use_hot && blk < pc.hot_max_blocks) ? uint(U16Ref(hd.block_slot_ptr).v[blk]) : 0xFFFFu;
+                if (hs != 0xFFFFu) {
+                    uint r = t & 3u;
+                    uint64_t hq_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 256ul;
+                    uint64_t hs_off = ((uint64_t(hs) * 4ul + uint64_t(r)) * 2ul + uint64_t(kh)) * 64ul;
+                    kq_addr = hd.hot_k_q + hq_off;
+                    ks_addr = hd.hot_k_s + hs_off;
+                    vq_addr = hd.hot_v_q + hq_off;
+                    vs_addr = hd.hot_v_s + hs_off;
+                } else {
+                    uint pg = t >> 12u;
+                    uint pi = t & 4095u;
+                    uint64_t q_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 256ul;
+                    uint64_t s_off = (uint64_t(pi) * 2ul + uint64_t(kh)) * 64ul;
+                    kq_addr = pt.k_q[pg] + q_off;
+                    ks_addr = pt.k_s[pg] + s_off;
+                    vq_addr = pt.v_q[pg] + q_off;
+                    vs_addr = pt.v_s[pg] + s_off;
+                }
+                uvec2 kq_p = Uvec2Ref(kq_addr).v[lane];
+                float ks = float(F16RWRef(ks_addr).v[lane]) * (1.0 / 127.0);
+                uvec2 vq_p = Uvec2Ref(vq_addr).v[lane];
+                float vs = float(F16RWRef(vs_addr).v[lane]) * (1.0 / 127.0);
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                unpack_i8_pair(kq_p, ks, k_lo, k_hi);
+                unpack_i8_pair(vq_p, vs, v_lo, v_hi);
+                for (uint g_i = 0u; g_i < GQA_GROUP; ++g_i) {
+                    float score = subgroupAdd(dot(q_lo[g_i], k_lo) + dot(q_hi[g_i], k_hi)) * attn_scale;
+                    float new_m = max(m_i[g_i], score);
+                    float alpha = is_first ? 0.0 : exp(m_i[g_i] - new_m);
+                    float p = exp(score - new_m);
+                    l_i[g_i] = l_i[g_i] * alpha + p;
+                    acc_lo[g_i] = acc_lo[g_i] * alpha + p * v_lo;
+                    acc_hi[g_i] = acc_hi[g_i] * alpha + p * v_hi;
+                    m_i[g_i] = new_m;
+                }
+            }
+        }
+
+        // Reduce the 4 subgroups per Q head reusing the 4 KiB LDS scratch.
+        F32Vec4RWRef part_acc = F32Vec4RWRef(pc.split_scratch_ptr);
+        F32Vec2RWRef part_ml  = F32Vec2RWRef(pc.split_scratch_ptr + uint64_t(SPLIT_ML_OFF_BYTES));
+        for (uint g_i = 0u; g_i < GQA_GROUP; ++g_i) {
+            if (lane == 0u) {
+                s_m[sg_id] = m_i[g_i];
+                s_l[sg_id] = l_i[g_i];
+            }
+            s_acc[sg_id][lane * 2u]      = acc_lo[g_i];
+            s_acc[sg_id][lane * 2u + 1u] = acc_hi[g_i];
+            barrier();
+
+            if (sg_id == 0u) {
+                float M = -3.402823466e38;
+                for (uint s = 0u; s < 4u; ++s) {
+                    if (s_l[s] > 0.0) M = max(M, s_m[s]);
+                }
+                float L = 0.0;
+                vec4 sum_lo = vec4(0.0);
+                vec4 sum_hi = vec4(0.0);
+                for (uint s = 0u; s < 4u; ++s) {
+                    float ls = s_l[s];
+                    if (ls > 0.0) {
+                        float w = exp(s_m[s] - M);
+                        L += ls * w;
+                        sum_lo += w * s_acc[s][lane * 2u];
+                        sum_hi += w * s_acc[s][lane * 2u + 1u];
+                    }
+                }
+                uint qh = qh_base + g_i;
+                if (n_splits == 1u) {
+                    float inv_l = (L > 0.0) ? (1.0 / L) : 0.0;
+                    F32Vec4Ref gate4 = F32Vec4Ref(pc.q_full_ptr + uint64_t(qh) * 2048ul + 1024ul);
+                    vec4 g_lo = vec4(1.0) / (vec4(1.0) + exp(-gate4.v[lane * 2u]));
+                    vec4 g_hi = vec4(1.0) / (vec4(1.0) + exp(-gate4.v[lane * 2u + 1u]));
+                    F32Vec4RWRef out4 = F32Vec4RWRef(pc.attn_out_ptr + uint64_t(qh) * 1024ul);
+                    out4.v[lane * 2u]      = (sum_lo * inv_l) * g_lo;
+                    out4.v[lane * 2u + 1u] = (sum_hi * inv_l) * g_hi;
+                } else {
+                    uint idx = qh * MAX_SPLITS + sp;
+                    if (lane == 0u) part_ml.v[idx] = vec2(M, L);
+                    uint a_base = idx * 64u;
+                    part_acc.v[a_base + lane * 2u]      = sum_lo;
+                    part_acc.v[a_base + lane * 2u + 1u] = sum_hi;
+                }
+            }
+            if (g_i + 1u < GQA_GROUP) barrier();
         }
     }
 }

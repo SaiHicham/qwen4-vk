@@ -291,9 +291,10 @@ struct QsaDecodePC {
     uint32_t use_sparse = 0;
     uint64_t hot_ptr = 0;
     uint32_t hot_max_blocks = 0;
-    uint32_t _pad_hot = 0;
+    uint32_t n_splits = 1;
+    uint64_t split_scratch_ptr = 0;
 };
-static_assert(sizeof(QsaDecodePC) == 112);
+static_assert(sizeof(QsaDecodePC) == 120);
 
 struct KvPromotePC {
     uint64_t page_table_ptr = 0;
@@ -878,6 +879,13 @@ VkQwen4Model::VkQwen4Model(
           if (v >= 1 && v <= 512) return static_cast<uint32_t>(v);
           return 128u;
       }()),
+      qsa_dec_splits_([]() -> uint32_t {
+          const char* s = std::getenv("QWEN4_QSA_DEC_SPLITS");
+          if (s == nullptr || s[0] == '\0') return 16u;
+          const long v = std::strtol(s, nullptr, 10);
+          if (v >= 1 && v <= 32) return static_cast<uint32_t>(v);
+          return 16u;
+      }()),
       enable_mtp_(enable_mtp) {
     try {
         VkAllocatorConfig acfg;
@@ -1114,6 +1122,9 @@ VkQwen4Model::VkQwen4Model(
             d_kv_miss_list_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
                                             1025ull * sizeof(uint32_t), GgmlType::I32);
         }
+        d_qsa_split_scratch_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                             (16ull * 32ull * 256ull + 16ull * 32ull * 2ull) * sizeof(float),
+                                             GgmlType::F32);
 
         const uint64_t gdn_S_bytes = static_cast<uint64_t>(cfg_.ssm_v_heads) *
                                      cfg_.ssm_state_size * cfg_.ssm_state_size * sizeof(float);
@@ -1581,8 +1592,10 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       kv_offload_(other.kv_offload_),
       kv_hot_blocks_(other.kv_hot_blocks_),
       kv_promote_wgs_(other.kv_promote_wgs_),
+      qsa_dec_splits_(other.qsa_dec_splits_),
       kv_hot_max_blocks_(other.kv_hot_max_blocks_),
       d_kv_miss_list_(other.d_kv_miss_list_),
+      d_qsa_split_scratch_(other.d_qsa_split_scratch_),
       kv_page_slabs_(std::move(other.kv_page_slabs_)),
       kv_host_page_slabs_(std::move(other.kv_host_page_slabs_)),
       rb_pf_stage_pt_(other.rb_pf_stage_pt_),
@@ -2346,9 +2359,21 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         const uint32_t pq_qd = active_prof_ ? active_prof_->mark(cmd) : 0u;
         qp.mode = 1u;
         qp.use_sparse = use_sparse ? 1u : 0u;
+        qp.n_splits = use_sparse ? qsa_dec_splits_ : 1u;
+        qp.split_scratch_ptr = d_qsa_split_scratch_.addr;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-        vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+        if (use_sparse) {
+            vkCmdDispatch(cmd, cfg_.n_head / 4u, qsa_dec_splits_, 1);
+            if (qsa_dec_splits_ > 1u) {
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+                qp.mode = 2u;
+                vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+            }
+        } else {
+            vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+        }
         if (active_prof_) {
             const uint32_t pq_end = active_prof_->mark(cmd);
             active_prof_->add(pq_qd, pq_end, DenseProfKind::QSA_Dec);
@@ -3421,9 +3446,17 @@ bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
         qp.use_sparse        = 1u;
         qp.hot_ptr           = kv_offload_ ? st.rb_kv_hot_desc.addr : 0ull;
         qp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
+        qp.n_splits          = qsa_dec_splits_;
+        qp.split_scratch_ptr = d_qsa_split_scratch_.addr;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
         vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-        vkCmdDispatch(cmd, NH, 1, 1);
+        vkCmdDispatch(cmd, NH / 4u, qsa_dec_splits_, 1);
+        if (qsa_dec_splits_ > 1u) {
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+            qp.mode = 2u;
+            vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+            vkCmdDispatch(cmd, NH, 1, 1);
+        }
 
         {
             VkMemoryBarrier2 mb{};

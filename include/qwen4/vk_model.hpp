@@ -586,8 +586,10 @@ private:
     bool kv_offload_ = false;
     uint32_t kv_hot_blocks_ = kKvHotBlocks;
     uint32_t kv_promote_wgs_ = 128u;
+    uint32_t qsa_dec_splits_ = 16u;
     uint32_t kv_hot_max_blocks_ = 0;
     GpuTensor d_kv_miss_list_;
+    GpuTensor d_qsa_split_scratch_;
     std::vector<GpuTensor> kv_page_slabs_;
     std::vector<GpuTensor> kv_host_page_slabs_;
     GpuTensor rb_pf_stage_pt_; // [1] KvPageTable pointing at pf_xn_ 160 MiB staging region
