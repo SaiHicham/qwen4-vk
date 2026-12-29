@@ -57,82 +57,95 @@ inline __m256 decode_u8x8_signed_avx2(uint64_t grid_u64, uint8_t signs_byte, con
     return _mm256_xor_ps(f8, sm);
 }
 
-float dot_iq2_xxs_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
+template <uint32_t K_TOKS>
+void dot_iq2_xxs_avx2_n(const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
     const auto& stbl = sign_xor_table();
     const int64_t nb = n >> 8;
-    __m256 total = _mm256_setzero_ps();
+    __m256 total[K_TOKS];
+    for (uint32_t k = 0; k < K_TOKS; ++k) total[k] = _mm256_setzero_ps();
 
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* bp = row_ptr + b * 66;
         const float d = fp16_to_fp32(read_u16_le(bp));
         const uint8_t* qs = bp + 2;
-        const float* xb = x + (b << 8);
+        const int64_t xoff = b << 8;
 
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const uint32_t aux0 = read_u32_le(qs + 8 * ib32 + 0);
             const uint32_t aux1 = read_u32_le(qs + 8 * ib32 + 4);
             const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
 
-            __m256 sub = _mm256_setzero_ps();
+            __m256 sub[K_TOKS];
+            for (uint32_t k = 0; k < K_TOKS; ++k) sub[k] = _mm256_setzero_ps();
             for (int l = 0; l < 4; ++l) {
                 const uint8_t gidx = static_cast<uint8_t>((aux0 >> (8 * l)) & 0xFFu);
                 const uint8_t sgn = iq_tables::ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
                 const __m256 w8 = decode_u8x8_signed_avx2(iq_tables::iq2xxs_grid[gidx], sgn, stbl);
-                sub = _mm256_fmadd_ps(w8, _mm256_loadu_ps(xb + 32 * ib32 + 8 * l), sub);
+                const int64_t x_idx = xoff + 32 * ib32 + 8 * l;
+                for (uint32_t k = 0; k < K_TOKS; ++k) {
+                    sub[k] = _mm256_fmadd_ps(w8, _mm256_loadu_ps(xs[k] + x_idx), sub[k]);
+                }
             }
-            total = _mm256_fmadd_ps(sub, _mm256_set1_ps(db), total);
+            const __m256 vdb = _mm256_set1_ps(db);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                total[k] = _mm256_fmadd_ps(sub[k], vdb, total[k]);
+            }
         }
     }
-    return hsum_avx2(total);
+    for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = hsum_avx2(total[k]);
 }
 
-float dot_iq2_xs_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
+template <uint32_t K_TOKS>
+void dot_iq2_xs_avx2_n(const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
     const auto& stbl = sign_xor_table();
     const int64_t nb = n >> 8;
-    __m256 total = _mm256_setzero_ps();
+    __m256 total[K_TOKS];
+    for (uint32_t k = 0; k < K_TOKS; ++k) total[k] = _mm256_setzero_ps();
 
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* bp = row_ptr + b * 74;
         const float d = fp16_to_fp32(read_u16_le(bp));
         const uint8_t* qs = bp + 2;
         const uint8_t* scales = bp + 66;
-        const float* xb = x + (b << 8);
+        const int64_t xoff = b << 8;
 
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0xF)) * 0.25f;
             const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
-            const float* x32 = xb + 32 * ib32;
+            const int64_t x32 = xoff + 32 * ib32;
 
             const uint16_t q0 = read_u16_le(qs + 2 * (4 * ib32 + 0));
             const uint16_t q1 = read_u16_le(qs + 2 * (4 * ib32 + 1));
-            __m256 sub0 = _mm256_mul_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q0 & 511u], iq_tables::ksigns_iq2xs[q0 >> 9], stbl),
-                _mm256_loadu_ps(x32));
-            sub0 = _mm256_fmadd_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q1 & 511u], iq_tables::ksigns_iq2xs[q1 >> 9], stbl),
-                _mm256_loadu_ps(x32 + 8),
-                sub0);
-            total = _mm256_fmadd_ps(sub0, _mm256_set1_ps(db0), total);
+            const __m256 w0 = decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q0 & 511u], iq_tables::ksigns_iq2xs[q0 >> 9], stbl);
+            const __m256 w1 = decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q1 & 511u], iq_tables::ksigns_iq2xs[q1 >> 9], stbl);
+            const __m256 vdb0 = _mm256_set1_ps(db0);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                __m256 sub0 = _mm256_mul_ps(w0, _mm256_loadu_ps(xs[k] + x32));
+                sub0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xs[k] + x32 + 8), sub0);
+                total[k] = _mm256_fmadd_ps(sub0, vdb0, total[k]);
+            }
 
             const uint16_t q2 = read_u16_le(qs + 2 * (4 * ib32 + 2));
             const uint16_t q3 = read_u16_le(qs + 2 * (4 * ib32 + 3));
-            __m256 sub1 = _mm256_mul_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q2 & 511u], iq_tables::ksigns_iq2xs[q2 >> 9], stbl),
-                _mm256_loadu_ps(x32 + 16));
-            sub1 = _mm256_fmadd_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q3 & 511u], iq_tables::ksigns_iq2xs[q3 >> 9], stbl),
-                _mm256_loadu_ps(x32 + 24),
-                sub1);
-            total = _mm256_fmadd_ps(sub1, _mm256_set1_ps(db1), total);
+            const __m256 w2 = decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q2 & 511u], iq_tables::ksigns_iq2xs[q2 >> 9], stbl);
+            const __m256 w3 = decode_u8x8_signed_avx2(iq_tables::iq2xs_grid[q3 & 511u], iq_tables::ksigns_iq2xs[q3 >> 9], stbl);
+            const __m256 vdb1 = _mm256_set1_ps(db1);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                __m256 sub1 = _mm256_mul_ps(w2, _mm256_loadu_ps(xs[k] + x32 + 16));
+                sub1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xs[k] + x32 + 24), sub1);
+                total[k] = _mm256_fmadd_ps(sub1, vdb1, total[k]);
+            }
         }
     }
-    return hsum_avx2(total);
+    for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = hsum_avx2(total[k]);
 }
 
-float dot_iq2_s_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
+template <uint32_t K_TOKS>
+void dot_iq2_s_avx2_n(const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
     const auto& stbl = sign_xor_table();
     const int64_t nb = n >> 8;
-    __m256 total = _mm256_setzero_ps();
+    __m256 total[K_TOKS];
+    for (uint32_t k = 0; k < K_TOKS; ++k) total[k] = _mm256_setzero_ps();
 
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* bp = row_ptr + b * 82;
@@ -141,79 +154,90 @@ float dot_iq2_s_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
         const uint8_t* signs = bp + 34;
         const uint8_t* qh = bp + 66;
         const uint8_t* scales = bp + 74;
-        const float* xb = x + (b << 8);
+        const int64_t xoff = b << 8;
 
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0xF)) * 0.25f;
             const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
-            const float* x32 = xb + 32 * ib32;
+            const int64_t x32 = xoff + 32 * ib32;
             const uint32_t qhb = qh[ib32];
 
             const uint32_t i0 = qs[0] | ((qhb << 8) & 0x300u);
             const uint32_t i1 = qs[1] | ((qhb << 6) & 0x300u);
-            __m256 sub0 = _mm256_mul_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i0], signs[0], stbl),
-                _mm256_loadu_ps(x32));
-            sub0 = _mm256_fmadd_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i1], signs[1], stbl),
-                _mm256_loadu_ps(x32 + 8),
-                sub0);
-            total = _mm256_fmadd_ps(sub0, _mm256_set1_ps(db0), total);
+            const __m256 w0 = decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i0], signs[0], stbl);
+            const __m256 w1 = decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i1], signs[1], stbl);
+            const __m256 vdb0 = _mm256_set1_ps(db0);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                __m256 sub0 = _mm256_mul_ps(w0, _mm256_loadu_ps(xs[k] + x32));
+                sub0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xs[k] + x32 + 8), sub0);
+                total[k] = _mm256_fmadd_ps(sub0, vdb0, total[k]);
+            }
 
             const uint32_t i2 = qs[2] | ((qhb << 4) & 0x300u);
             const uint32_t i3 = qs[3] | ((qhb << 2) & 0x300u);
-            __m256 sub1 = _mm256_mul_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i2], signs[2], stbl),
-                _mm256_loadu_ps(x32 + 16));
-            sub1 = _mm256_fmadd_ps(
-                decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i3], signs[3], stbl),
-                _mm256_loadu_ps(x32 + 24),
-                sub1);
-            total = _mm256_fmadd_ps(sub1, _mm256_set1_ps(db1), total);
+            const __m256 w2 = decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i2], signs[2], stbl);
+            const __m256 w3 = decode_u8x8_signed_avx2(iq_tables::iq2s_grid[i3], signs[3], stbl);
+            const __m256 vdb1 = _mm256_set1_ps(db1);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                __m256 sub1 = _mm256_mul_ps(w2, _mm256_loadu_ps(xs[k] + x32 + 16));
+                sub1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xs[k] + x32 + 24), sub1);
+                total[k] = _mm256_fmadd_ps(sub1, vdb1, total[k]);
+            }
 
             qs += 4;
             signs += 4;
         }
     }
-    return hsum_avx2(total);
+    for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = hsum_avx2(total[k]);
 }
 
-float dot_iq3_xxs_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
+template <uint32_t K_TOKS>
+void dot_iq3_xxs_avx2_n(const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
     const auto& stbl = sign_xor_table();
     const int64_t nb = n >> 8;
-    __m256 total = _mm256_setzero_ps();
+    __m256 total[K_TOKS];
+    for (uint32_t k = 0; k < K_TOKS; ++k) total[k] = _mm256_setzero_ps();
 
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* bp = row_ptr + b * 98;
         const float d = fp16_to_fp32(read_u16_le(bp));
         const uint8_t* qs = bp + 2;
         const uint8_t* ss = bp + 66;
-        const float* xb = x + (b << 8);
+        const int64_t xoff = b << 8;
 
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const uint32_t aux32 = read_u32_le(ss + 4 * ib32);
             const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-            const float* x32 = xb + 32 * ib32;
+            const int64_t x32 = xoff + 32 * ib32;
 
-            __m256 sub = _mm256_setzero_ps();
+            __m256 sub[K_TOKS];
+            for (uint32_t k = 0; k < K_TOKS; ++k) sub[k] = _mm256_setzero_ps();
             for (int l = 0; l < 4; ++l) {
                 const uint8_t sgn = iq_tables::ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
                 const uint64_t g1 = iq_tables::iq3xxs_grid[qs[2 * l + 0]];
                 const uint64_t g2 = iq_tables::iq3xxs_grid[qs[2 * l + 1]];
                 const __m256 w8 = decode_u8x8_signed_avx2(g1 | (g2 << 32), sgn, stbl);
-                sub = _mm256_fmadd_ps(w8, _mm256_loadu_ps(x32 + 8 * l), sub);
+                const int64_t x_idx = x32 + 8 * l;
+                for (uint32_t k = 0; k < K_TOKS; ++k) {
+                    sub[k] = _mm256_fmadd_ps(w8, _mm256_loadu_ps(xs[k] + x_idx), sub[k]);
+                }
             }
-            total = _mm256_fmadd_ps(sub, _mm256_set1_ps(db), total);
+            const __m256 vdb = _mm256_set1_ps(db);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                total[k] = _mm256_fmadd_ps(sub[k], vdb, total[k]);
+            }
             qs += 8;
         }
     }
-    return hsum_avx2(total);
+    for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = hsum_avx2(total[k]);
 }
 
-float dot_iq3_s_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
+template <uint32_t K_TOKS>
+void dot_iq3_s_avx2_n(const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
     const auto& stbl = sign_xor_table();
     const int64_t nb = n >> 8;
-    __m256 total = _mm256_setzero_ps();
+    __m256 total[K_TOKS];
+    for (uint32_t k = 0; k < K_TOKS; ++k) total[k] = _mm256_setzero_ps();
 
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* bp = row_ptr + b * 110;
@@ -222,35 +246,44 @@ float dot_iq3_s_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
         const uint8_t* qh = bp + 66;
         const uint8_t* signs = bp + 74;
         const uint8_t* scales = bp + 106;
-        const float* xb = x + (b << 8);
+        const int64_t xoff = b << 8;
 
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const uint8_t sc_byte = scales[ib32 >> 1];
             const uint32_t sc4 = (ib32 & 1) ? (sc_byte >> 4) : (sc_byte & 0xFu);
             const float db = d * static_cast<float>(1u + 2u * sc4);
             const uint32_t qhb = qh[ib32];
-            const float* x32 = xb + 32 * ib32;
+            const int64_t x32 = xoff + 32 * ib32;
 
-            __m256 sub = _mm256_setzero_ps();
+            __m256 sub[K_TOKS];
+            for (uint32_t k = 0; k < K_TOKS; ++k) sub[k] = _mm256_setzero_ps();
             for (int l = 0; l < 4; ++l) {
                 const uint32_t idx1 = qs[2 * l + 0] | ((qhb << (8 - 2 * l)) & 256u);
                 const uint32_t idx2 = qs[2 * l + 1] | ((qhb << (7 - 2 * l)) & 256u);
                 const uint64_t g1 = iq_tables::iq3s_grid[idx1];
                 const uint64_t g2 = iq_tables::iq3s_grid[idx2];
                 const __m256 w8 = decode_u8x8_signed_avx2(g1 | (g2 << 32), signs[l], stbl);
-                sub = _mm256_fmadd_ps(w8, _mm256_loadu_ps(x32 + 8 * l), sub);
+                const int64_t x_idx = x32 + 8 * l;
+                for (uint32_t k = 0; k < K_TOKS; ++k) {
+                    sub[k] = _mm256_fmadd_ps(w8, _mm256_loadu_ps(xs[k] + x_idx), sub[k]);
+                }
             }
-            total = _mm256_fmadd_ps(sub, _mm256_set1_ps(db), total);
+            const __m256 vdb = _mm256_set1_ps(db);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                total[k] = _mm256_fmadd_ps(sub[k], vdb, total[k]);
+            }
             qs += 8;
             signs += 4;
         }
     }
-    return hsum_avx2(total);
+    for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = hsum_avx2(total[k]);
 }
 
-float dot_iq1_m_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
+template <uint32_t K_TOKS>
+void dot_iq1_m_avx2_n(const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
     const int64_t nb = n >> 8;
-    __m256 total = _mm256_setzero_ps();
+    __m256 total[K_TOKS];
+    for (uint32_t k = 0; k < K_TOKS; ++k) total[k] = _mm256_setzero_ps();
     const __m256 v_pos_delta = _mm256_set1_ps(iq_tables::kIq1sDelta);
     const __m256 v_neg_delta = _mm256_set1_ps(-iq_tables::kIq1sDelta);
 
@@ -268,13 +301,13 @@ float dot_iq1_m_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
         const uint16_t d_u16 = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
                                                      ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
         const float d = fp16_to_fp32(d_u16);
-        const float* xb = x + (b << 8);
+        const int64_t xoff = b << 8;
 
         for (int ib = 0; ib < 8; ++ib) {
             const uint16_t sc_word = sc[ib >> 1];
             const float dl1 = d * static_cast<float>(2u * ((sc_word >> (6 * (ib & 1) + 0)) & 0x7u) + 1u);
             const float dl2 = d * static_cast<float>(2u * ((sc_word >> (6 * (ib & 1) + 3)) & 0x7u) + 1u);
-            const float* x32 = xb + 32 * ib;
+            const int64_t x32 = xoff + 32 * ib;
 
             const uint16_t idx0 = static_cast<uint16_t>(qs[0] | ((static_cast<uint32_t>(qh[0]) << 8) & 0x700u));
             const uint16_t idx1 = static_cast<uint16_t>(qs[1] | ((static_cast<uint32_t>(qh[0]) << 4) & 0x700u));
@@ -287,33 +320,67 @@ float dot_iq1_m_avx2(const uint8_t* row_ptr, const float* x, int64_t n) {
                 return _mm256_add_ps(f8, neg ? v_neg_delta : v_pos_delta);
             };
 
-            __m256 sub0 = _mm256_mul_ps(load_iq1_w(idx0, (qh[0] & 0x08u) != 0), _mm256_loadu_ps(x32 + 0));
-            sub0 = _mm256_fmadd_ps(load_iq1_w(idx1, (qh[0] & 0x80u) != 0), _mm256_loadu_ps(x32 + 8), sub0);
-            total = _mm256_fmadd_ps(sub0, _mm256_set1_ps(dl1), total);
+            const __m256 w0 = load_iq1_w(idx0, (qh[0] & 0x08u) != 0);
+            const __m256 w1 = load_iq1_w(idx1, (qh[0] & 0x80u) != 0);
+            const __m256 vdl1 = _mm256_set1_ps(dl1);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                __m256 sub0 = _mm256_mul_ps(w0, _mm256_loadu_ps(xs[k] + x32 + 0));
+                sub0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xs[k] + x32 + 8), sub0);
+                total[k] = _mm256_fmadd_ps(sub0, vdl1, total[k]);
+            }
 
-            __m256 sub1 = _mm256_mul_ps(load_iq1_w(idx2, (qh[1] & 0x08u) != 0), _mm256_loadu_ps(x32 + 16));
-            sub1 = _mm256_fmadd_ps(load_iq1_w(idx3, (qh[1] & 0x80u) != 0), _mm256_loadu_ps(x32 + 24), sub1);
-            total = _mm256_fmadd_ps(sub1, _mm256_set1_ps(dl2), total);
+            const __m256 w2 = load_iq1_w(idx2, (qh[1] & 0x08u) != 0);
+            const __m256 w3 = load_iq1_w(idx3, (qh[1] & 0x80u) != 0);
+            const __m256 vdl2 = _mm256_set1_ps(dl2);
+            for (uint32_t k = 0; k < K_TOKS; ++k) {
+                __m256 sub1 = _mm256_mul_ps(w2, _mm256_loadu_ps(xs[k] + x32 + 16));
+                sub1 = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xs[k] + x32 + 24), sub1);
+                total[k] = _mm256_fmadd_ps(sub1, vdl2, total[k]);
+            }
 
             qs += 4;
             qh += 2;
         }
     }
-    return hsum_avx2(total);
+    for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = hsum_avx2(total[k]);
+}
+
+template <uint32_t K_TOKS>
+void dot_iq_row_avx2_n(GgmlType type, const uint8_t* row_ptr, const float* const* xs, int64_t n, float* out) {
+    switch (type) {
+        case GgmlType::IQ1_M:   dot_iq1_m_avx2_n<K_TOKS>(row_ptr, xs, n, out); return;
+        case GgmlType::IQ2_XXS: dot_iq2_xxs_avx2_n<K_TOKS>(row_ptr, xs, n, out); return;
+        case GgmlType::IQ2_XS:  dot_iq2_xs_avx2_n<K_TOKS>(row_ptr, xs, n, out); return;
+        case GgmlType::IQ2_S:   dot_iq2_s_avx2_n<K_TOKS>(row_ptr, xs, n, out); return;
+        case GgmlType::IQ3_XXS: dot_iq3_xxs_avx2_n<K_TOKS>(row_ptr, xs, n, out); return;
+        case GgmlType::IQ3_S:   dot_iq3_s_avx2_n<K_TOKS>(row_ptr, xs, n, out); return;
+        default:
+            for (uint32_t k = 0; k < K_TOKS; ++k) out[k] = dot_quant_row(type, row_ptr, xs[k], n);
+            return;
+    }
+}
+
+inline void dot_iq_row_avx2_multi(
+    GgmlType type, const uint8_t* row_ptr, const float* const* xs, uint32_t k_toks, int64_t n, float* out) {
+    switch (k_toks) {
+        case 1u: dot_iq_row_avx2_n<1u>(type, row_ptr, xs, n, out); return;
+        case 2u: dot_iq_row_avx2_n<2u>(type, row_ptr, xs, n, out); return;
+        case 3u: dot_iq_row_avx2_n<3u>(type, row_ptr, xs, n, out); return;
+        case 4u: dot_iq_row_avx2_n<4u>(type, row_ptr, xs, n, out); return;
+        default:
+            for (uint32_t k = 0; k < k_toks; ++k) {
+                dot_iq_row_avx2_n<1u>(type, row_ptr, &xs[k], n, &out[k]);
+            }
+            return;
+    }
 }
 
 } // namespace
 
 float dot_iq_row_avx2(GgmlType type, const uint8_t* row_ptr, const float* x, int64_t n) {
-    switch (type) {
-        case GgmlType::IQ1_M:   return dot_iq1_m_avx2(row_ptr, x, n);
-        case GgmlType::IQ2_XXS: return dot_iq2_xxs_avx2(row_ptr, x, n);
-        case GgmlType::IQ2_XS:  return dot_iq2_xs_avx2(row_ptr, x, n);
-        case GgmlType::IQ2_S:   return dot_iq2_s_avx2(row_ptr, x, n);
-        case GgmlType::IQ3_XXS: return dot_iq3_xxs_avx2(row_ptr, x, n);
-        case GgmlType::IQ3_S:   return dot_iq3_s_avx2(row_ptr, x, n);
-        default:                return dot_quant_row(type, row_ptr, x, n);
-    }
+    float out = 0.0f;
+    dot_iq_row_avx2_n<1u>(type, row_ptr, &x, n, &out);
+    return out;
 }
 
 CpuMoePool::CpuMoePool(uint32_t num_threads)
@@ -395,13 +462,15 @@ void CpuMoePool::execute_task_range(uint32_t task_idx, uint32_t /*total_tasks*/)
             job_.out_sum[row0 + j] = static_cast<float>(local_acc[j]);
         }
     } else if (job_.phase == 3u) {
-        const uint32_t p = task_idx / job_.chunks_per_expert;
+        const uint32_t g = task_idx / job_.chunks_per_expert;
         const uint32_t chunk = task_idx % job_.chunks_per_expert;
         const uint32_t row0 = chunk * kGateChunkRows;
         const uint32_t row1 = std::min(row0 + kGateChunkRows, job_.n_ff);
 
-        const uint32_t eid = job_.pair_expert_ids[p];
-        const uint32_t tok = job_.pair_tok_ids[p];
+        const BatchExpertGroup& grp = batch_groups_[g];
+        const uint32_t eid = grp.expert_id;
+        const uint32_t p0 = grp.pair_start;
+        const uint32_t cnt = grp.pair_count;
         const GgmlType gt = job_.w_gate->type;
         const GgmlType ut = job_.w_up->type;
         const uint64_t grb = job_.w_gate->row_bytes();
@@ -409,13 +478,23 @@ void CpuMoePool::execute_task_range(uint32_t task_idx, uint32_t /*total_tasks*/)
         const uint8_t* g_base = job_.w_gate->data + static_cast<uint64_t>(eid) * job_.n_ff * grb;
         const uint8_t* u_base = job_.w_up->data   + static_cast<uint64_t>(eid) * job_.n_ff * urb;
         const int64_t K = static_cast<int64_t>(job_.w_gate->ne[0]);
-        const float* x_tok = job_.x_mixed + static_cast<size_t>(tok) * K;
-        float* dst = batch_inter_.data() + static_cast<size_t>(p) * job_.n_ff;
 
+        const float* xs[4] = {};
+        float* dsts[4] = {};
+        for (uint32_t k = 0; k < cnt; ++k) {
+            const uint32_t tok = job_.pair_tok_ids[p0 + k];
+            xs[k] = job_.x_mixed + static_cast<size_t>(tok) * K;
+            dsts[k] = batch_inter_.data() + static_cast<size_t>(p0 + k) * job_.n_ff;
+        }
+
+        float g_out[4] = {};
+        float u_out[4] = {};
         for (uint32_t r = row0; r < row1; ++r) {
-            const float g = dot_iq_row_avx2(gt, g_base + static_cast<uint64_t>(r) * grb, x_tok, K);
-            const float u = dot_iq_row_avx2(ut, u_base + static_cast<uint64_t>(r) * urb, x_tok, K);
-            dst[r] = (g / (1.0f + std::exp(-g))) * u;
+            dot_iq_row_avx2_multi(gt, g_base + static_cast<uint64_t>(r) * grb, xs, cnt, K, g_out);
+            dot_iq_row_avx2_multi(ut, u_base + static_cast<uint64_t>(r) * urb, xs, cnt, K, u_out);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                dsts[k][r] = (g_out[k] / (1.0f + std::exp(-g_out[k]))) * u_out[k];
+            }
         }
     } else {
         const uint32_t a_idx = task_idx / job_.down_chunks;
@@ -598,6 +677,18 @@ void CpuMoePool::run_expert_batch(
         ++c;
     }
 
+    batch_groups_.clear();
+    uint32_t p_cur = 0;
+    while (p_cur < n_pairs) {
+        const uint32_t eid = pair_expert_ids[p_cur];
+        uint32_t p_end = p_cur + 1u;
+        while (p_end < n_pairs && pair_expert_ids[p_end] == eid && (p_end - p_cur) < 4u) {
+            ++p_end;
+        }
+        batch_groups_.push_back({eid, p_cur, p_end - p_cur});
+        p_cur = p_end;
+    }
+
     job_.w_gate = &w_gate;
     job_.w_up = &w_up;
     job_.w_down = &w_down;
@@ -605,6 +696,7 @@ void CpuMoePool::run_expert_batch(
     job_.pair_tok_ids = pair_tok_ids;
     job_.pair_weights = pair_weights;
     job_.n_pairs = n_pairs;
+    job_.n_groups = static_cast<uint32_t>(batch_groups_.size());
     job_.x_mixed = mixed_batch;
     job_.out_sum = out_batch;
     job_.n_ff = n_ff;
@@ -613,7 +705,7 @@ void CpuMoePool::run_expert_batch(
 
     job_.phase = 3u;
     job_.chunks_per_expert = (n_ff + kGateChunkRows - 1u) / kGateChunkRows;
-    run_parallel(n_pairs * job_.chunks_per_expert);
+    run_parallel(job_.n_groups * job_.chunks_per_expert);
 
     job_.phase = 4u;
     job_.down_chunks = (n_embd + kDownChunkRows - 1u) / kDownChunkRows;

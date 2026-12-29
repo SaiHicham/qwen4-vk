@@ -8,6 +8,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer IQ4XSBlockRef {
     float16_t d;
@@ -39,9 +40,15 @@ const float kIq4nl[16] = float[16](
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
 
+shared float s_iq4nl[16];
+
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
     uint lane = gl_LocalInvocationID.x;
+    if (gl_LocalInvocationID.y == 0u && lane < 16u) {
+        s_iq4nl[lane] = kIq4nl[lane];
+    }
+    barrier();
     if (row >= pc.N) return;
 
     uint n_blocks = pc.K >> 8u;
@@ -50,8 +57,9 @@ void main() {
     uint ib = lane >> 2u; // 0..7 (32-element sub-block)
     uint g  = lane & 3u;  // 0..3 (4 uint32 chunks per sub-block)
 
-    if (pc.batch_m <= 1u) {
-        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
         float acc = 0.0;
         for (uint b = 0u; b < n_blocks; ++b) {
             IQ4XSBlockRef blk = IQ4XSBlockRef(row_ptr + uint64_t(b) * 136ul);
@@ -60,22 +68,18 @@ void main() {
             float dl = float(blk.d) * float(int(ls) - 32);
 
             uint qw = blk.qs32[lane];
-            vec4 w_lo = vec4(
-                kIq4nl[(qw >>  0u) & 0xFu],
-                kIq4nl[(qw >>  8u) & 0xFu],
-                kIq4nl[(qw >> 16u) & 0xFu],
-                kIq4nl[(qw >> 24u) & 0xFu]);
-            vec4 w_hi = vec4(
-                kIq4nl[(qw >>  4u) & 0xFu],
-                kIq4nl[(qw >> 12u) & 0xFu],
-                kIq4nl[(qw >> 20u) & 0xFu],
-                kIq4nl[(qw >> 28u) & 0xFu]);
-
             uint x_base4 = (b << 6u) + (ib << 3u) + g;
-            vec4 x_lo = x4.v[x_base4];
-            vec4 x_hi = x4.v[x_base4 + 4u];
-
-            acc += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
+            float sum = dot(vec4(
+                s_iq4nl[(qw >>  0u) & 0xFu],
+                s_iq4nl[(qw >>  8u) & 0xFu],
+                s_iq4nl[(qw >> 16u) & 0xFu],
+                s_iq4nl[(qw >> 24u) & 0xFu]), x4.v[x_base4]);
+            sum += dot(vec4(
+                s_iq4nl[(qw >>  4u) & 0xFu],
+                s_iq4nl[(qw >> 12u) & 0xFu],
+                s_iq4nl[(qw >> 20u) & 0xFu],
+                s_iq4nl[(qw >> 28u) & 0xFu]), x4.v[x_base4 + 4u]);
+            acc += dl * sum;
         }
         acc = subgroupAdd(acc);
         if (lane == 0u) {
@@ -84,47 +88,172 @@ void main() {
         return;
     }
 
-    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
-    F32Vec4Ref x0 = F32Vec4Ref(pc.x_ptr);
-    F32Vec4Ref x1 = F32Vec4Ref(pc.x_ptr + xs);
-    F32Vec4Ref x2v = F32Vec4Ref(pc.x_ptr + 2ul * xs);
-    F32Vec4Ref x3 = F32Vec4Ref(pc.x_ptr + 3ul * xs);
+    const uint xs4 = pc.in_stride >> 2u;
+
+    if (SPEC_MULTI_ROW == 2u) {
+        vec2 acc = vec2(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            IQ4XSBlockRef blk = IQ4XSBlockRef(row_ptr + uint64_t(b) * 136ul);
+            uint ls = ((blk.scales_l >> (4u * ib)) & 0xFu) | (((uint(blk.scales_h) >> (2u * ib)) & 3u) << 4u);
+            float dl = float(blk.d) * float(int(ls) - 32);
+            uint qw = blk.qs32[lane];
+            uint x_base4 = (b << 6u) + (ib << 3u) + g;
+
+            vec2 sum = vec2(0.0);
+            {
+                vec4 w_lo = vec4(
+                    s_iq4nl[(qw >>  0u) & 0xFu],
+                    s_iq4nl[(qw >>  8u) & 0xFu],
+                    s_iq4nl[(qw >> 16u) & 0xFu],
+                    s_iq4nl[(qw >> 24u) & 0xFu]);
+                sum.x = dot(w_lo, x4.v[x_base4]);
+                sum.y = dot(w_lo, x4.v[xs4 + x_base4]);
+            }
+            {
+                vec4 w_hi = vec4(
+                    s_iq4nl[(qw >>  4u) & 0xFu],
+                    s_iq4nl[(qw >> 12u) & 0xFu],
+                    s_iq4nl[(qw >> 20u) & 0xFu],
+                    s_iq4nl[(qw >> 28u) & 0xFu]);
+                sum.x += dot(w_hi, x4.v[x_base4 + 4u]);
+                sum.y += dot(w_hi, x4.v[xs4 + x_base4 + 4u]);
+            }
+            acc += dl * sum;
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 3u) {
+        vec3 acc = vec3(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            IQ4XSBlockRef blk = IQ4XSBlockRef(row_ptr + uint64_t(b) * 136ul);
+            uint ls = ((blk.scales_l >> (4u * ib)) & 0xFu) | (((uint(blk.scales_h) >> (2u * ib)) & 3u) << 4u);
+            float dl = float(blk.d) * float(int(ls) - 32);
+            uint qw = blk.qs32[lane];
+            uint x_base4 = (b << 6u) + (ib << 3u) + g;
+
+            vec3 sum = vec3(0.0);
+            {
+                vec4 w_lo = vec4(
+                    s_iq4nl[(qw >>  0u) & 0xFu],
+                    s_iq4nl[(qw >>  8u) & 0xFu],
+                    s_iq4nl[(qw >> 16u) & 0xFu],
+                    s_iq4nl[(qw >> 24u) & 0xFu]);
+                sum.x = dot(w_lo, x4.v[x_base4]);
+                sum.y = dot(w_lo, x4.v[xs4 + x_base4]);
+                sum.z = dot(w_lo, x4.v[2u * xs4 + x_base4]);
+            }
+            {
+                vec4 w_hi = vec4(
+                    s_iq4nl[(qw >>  4u) & 0xFu],
+                    s_iq4nl[(qw >> 12u) & 0xFu],
+                    s_iq4nl[(qw >> 20u) & 0xFu],
+                    s_iq4nl[(qw >> 28u) & 0xFu]);
+                sum.x += dot(w_hi, x4.v[x_base4 + 4u]);
+                sum.y += dot(w_hi, x4.v[xs4 + x_base4 + 4u]);
+                sum.z += dot(w_hi, x4.v[2u * xs4 + x_base4 + 4u]);
+            }
+            acc += dl * sum;
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+            OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 4u) {
+        vec4 acc = vec4(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            IQ4XSBlockRef blk = IQ4XSBlockRef(row_ptr + uint64_t(b) * 136ul);
+            uint ls = ((blk.scales_l >> (4u * ib)) & 0xFu) | (((uint(blk.scales_h) >> (2u * ib)) & 3u) << 4u);
+            float dl = float(blk.d) * float(int(ls) - 32);
+            uint qw = blk.qs32[lane];
+            uint x_base4 = (b << 6u) + (ib << 3u) + g;
+
+            vec4 sum = vec4(0.0);
+            {
+                vec4 w_lo = vec4(
+                    s_iq4nl[(qw >>  0u) & 0xFu],
+                    s_iq4nl[(qw >>  8u) & 0xFu],
+                    s_iq4nl[(qw >> 16u) & 0xFu],
+                    s_iq4nl[(qw >> 24u) & 0xFu]);
+                sum.x = dot(w_lo, x4.v[x_base4]);
+                sum.y = dot(w_lo, x4.v[xs4 + x_base4]);
+                sum.z = dot(w_lo, x4.v[2u * xs4 + x_base4]);
+                sum.w = dot(w_lo, x4.v[3u * xs4 + x_base4]);
+            }
+            {
+                vec4 w_hi = vec4(
+                    s_iq4nl[(qw >>  4u) & 0xFu],
+                    s_iq4nl[(qw >> 12u) & 0xFu],
+                    s_iq4nl[(qw >> 20u) & 0xFu],
+                    s_iq4nl[(qw >> 28u) & 0xFu]);
+                sum.x += dot(w_hi, x4.v[x_base4 + 4u]);
+                sum.y += dot(w_hi, x4.v[xs4 + x_base4 + 4u]);
+                sum.z += dot(w_hi, x4.v[2u * xs4 + x_base4 + 4u]);
+                sum.w += dot(w_hi, x4.v[3u * xs4 + x_base4 + 4u]);
+            }
+            acc += dl * sum;
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        acc.w = subgroupAdd(acc.w);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+            OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+            OutRef(pc.y_ptr + 3ul * ys).v[row] = acc.w;
+        }
+        return;
+    }
 
     vec4 acc = vec4(0.0);
     for (uint b = 0u; b < n_blocks; ++b) {
         IQ4XSBlockRef blk = IQ4XSBlockRef(row_ptr + uint64_t(b) * 136ul);
-
         uint ls = ((blk.scales_l >> (4u * ib)) & 0xFu) | (((uint(blk.scales_h) >> (2u * ib)) & 3u) << 4u);
         float dl = float(blk.d) * float(int(ls) - 32);
-
         uint qw = blk.qs32[lane];
-        vec4 w_lo = vec4(
-            kIq4nl[(qw >>  0u) & 0xFu],
-            kIq4nl[(qw >>  8u) & 0xFu],
-            kIq4nl[(qw >> 16u) & 0xFu],
-            kIq4nl[(qw >> 24u) & 0xFu]);
-        vec4 w_hi = vec4(
-            kIq4nl[(qw >>  4u) & 0xFu],
-            kIq4nl[(qw >> 12u) & 0xFu],
-            kIq4nl[(qw >> 20u) & 0xFu],
-            kIq4nl[(qw >> 28u) & 0xFu]);
-
         uint x_base4 = (b << 6u) + (ib << 3u) + g;
-        vec4 x_lo = x0.v[x_base4];
-        vec4 x_hi = x0.v[x_base4 + 4u];
-        acc.x += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
-        if (pc.batch_m > 1u) {
-            x_lo = x1.v[x_base4]; x_hi = x1.v[x_base4 + 4u];
-            acc.y += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
+
+        vec4 sum = vec4(0.0);
+        {
+            vec4 w_lo = vec4(
+                s_iq4nl[(qw >>  0u) & 0xFu],
+                s_iq4nl[(qw >>  8u) & 0xFu],
+                s_iq4nl[(qw >> 16u) & 0xFu],
+                s_iq4nl[(qw >> 24u) & 0xFu]);
+            sum.x = dot(w_lo, x4.v[x_base4]);
+            if (pc.batch_m > 1u) sum.y = dot(w_lo, x4.v[xs4 + x_base4]);
+            if (pc.batch_m > 2u) sum.z = dot(w_lo, x4.v[2u * xs4 + x_base4]);
+            if (pc.batch_m > 3u) sum.w = dot(w_lo, x4.v[3u * xs4 + x_base4]);
         }
-        if (pc.batch_m > 2u) {
-            x_lo = x2v.v[x_base4]; x_hi = x2v.v[x_base4 + 4u];
-            acc.z += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
+        {
+            vec4 w_hi = vec4(
+                s_iq4nl[(qw >>  4u) & 0xFu],
+                s_iq4nl[(qw >> 12u) & 0xFu],
+                s_iq4nl[(qw >> 20u) & 0xFu],
+                s_iq4nl[(qw >> 28u) & 0xFu]);
+            sum.x += dot(w_hi, x4.v[x_base4 + 4u]);
+            if (pc.batch_m > 1u) sum.y += dot(w_hi, x4.v[xs4 + x_base4 + 4u]);
+            if (pc.batch_m > 2u) sum.z += dot(w_hi, x4.v[2u * xs4 + x_base4 + 4u]);
+            if (pc.batch_m > 3u) sum.w += dot(w_hi, x4.v[3u * xs4 + x_base4 + 4u]);
         }
-        if (pc.batch_m > 3u) {
-            x_lo = x3.v[x_base4]; x_hi = x3.v[x_base4 + 4u];
-            acc.w += dl * (dot(w_lo, x_lo) + dot(w_hi, x_hi));
-        }
+        acc += dl * sum;
     }
 
     acc = subgroupAdd(acc);

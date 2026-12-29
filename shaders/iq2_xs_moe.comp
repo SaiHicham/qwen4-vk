@@ -9,6 +9,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer IQ2XSBlockRef {
     float16_t d;
@@ -35,6 +36,27 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Moe
     uint     count;
     uint     _pad;
 };
+struct VerifyMoeEntry {
+    uint64_t gate_ptr;
+    uint64_t up_ptr;
+    uint64_t down_ptr;
+    float    weights[4];
+    uint     tok_mask;
+    uint     _pad;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer VerifyMoeTableRef {
+    VerifyMoeEntry entries[32];
+    uint count;
+    uint batch_m;
+    uint k_used;
+    uint _pad;
+    uint tok_idx[32];
+    float tok_w[32];
+};
+
+shared float s_moe_acc[4][32][4];
+shared uvec2 s_grid[512];
+shared uint s_signs[128];
 
 layout(push_constant) uniform PushConstants {
     uint64_t a_ptr;
@@ -63,6 +85,28 @@ vec4 decode_u8x4_signed(uint packed_u8, uint signs4) {
         uintBitsToFloat(floatBitsToUint(g.w) ^ (((signs4 >> 3u) & 1u) << 31u)));
 }
 
+void decode_block_iq2_xs(
+    IQ2XSBlockRef blk,
+    Uvec2GridRef grid_tbl,
+    SignsRef signs_tbl,
+    uint lane,
+    uint ib32,
+    uint l,
+    out float dl_out,
+    out vec4 w0,
+    out vec4 w1) {
+    uint sc = uint(blk.scales[ib32]);
+    uint sc4 = (l < 2u) ? (sc & 0xFu) : (sc >> 4u);
+    dl_out = float(blk.d) * (0.5 + float(sc4)) * 0.25;
+
+    uint q = uint(blk.qs16[lane]);
+    uvec2 gv = s_grid[q & 511u];
+    uint signs = s_signs[q >> 9u];
+
+    w0 = decode_u8x4_signed(gv.x, signs);
+    w1 = decode_u8x4_signed(gv.y, signs >> 4u);
+}
+
 float dot_block_iq2_xs(
     IQ2XSBlockRef blk,
     Uvec2GridRef grid_tbl,
@@ -72,16 +116,9 @@ float dot_block_iq2_xs(
     uint l,
     vec4 x0,
     vec4 x1) {
-    uint sc = uint(blk.scales[ib32]);
-    uint sc4 = (l < 2u) ? (sc & 0xFu) : (sc >> 4u);
-    float dl = float(blk.d) * (0.5 + float(sc4)) * 0.25;
-
-    uint q = uint(blk.qs16[lane]);
-    uvec2 gv = grid_tbl.v[q & 511u];
-    uint signs = uint(signs_tbl.v[q >> 9u]);
-
-    vec4 w0 = decode_u8x4_signed(gv.x, signs);
-    vec4 w1 = decode_u8x4_signed(gv.y, signs >> 4u);
+    float dl;
+    vec4 w0, w1;
+    decode_block_iq2_xs(blk, grid_tbl, signs_tbl, lane, ib32, l, dl, w0, w1);
     return dl * (dot(w0, x0) + dot(w1, x1));
 }
 
@@ -93,8 +130,18 @@ void main() {
     uint n_blocks = pc.K >> 8u;
     uint64_t row_bytes = uint64_t(n_blocks) * 74ul;
 
+    if (SPEC_MULTI_ROW != 0u && pc.mode == 3u) {
+        if (gl_WorkGroupID.y >= VerifyMoeTableRef(pc.a_ptr).count) return;
+    }
+
     Uvec2GridRef grid_tbl = Uvec2GridRef(pc.grid_ptr);
     SignsRef signs_tbl = SignsRef(pc.signs_ptr);
+    uint tid = gl_LocalInvocationID.y * 32u + lane;
+    for (uint i = tid; i < 512u; i += 128u) {
+        s_grid[i] = grid_tbl.v[i];
+    }
+    s_signs[tid] = uint(signs_tbl.v[tid]);
+    barrier();
 
     if (pc.mode == 0u) {
         if (row >= pc.N) return;
@@ -136,6 +183,120 @@ void main() {
         if (lane == 0u) {
             float si = acc_g / (1.0 + exp(-acc_g));
             OutRef(pc.y_ptr).v[slot * pc.N + row] = si * acc_u;
+        }
+    } else if (SPEC_MULTI_ROW != 0u && pc.mode == 3u) {
+        uint slot = gl_WorkGroupID.y;
+        VerifyMoeTableRef vtbl = VerifyMoeTableRef(pc.a_ptr);
+        if (slot >= vtbl.count || row >= pc.N) return;
+
+        VerifyMoeEntry ent = vtbl.entries[slot];
+        uint mask = ent.tok_mask;
+        uint B = vtbl.batch_m;
+        uint64_t g_ptr = ent.gate_ptr + uint64_t(row) * row_bytes;
+        uint64_t u_ptr = ent.up_ptr   + uint64_t(row) * row_bytes;
+        uint64_t xs = uint64_t(pc.K) * 4ul;
+        F32Vec4Ref x_0 = F32Vec4Ref(pc.x_ptr);
+        F32Vec4Ref x_1 = F32Vec4Ref(pc.x_ptr + xs);
+        F32Vec4Ref x_2 = F32Vec4Ref(pc.x_ptr + 2ul * xs);
+        F32Vec4Ref x_3 = F32Vec4Ref(pc.x_ptr + 3ul * xs);
+
+        vec4 acc_g = vec4(0.0);
+        vec4 acc_u = vec4(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            uint xb = (b << 6u) + 2u * lane;
+            float dg, du;
+            vec4 wg0, wg1, wu0, wu1;
+            decode_block_iq2_xs(IQ2XSBlockRef(g_ptr + uint64_t(b) * 74ul), grid_tbl, signs_tbl, lane, ib32, l, dg, wg0, wg1);
+            decode_block_iq2_xs(IQ2XSBlockRef(u_ptr + uint64_t(b) * 74ul), grid_tbl, signs_tbl, lane, ib32, l, du, wu0, wu1);
+            if ((mask & 1u) != 0u) {
+                vec4 v0 = x_0.v[xb]; vec4 v1 = x_0.v[xb + 1u];
+                acc_g.x += dg * (dot(wg0, v0) + dot(wg1, v1));
+                acc_u.x += du * (dot(wu0, v0) + dot(wu1, v1));
+            }
+            if (B > 1u && (mask & 2u) != 0u) {
+                vec4 v0 = x_1.v[xb]; vec4 v1 = x_1.v[xb + 1u];
+                acc_g.y += dg * (dot(wg0, v0) + dot(wg1, v1));
+                acc_u.y += du * (dot(wu0, v0) + dot(wu1, v1));
+            }
+            if (B > 2u && (mask & 4u) != 0u) {
+                vec4 v0 = x_2.v[xb]; vec4 v1 = x_2.v[xb + 1u];
+                acc_g.z += dg * (dot(wg0, v0) + dot(wg1, v1));
+                acc_u.z += du * (dot(wu0, v0) + dot(wu1, v1));
+            }
+            if (B > 3u && (mask & 8u) != 0u) {
+                vec4 v0 = x_3.v[xb]; vec4 v1 = x_3.v[xb + 1u];
+                acc_g.w += dg * (dot(wg0, v0) + dot(wg1, v1));
+                acc_u.w += du * (dot(wu0, v0) + dot(wu1, v1));
+            }
+        }
+        acc_g = subgroupAdd(acc_g);
+        acc_u = subgroupAdd(acc_u);
+        if (lane == 0u) {
+            uint64_t base_b = pc.y_ptr + uint64_t(slot * B) * uint64_t(pc.N) * 4ul;
+            uint64_t row_off = uint64_t(pc.N) * 4ul;
+            if ((mask & 1u) != 0u) {
+                float si = acc_g.x / (1.0 + exp(-acc_g.x));
+                OutRef(base_b).v[row] = si * acc_u.x;
+            }
+            if (B > 1u && (mask & 2u) != 0u) {
+                float si = acc_g.y / (1.0 + exp(-acc_g.y));
+                OutRef(base_b + row_off).v[row] = si * acc_u.y;
+            }
+            if (B > 2u && (mask & 4u) != 0u) {
+                float si = acc_g.z / (1.0 + exp(-acc_g.z));
+                OutRef(base_b + 2ul * row_off).v[row] = si * acc_u.z;
+            }
+            if (B > 3u && (mask & 8u) != 0u) {
+                float si = acc_g.w / (1.0 + exp(-acc_g.w));
+                OutRef(base_b + 3ul * row_off).v[row] = si * acc_u.w;
+            }
+        }
+    } else if (SPEC_MULTI_ROW != 0u && pc.mode == 4u) {
+        if (row >= pc.N) return;
+        VerifyMoeTableRef vtbl = VerifyMoeTableRef(pc.a_ptr);
+        uint B = vtbl.batch_m;
+        uint cnt = vtbl.count;
+        uint y_tid = gl_LocalInvocationID.y;
+        uint64_t xs = uint64_t(pc.K) * 4ul;
+        for (uint slot = 0u; slot < cnt; ++slot) {
+            VerifyMoeEntry ent = vtbl.entries[slot];
+            uint mask = ent.tok_mask;
+            uint64_t row_ptr = ent.down_ptr + uint64_t(row) * row_bytes;
+            uint64_t xb_ptr = pc.x_ptr + uint64_t(slot * B) * xs;
+            F32Vec4Ref x_0 = F32Vec4Ref(xb_ptr);
+            F32Vec4Ref x_1 = F32Vec4Ref(xb_ptr + xs);
+            F32Vec4Ref x_2 = F32Vec4Ref(xb_ptr + 2ul * xs);
+            F32Vec4Ref x_3 = F32Vec4Ref(xb_ptr + 3ul * xs);
+            vec4 acc = vec4(0.0);
+            for (uint b = 0u; b < n_blocks; ++b) {
+                uint xb = (b << 6u) + 2u * lane;
+                float dd;
+                vec4 wd0, wd1;
+                decode_block_iq2_xs(IQ2XSBlockRef(row_ptr + uint64_t(b) * 74ul), grid_tbl, signs_tbl, lane, ib32, l, dd, wd0, wd1);
+                if ((mask & 1u) != 0u) acc.x += dd * (dot(wd0, x_0.v[xb]) + dot(wd1, x_0.v[xb + 1u]));
+                if (B > 1u && (mask & 2u) != 0u) acc.y += dd * (dot(wd0, x_1.v[xb]) + dot(wd1, x_1.v[xb + 1u]));
+                if (B > 2u && (mask & 4u) != 0u) acc.z += dd * (dot(wd0, x_2.v[xb]) + dot(wd1, x_2.v[xb + 1u]));
+                if (B > 3u && (mask & 8u) != 0u) acc.w += dd * (dot(wd0, x_3.v[xb]) + dot(wd1, x_3.v[xb + 1u]));
+            }
+            acc = subgroupAdd(acc);
+            if (lane == 0u) {
+                s_moe_acc[y_tid][slot][0] = acc.x;
+                s_moe_acc[y_tid][slot][1] = acc.y;
+                s_moe_acc[y_tid][slot][2] = acc.z;
+                s_moe_acc[y_tid][slot][3] = acc.w;
+            }
+        }
+        if (lane == 0u) {
+            uint K_u = vtbl.k_used;
+            uint64_t row_off = uint64_t(pc.N) * 4ul;
+            for (uint b = 0u; b < B; ++b) {
+                float sum = 0.0;
+                for (uint k = 0u; k < K_u; ++k) {
+                    uint ei = vtbl.tok_idx[b * K_u + k];
+                    sum += vtbl.tok_w[b * K_u + k] * s_moe_acc[y_tid][ei][b];
+                }
+                OutRef(pc.y_ptr + uint64_t(b) * row_off).v[row] = sum;
+            }
         }
     } else {
         if (row >= pc.N) return;

@@ -1,0 +1,248 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2Ref {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Ref {
+    uint16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a0_ptr;
+    uint64_t a1_ptr;
+    uint64_t a2_ptr;
+    uint64_t a3_ptr;
+    uint64_t y0_ptr;
+    uint64_t y1_ptr;
+    uint64_t y2_ptr;
+    uint64_t y3_ptr;
+    uint64_t x_ptr;
+    uint K;
+    uint N0;
+    uint N1;
+    uint N2;
+    uint N3;
+    uint batch_m;
+    uint in_stride;
+    uint _pad;
+} pc;
+
+void main() {
+    uint g_row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint64_t a_ptr = 0ul;
+    uint64_t y_ptr = 0ul;
+    uint local_row = 0u;
+    uint out_stride = 0u;
+    uint n12 = pc.N0 + pc.N1;
+    uint n123 = n12 + pc.N2;
+    if (g_row < pc.N0) {
+        a_ptr = pc.a0_ptr;
+        y_ptr = pc.y0_ptr;
+        local_row = g_row;
+        out_stride = pc.N0;
+    } else if (g_row < n12) {
+        a_ptr = pc.a1_ptr;
+        y_ptr = pc.y1_ptr;
+        local_row = g_row - pc.N0;
+        out_stride = pc.N1;
+    } else if (g_row < n123) {
+        a_ptr = pc.a2_ptr;
+        y_ptr = pc.y2_ptr;
+        local_row = g_row - n12;
+        out_stride = pc.N2;
+    } else if (g_row < n123 + pc.N3) {
+        a_ptr = pc.a3_ptr;
+        y_ptr = pc.y3_ptr;
+        local_row = g_row - n123;
+        out_stride = pc.N3;
+    } else {
+        return;
+    }
+
+    uint64_t row_ptr = a_ptr + uint64_t(local_row) * uint64_t(pc.K) * 2ul;
+
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
+        float acc = 0.0;
+        if ((pc.K & 1u) == 0u) {
+            Uvec2Ref a_u2 = Uvec2Ref(row_ptr);
+            F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+            uint k4 = pc.K >> 2u;
+            for (uint i = lane; i < k4; i += 32u) {
+                uvec2 r = a_u2.v[i];
+                vec4 wv = vec4(
+                    uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.x & 0xFFFF0000u),
+                    uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.y & 0xFFFF0000u));
+                acc += dot(wv, x4.v[i]);
+            }
+
+            uint tail_base = k4 << 2u;
+            if (tail_base < pc.K) {
+                uint idx = tail_base + lane;
+                if (idx < pc.K) {
+                    float w = uintBitsToFloat(uint(U16Ref(row_ptr).v[idx]) << 16u);
+                    acc += w * F32Ref(pc.x_ptr).v[idx];
+                }
+            }
+        } else {
+            U16Ref a_u16 = U16Ref(row_ptr);
+            F32Ref x_f32 = F32Ref(pc.x_ptr);
+            for (uint i = lane; i < pc.K; i += 32u) {
+                float w = uintBitsToFloat(uint(a_u16.v[i]) << 16u);
+                acc += w * x_f32.v[i];
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            OutRef(y_ptr).v[local_row] = acc;
+        }
+        return;
+    }
+
+    const uint xs4 = pc.in_stride >> 2u;
+    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
+    const uint64_t ys = uint64_t(out_stride) * 4ul;
+
+    if ((pc.K & 3u) == 0u) {
+        Uvec2Ref a_u2 = Uvec2Ref(row_ptr);
+        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+        uint k4 = pc.K >> 2u;
+        if (SPEC_MULTI_ROW == 2u) {
+            vec2 acc = vec2(0.0);
+            for (uint i = lane; i < k4; i += 32u) {
+                uvec2 r = a_u2.v[i];
+                vec4 wv = vec4(
+                    uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.x & 0xFFFF0000u),
+                    uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.y & 0xFFFF0000u));
+                acc.x += dot(wv, x4.v[i]);
+                acc.y += dot(wv, x4.v[xs4 + i]);
+            }
+            acc.x = subgroupAdd(acc.x);
+            acc.y = subgroupAdd(acc.y);
+            if (lane == 0u) {
+                OutRef(y_ptr).v[local_row] = acc.x;
+                OutRef(y_ptr + ys).v[local_row] = acc.y;
+            }
+            return;
+        }
+        if (SPEC_MULTI_ROW == 3u) {
+            vec3 acc = vec3(0.0);
+            for (uint i = lane; i < k4; i += 32u) {
+                uvec2 r = a_u2.v[i];
+                vec4 wv = vec4(
+                    uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.x & 0xFFFF0000u),
+                    uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.y & 0xFFFF0000u));
+                acc.x += dot(wv, x4.v[i]);
+                acc.y += dot(wv, x4.v[xs4 + i]);
+                acc.z += dot(wv, x4.v[2u * xs4 + i]);
+            }
+            acc.x = subgroupAdd(acc.x);
+            acc.y = subgroupAdd(acc.y);
+            acc.z = subgroupAdd(acc.z);
+            if (lane == 0u) {
+                OutRef(y_ptr).v[local_row] = acc.x;
+                OutRef(y_ptr + ys).v[local_row] = acc.y;
+                OutRef(y_ptr + 2ul * ys).v[local_row] = acc.z;
+            }
+            return;
+        }
+        if (SPEC_MULTI_ROW == 4u) {
+            vec4 acc = vec4(0.0);
+            for (uint i = lane; i < k4; i += 32u) {
+                uvec2 r = a_u2.v[i];
+                vec4 wv = vec4(
+                    uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.x & 0xFFFF0000u),
+                    uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                    uintBitsToFloat(r.y & 0xFFFF0000u));
+                acc.x += dot(wv, x4.v[i]);
+                acc.y += dot(wv, x4.v[xs4 + i]);
+                acc.z += dot(wv, x4.v[2u * xs4 + i]);
+                acc.w += dot(wv, x4.v[3u * xs4 + i]);
+            }
+            acc.x = subgroupAdd(acc.x);
+            acc.y = subgroupAdd(acc.y);
+            acc.z = subgroupAdd(acc.z);
+            acc.w = subgroupAdd(acc.w);
+            if (lane == 0u) {
+                OutRef(y_ptr).v[local_row] = acc.x;
+                OutRef(y_ptr + ys).v[local_row] = acc.y;
+                OutRef(y_ptr + 2ul * ys).v[local_row] = acc.z;
+                OutRef(y_ptr + 3ul * ys).v[local_row] = acc.w;
+            }
+            return;
+        }
+    }
+
+    vec4 acc = vec4(0.0);
+    if ((pc.K & 1u) == 0u) {
+        Uvec2Ref a_u2 = Uvec2Ref(row_ptr);
+        uint k4 = pc.K >> 2u;
+        for (uint i = lane; i < k4; i += 32u) {
+            uvec2 r = a_u2.v[i];
+            vec4 wv = vec4(
+                uintBitsToFloat((r.x & 0xFFFFu) << 16u),
+                uintBitsToFloat(r.x & 0xFFFF0000u),
+                uintBitsToFloat((r.y & 0xFFFFu) << 16u),
+                uintBitsToFloat(r.y & 0xFFFF0000u));
+            acc.x += dot(wv, F32Vec4Ref(pc.x_ptr).v[i]);
+            if (pc.batch_m > 1u) acc.y += dot(wv, F32Vec4Ref(pc.x_ptr + xs).v[i]);
+            if (pc.batch_m > 2u) acc.z += dot(wv, F32Vec4Ref(pc.x_ptr + 2ul * xs).v[i]);
+            if (pc.batch_m > 3u) acc.w += dot(wv, F32Vec4Ref(pc.x_ptr + 3ul * xs).v[i]);
+        }
+        uint tail_base = k4 << 2u;
+        if (tail_base < pc.K) {
+            uint idx = tail_base + lane;
+            if (idx < pc.K) {
+                float w = uintBitsToFloat(uint(U16Ref(row_ptr).v[idx]) << 16u);
+                acc.x += w * F32Ref(pc.x_ptr).v[idx];
+                if (pc.batch_m > 1u) acc.y += w * F32Ref(pc.x_ptr + xs).v[idx];
+                if (pc.batch_m > 2u) acc.z += w * F32Ref(pc.x_ptr + 2ul * xs).v[idx];
+                if (pc.batch_m > 3u) acc.w += w * F32Ref(pc.x_ptr + 3ul * xs).v[idx];
+            }
+        }
+    } else {
+        U16Ref a_u16 = U16Ref(row_ptr);
+        for (uint i = lane; i < pc.K; i += 32u) {
+            float w = uintBitsToFloat(uint(a_u16.v[i]) << 16u);
+            acc.x += w * F32Ref(pc.x_ptr).v[i];
+            if (pc.batch_m > 1u) acc.y += w * F32Ref(pc.x_ptr + xs).v[i];
+            if (pc.batch_m > 2u) acc.z += w * F32Ref(pc.x_ptr + 2ul * xs).v[i];
+            if (pc.batch_m > 3u) acc.w += w * F32Ref(pc.x_ptr + 3ul * xs).v[i];
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        OutRef(y_ptr).v[local_row] = acc.x;
+        if (pc.batch_m > 1u) OutRef(y_ptr + ys).v[local_row] = acc.y;
+        if (pc.batch_m > 2u) OutRef(y_ptr + 2ul * ys).v[local_row] = acc.z;
+        if (pc.batch_m > 3u) OutRef(y_ptr + 3ul * ys).v[local_row] = acc.w;
+    }
+}

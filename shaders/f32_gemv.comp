@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
     vec4 v[];
@@ -37,7 +38,7 @@ void main() {
     uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(pc.K) * 4ul;
     F32Vec4Ref a4 = F32Vec4Ref(row_ptr);
 
-    if (pc.batch_m <= 1u) {
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
         F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
         float acc = 0.0;
         uint k4 = pc.K >> 2u;

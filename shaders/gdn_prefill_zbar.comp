@@ -1,0 +1,166 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Zero-barrier, zero-LDS Wave32 GDN prefill scan (mode 1 equivalent).
+// Each Wave32 subgroup owns COLS_PER_SG full 128-element columns of S[128, 128]:
+//   lane (0..31) owns rows {lane, lane+32, lane+64, lane+96}.
+// Dot products use warp-level subgroupAdd — ZERO barriers and ZERO shared memory!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t qkv_z_ptr;
+    uint64_t conv_w_ptr;
+    uint64_t conv_state_ptr;
+    uint64_t h_ptr;
+    uint64_t beta_alpha_ptr;
+    uint64_t ssm_dt_bias_ptr;
+    uint64_t ssm_a_ptr;
+    uint64_t ssm_norm_ptr;
+    uint64_t S_ptr;
+    uint64_t y_raw_ptr;
+    uint64_t y_out_ptr;
+    uint     B;
+    uint     mode;
+    float    eps;
+    uint     _pad;
+    uint64_t snap_ptr;
+    uint64_t snap_stride;
+} pc;
+
+#if defined(GDN_COLS_PER_SG_4)
+const uint COLS_PER_SG = 4u;
+#else
+const uint COLS_PER_SG = 1u;
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint vh = gl_WorkGroupID.x;
+    uint qh = vh & 15u;
+    uint col0 = (gl_WorkGroupID.y * 4u + sg_id) * COLS_PER_SG;
+
+    uint64_t S_base = pc.S_ptr + uint64_t(vh) * 16384ul * 4ul;
+    F32RWRef Smat = F32RWRef(S_base);
+
+    // Load S[r0..r3, col0..col0+COLS_PER_SG-1] into registers
+    float s0[COLS_PER_SG];
+    float s1[COLS_PER_SG];
+    float s2[COLS_PER_SG];
+    float s3[COLS_PER_SG];
+    for (uint c = 0u; c < COLS_PER_SG; ++c) {
+        uint col = col0 + c;
+        s0[c] = Smat.v[(lane +  0u) * 128u + col];
+        s1[c] = Smat.v[(lane + 32u) * 128u + col];
+        s2[c] = Smat.v[(lane + 64u) * 128u + col];
+        s3[c] = Smat.v[(lane + 96u) * 128u + col];
+    }
+
+    float dt_bias = F32Ref(pc.ssm_dt_bias_ptr).v[vh];
+    float ssm_a   = F32Ref(pc.ssm_a_ptr).v[vh];
+    uint64_t h_ptr = pc.h_ptr;
+    uint64_t ba_ptr = pc.beta_alpha_ptr;
+    uint64_t y_ptr = pc.y_raw_ptr;
+    uint64_t q_off = uint64_t(qh) * 512ul;
+    uint64_t k_off = uint64_t(16u + qh) * 512ul;
+    uint64_t v_off = uint64_t(32u + vh) * 512ul;
+
+    for (uint t = 0u; t < pc.B; ++t) {
+        F32Ref hq = F32Ref(h_ptr + q_off);
+        F32Ref hk = F32Ref(h_ptr + k_off);
+        F32Ref hv = F32Ref(h_ptr + v_off);
+        F32Ref ba = F32Ref(ba_ptr);
+
+        float q0 = hq.v[lane +  0u];
+        float q1 = hq.v[lane + 32u];
+        float q2 = hq.v[lane + 64u];
+        float q3 = hq.v[lane + 96u];
+
+        float k0 = hk.v[lane +  0u];
+        float k1 = hk.v[lane + 32u];
+        float k2 = hk.v[lane + 64u];
+        float k3 = hk.v[lane + 96u];
+
+        float beta_raw  = ba.v[vh];
+        float alpha_raw = ba.v[32u + vh];
+        float b_val = 1.0 / (1.0 + exp(-beta_raw));
+        float a_in = alpha_raw + dt_bias;
+        float sp = (a_in > 20.0) ? a_in : log(1.0 + exp(a_in));
+        float dec = exp(sp * ssm_a);
+
+#if defined(GDN_COLS_PER_SG_4)
+        float outv[4];
+        for (uint c = 0u; c < COLS_PER_SG; ++c) {
+            s0[c] *= dec;
+            s1[c] *= dec;
+            s2[c] *= dec;
+            s3[c] *= dec;
+
+            float sk = subgroupAdd((s0[c] * k0 + s1[c] * k1) + (s2[c] * k2 + s3[c] * k3));
+            float vj = hv.v[col0 + c];
+            float delta = (vj - sk) * b_val;
+
+            s0[c] += k0 * delta;
+            s1[c] += k1 * delta;
+            s2[c] += k2 * delta;
+            s3[c] += k3 * delta;
+
+            outv[c] = subgroupAdd((s0[c] * q0 + s1[c] * q1) + (s2[c] * q2 + s3[c] * q3));
+        }
+        if (lane == 0u) {
+            F32Vec4RWRef(y_ptr + uint64_t(vh * 128u + col0) * 4ul).v[0] =
+                vec4(outv[0], outv[1], outv[2], outv[3]);
+        }
+#else
+        for (uint c = 0u; c < COLS_PER_SG; ++c) {
+            s0[c] *= dec;
+            s1[c] *= dec;
+            s2[c] *= dec;
+            s3[c] *= dec;
+
+            float sk = subgroupAdd((s0[c] * k0 + s1[c] * k1) + (s2[c] * k2 + s3[c] * k3));
+            float vj = hv.v[col0 + c];
+            float delta = (vj - sk) * b_val;
+
+            s0[c] += k0 * delta;
+            s1[c] += k1 * delta;
+            s2[c] += k2 * delta;
+            s3[c] += k3 * delta;
+
+            float attn = subgroupAdd((s0[c] * q0 + s1[c] * q1) + (s2[c] * q2 + s3[c] * q3));
+            if (lane == 0u) {
+                F32RWRef(y_ptr).v[vh * 128u + col0 + c] = attn;
+            }
+        }
+#endif
+
+        h_ptr  += 32768ul; // 8192 * 4
+        ba_ptr += 256ul;   // 64 * 4
+        y_ptr  += 16384ul; // 4096 * 4
+    }
+
+    for (uint c = 0u; c < COLS_PER_SG; ++c) {
+        uint col = col0 + c;
+        Smat.v[(lane +  0u) * 128u + col] = s0[c];
+        Smat.v[(lane + 32u) * 128u + col] = s1[c];
+        Smat.v[(lane + 64u) * 128u + col] = s2[c];
+        Smat.v[(lane + 96u) * 128u + col] = s3[c];
+    }
+}

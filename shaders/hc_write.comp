@@ -12,6 +12,12 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
     float v[];
 };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
 
 layout(push_constant) uniform PushConstants {
     uint64_t r_ptr;
@@ -25,20 +31,32 @@ layout(push_constant) uniform PushConstants {
 
 void main() {
     uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
-    uint d = gl_WorkGroupID.x * 128u + tid;
-    if (d >= pc.N) return;
-
     uint tok = gl_WorkGroupID.y;
     uint inj_stride = (pc._pad0 != 0u) ? pc._pad0 : pc.HC;
-
-    F32RWRef r = F32RWRef(pc.r_ptr + uint64_t(tok) * uint64_t(pc.HC) * uint64_t(pc.N) * 4ul);
-    float b = F32Ref(pc.block_out_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[d];
-    F32Ref inj = F32Ref(pc.inject_ptr + uint64_t(tok) * uint64_t(inj_stride) * 4ul);
     float inv_hc = 1.0 / float(pc.HC);
 
-    for (uint c = 0u; c < pc.HC; ++c) {
-        float w = 2.0 / (1.0 + exp(-(inj.v[c] * inv_hc)));
-        uint off = c * pc.N + d;
-        r.v[off] += b * w;
+    if ((pc.N & 3u) == 0u) {
+        uint n4 = pc.N >> 2u;
+        uint d4 = gl_WorkGroupID.x * 128u + tid;
+        if (d4 >= n4) return;
+        F32Vec4RWRef r4 = F32Vec4RWRef(pc.r_ptr + uint64_t(tok) * uint64_t(pc.HC) * uint64_t(pc.N) * 4ul);
+        vec4 b = F32Vec4Ref(pc.block_out_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[d4];
+        F32Ref inj = F32Ref(pc.inject_ptr + uint64_t(tok) * uint64_t(inj_stride) * 4ul);
+        for (uint c = 0u; c < pc.HC; ++c) {
+            float w = 2.0 / (1.0 + exp(-(inj.v[c] * inv_hc)));
+            uint off4 = c * n4 + d4;
+            r4.v[off4] += b * w;
+        }
+    } else {
+        uint d = gl_WorkGroupID.x * 128u + tid;
+        if (d >= pc.N) return;
+        F32RWRef r = F32RWRef(pc.r_ptr + uint64_t(tok) * uint64_t(pc.HC) * uint64_t(pc.N) * 4ul);
+        float b = F32Ref(pc.block_out_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[d];
+        F32Ref inj = F32Ref(pc.inject_ptr + uint64_t(tok) * uint64_t(inj_stride) * 4ul);
+        for (uint c = 0u; c < pc.HC; ++c) {
+            float w = 2.0 / (1.0 + exp(-(inj.v[c] * inv_hc)));
+            uint off = c * pc.N + d;
+            r.v[off] += b * w;
+        }
     }
 }

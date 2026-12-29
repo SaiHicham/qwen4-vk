@@ -1,0 +1,131 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32Vec4OutRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32OutRef {
+    float v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t r_ptr;
+    uint64_t block_out_ptr;
+    uint64_t inject_ptr;
+    uint64_t w_ptr;
+    uint64_t y_ptr;
+    uint cols;
+    uint groups;
+    float eps;
+    uint inject_stride;
+} pc;
+
+shared float s_sg[4];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    if (g >= pc.groups) return;
+
+    uint tok = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+
+    uint inj_stride = (pc.inject_stride != 0u) ? pc.inject_stride : pc.groups;
+    float inj_v = F32Ref(pc.inject_ptr + uint64_t(tok) * uint64_t(inj_stride) * 4ul).v[g];
+    float w_inj = 2.0 / (1.0 + exp(-(inj_v * (1.0 / float(pc.groups)))));
+
+    uint64_t r_off = (uint64_t(tok) * uint64_t(pc.groups) + uint64_t(g)) * uint64_t(pc.cols) * 4ul;
+    uint64_t b_off = uint64_t(tok) * uint64_t(pc.cols) * 4ul;
+    uint64_t w_off = uint64_t(g) * uint64_t(pc.cols) * 4ul;
+
+    if ((pc.cols & 3u) == 0u) {
+        uint cols4 = pc.cols >> 2u;
+        F32Vec4RWRef r4 = F32Vec4RWRef(pc.r_ptr + r_off);
+        F32Vec4Ref b4 = F32Vec4Ref(pc.block_out_ptr + b_off);
+        F32Vec4Ref w4 = F32Vec4Ref(pc.w_ptr + w_off);
+        F32Vec4OutRef y4 = F32Vec4OutRef(pc.y_ptr + r_off);
+
+        float lsq = 0.0;
+        if (cols4 <= 512u) {
+            vec4 cache[4];
+            uint k = 0u;
+            for (uint i = tid; i < cols4; i += 128u) {
+                vec4 rn = r4.v[i] + b4.v[i] * w_inj;
+                r4.v[i] = rn;
+                cache[k++] = rn;
+                lsq += dot(rn, rn);
+            }
+
+            float sg_sq = subgroupAdd(lsq);
+            if (lane == 0u) s_sg[sg_id] = sg_sq;
+            barrier();
+
+            float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+            float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
+
+            k = 0u;
+            for (uint i = tid; i < cols4; i += 128u) {
+                y4.v[i] = cache[k++] * inv_rms * w4.v[i];
+            }
+        } else {
+            for (uint i = tid; i < cols4; i += 128u) {
+                vec4 rn = r4.v[i] + b4.v[i] * w_inj;
+                r4.v[i] = rn;
+                lsq += dot(rn, rn);
+            }
+
+            float sg_sq = subgroupAdd(lsq);
+            if (lane == 0u) s_sg[sg_id] = sg_sq;
+            barrier();
+
+            float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+            float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
+
+            for (uint i = tid; i < cols4; i += 128u) {
+                y4.v[i] = r4.v[i] * inv_rms * w4.v[i];
+            }
+        }
+    } else {
+        F32RWRef rf = F32RWRef(pc.r_ptr + r_off);
+        F32Ref bf = F32Ref(pc.block_out_ptr + b_off);
+        F32Ref wf = F32Ref(pc.w_ptr + w_off);
+        F32OutRef yf = F32OutRef(pc.y_ptr + r_off);
+
+        float lsq = 0.0;
+        for (uint i = tid; i < pc.cols; i += 128u) {
+            float rn = rf.v[i] + bf.v[i] * w_inj;
+            rf.v[i] = rn;
+            lsq += rn * rn;
+        }
+
+        float sg_sq = subgroupAdd(lsq);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / float(pc.cols) + pc.eps);
+
+        for (uint i = tid; i < pc.cols; i += 128u) {
+            yf.v[i] = rf.v[i] * inv_rms * wf.v[i];
+        }
+    }
+}

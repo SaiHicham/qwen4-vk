@@ -3,6 +3,7 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
@@ -12,6 +13,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef {
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
     float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef {
+    float16_t v[];
 };
 
 layout(push_constant) uniform PushConstants {
@@ -30,12 +34,15 @@ layout(push_constant) uniform PushConstants {
     uint     mode;            // 0=conv1d+L2, 1=scan S, 2=update conv_state, 3=gated RMSNorm
     float    eps;
     uint     _pad;
+    uint64_t snap_ptr;
+    uint64_t snap_stride;
 } pc;
 
 shared float s_sg[4];
 shared float s_q[128];
 shared float s_k[128];
 shared float s_red[128];
+shared float s_red2[128];
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -98,6 +105,23 @@ void main() {
         st.v[0] = nxt[0];
         st.v[1] = nxt[1];
         st.v[2] = nxt[2];
+
+        if (pc.snap_ptr != 0ul) {
+            for (uint t = 0u; t + 1u < pc.B; ++t) {
+                F32RWRef sn = F32RWRef(pc.snap_ptr + uint64_t(t) * pc.snap_stride + uint64_t(ch) * 12ul);
+                for (uint k = 0u; k < 3u; ++k) {
+                    int idx = int(t) + int(k) - 2;
+                    float v;
+                    if (idx < 0) {
+                        int s = idx + 3;
+                        v = (s == 0) ? old0 : ((s == 1) ? old1 : old2);
+                    } else {
+                        v = F32Ref(pc.qkv_z_ptr + uint64_t(uint(idx)) * 12288ul * 4ul).v[ch];
+                    }
+                    sn.v[k] = v;
+                }
+            }
+        }
     } else if (pc.mode == 1u) {
         // Dispatch(32, 4, 1): register-resident S scan across t = 0..B-1
         uint vh = gl_WorkGroupID.x;
@@ -139,7 +163,6 @@ void main() {
             barrier();
 
             float sk = (s_red[lane] + s_red[32u + lane]) + (s_red[64u + lane] + s_red[96u + lane]);
-            barrier();
 
             float vj = hbuf.v[(32u + vh) * 128u + col];
             float delta = (vj - sk) * b_val;
@@ -150,21 +173,29 @@ void main() {
                 s_reg[r] = s_new;
                 attn_part += s_new * s_q[row_base + r];
             }
-            s_red[sg_id * 32u + lane] = attn_part;
+            s_red2[sg_id * 32u + lane] = attn_part;
             barrier();
 
             if (sg_id == 0u) {
-                float attn_col = (s_red[lane] + s_red[32u + lane]) + (s_red[64u + lane] + s_red[96u + lane]);
+                float attn_col = (s_red2[lane] + s_red2[32u + lane]) + (s_red2[64u + lane]) + s_red2[96u + lane];
                 F32RWRef(pc.y_raw_ptr + uint64_t(t) * 4096ul * 4ul).v[vh * 128u + col] = attn_col;
             }
-            barrier();
+            if (pc.snap_ptr != 0ul && t + 1u < pc.B) {
+                F32RWRef S_sn = F32RWRef(pc.snap_ptr + uint64_t(t) * pc.snap_stride + uint64_t(vh) * 16384ul * 4ul);
+                for (uint r = 0u; r < 32u; ++r) {
+                    S_sn.v[(row_base + r) * 128u + col] = s_reg[r];
+                }
+            }
+            if (t + 1u < pc.B) {
+                barrier();
+            }
         }
 
         for (uint r = 0u; r < 32u; ++r) {
             Smat.v[(row_base + r) * 128u + col] = s_reg[r];
         }
-    } else {
-        // Dispatch(32, B, 1): batched per-head gated RMSNorm
+    } else if (pc.mode == 3u) {
+        // Dispatch(32, B, 1): batched per-head gated RMSNorm (F32 output for decode/verify)
         uint vh = gl_WorkGroupID.x;
         uint t = gl_WorkGroupID.y;
         if (t >= pc.B) return;
@@ -183,5 +214,26 @@ void main() {
         float z_gate = 1.0 / (1.0 + exp(-z));
 
         F32RWRef(pc.y_out_ptr + y_tok_off).v[elem] = attn_j * inv_rms * nw * z_gate;
+    } else {
+        // mode 4 (prefill): same gated RMSNorm, emit F16 directly (bit-exact with f32_to_f16)
+        uint vh = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        if (t >= pc.B) return;
+
+        uint elem = vh * 128u + tid;
+        uint64_t y_tok_off = uint64_t(t) * 4096ul * 4ul;
+        float attn_j = F32Ref(pc.y_raw_ptr + y_tok_off).v[elem];
+        float sg_sq = subgroupAdd(attn_j * attn_j);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / 128.0 + pc.eps);
+        float nw = F32Ref(pc.ssm_norm_ptr).v[tid];
+        float z = F32Ref(pc.qkv_z_ptr + uint64_t(t) * 12288ul * 4ul).v[8192u + elem];
+        float z_gate = 1.0 / (1.0 + exp(-z));
+        float val = attn_j * inv_rms * nw * z_gate;
+        uint64_t y_tok_off_f16 = uint64_t(t) * 4096ul * 2ul;
+        F16OutRef(pc.y_out_ptr + y_tok_off_f16).v[elem] = float16_t(clamp(val, -65504.0, 65504.0));
     }
 }

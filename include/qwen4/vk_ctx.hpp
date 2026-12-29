@@ -82,6 +82,10 @@ public:
 
     bool has_dedicated_transfer_queue() const { return has_dedicated_transfer_; }
     bool has_cooperative_matrix() const { return has_coop_matrix_; }
+    bool has_external_memory_host() const { return has_ext_mem_host_; }
+    uint64_t min_imported_host_pointer_alignment() const { return min_host_ptr_align_; }
+    bool import_host_buffer(const void* host_ptr, uint64_t size_bytes,
+                            VkBuffer& out_buf, VkDeviceMemory& out_mem, VkDeviceAddress& out_addr) const;
     VkQueue transfer_queue() const { return transfer_queue_; }
     uint32_t transfer_queue_family() const { return transfer_queue_family_; }
     VkSemaphore compute_timeline_sem() const { return timeline_sem_; }
@@ -101,7 +105,10 @@ public:
     TimestampQueryPool create_timestamp_pool(uint32_t count) const;
 
     // Enforces Wave32 (requiredSubgroupSize = 32 + REQUIRE_FULL_SUBGROUPS) and zero descriptor sets.
-    ComputePipeline create_compute_pipeline(const std::string& spv_path, uint32_t push_constant_size) const;
+    ComputePipeline create_compute_pipeline(
+        const std::string& spv_path,
+        uint32_t push_constant_size,
+        const VkSpecializationInfo* spec_info = nullptr) const;
     void destroy_pipeline(ComputePipeline& p) const;
 
     VkCommandBuffer allocate_cmd_buffer() const;
@@ -120,6 +127,7 @@ public:
 
     uint64_t submit_transfer_async(VkCommandBuffer cmd);
     void wait_transfer(uint64_t value) const;
+    uint64_t transfer_completed_val() const;
 
     static void cmd_barrier_transfer_to_compute(VkCommandBuffer cmd);
     static void cmd_barrier_transfer_to_host(VkCommandBuffer cmd);
@@ -153,6 +161,8 @@ private:
     uint32_t transfer_queue_family_ = 0;
     bool has_dedicated_transfer_ = false;
     bool has_coop_matrix_ = false;
+    bool has_ext_mem_host_ = false;
+    uint64_t min_host_ptr_align_ = 4096;
     uint32_t timestamp_valid_bits_ = 0;
     uint32_t device_api_version_ = 0;
     float timestamp_period_ns_ = 1.0f;

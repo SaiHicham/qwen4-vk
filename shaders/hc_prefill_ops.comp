@@ -1,0 +1,175 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused prefill Hyper-Connection ops eliminating 64 MiB pf_xn F32 round-trips and 3 f32_to_f16 passes.
+// mode 0: Dispatch(HC, B, 1) — single-pass RMSNorm (register-cached) -> F16 directly
+// mode 1: Dispatch(div_ceil(LR, 128), B, 1) — silu(a / HC) -> F16 directly
+// mode 2: Dispatch(div_ceil(N, 512), B, 1)  — vec4 mix across HC using F16 xn + F32 gate -> F32 + F16
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4OutRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Uvec2OutRef {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Uvec2Ref {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef {
+    float16_t v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer F16Vec4OutRef {
+    f16vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer F16Vec4Ref {
+    f16vec4 v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t a_ptr;     // mode 0: R F32; mode 1: hc_down F32; mode 2: xn F32
+    uint64_t b_ptr;     // mode 0: norm_w F32; mode 1: unused; mode 2: gate_raw F32
+    uint64_t out0_ptr;  // mode 0: xn F32; mode 1: hc_lo F16; mode 2: mixed F32
+    uint64_t out1_ptr;  // mode 0: xn F16; mode 2: mixed F16 (0 -> skip)
+    uint     N;         // mode 0: cols (2048); mode 1: LR; mode 2: N (2048)
+    uint     HC;        // 4
+    uint     mode;
+    uint     stride_a;  // mode 1: down_n (LR+HC or LR)
+    float    eps;       // mode 0: rms_eps
+    uint     _pad;
+    uint64_t c_ptr;     // mode 3: inject [B, stride_a+HC?], d_ptr: norm weight [HC,N]
+    uint64_t d_ptr;
+} pc;
+
+shared float s_sg[4];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint tok = gl_WorkGroupID.y;
+
+    if (pc.mode == 0u) {
+        // N = 2048 -> cols4 = 512 -> exactly 4 vec4 per thread (single pass over DRAM!)
+        uint g = gl_WorkGroupID.x;
+        if (g >= pc.HC) return;
+        uint64_t off4 = (uint64_t(tok) * uint64_t(pc.HC) + uint64_t(g)) * uint64_t(pc.N);
+        F32Vec4Ref x4 = F32Vec4Ref(pc.a_ptr + off4 * 4ul);
+        F32Vec4Ref w4 = F32Vec4Ref(pc.b_ptr + uint64_t(g) * uint64_t(pc.N) * 4ul);
+        F32Vec4OutRef y_f32 = F32Vec4OutRef(pc.out0_ptr + off4 * 4ul);
+        F16Vec4OutRef y_f16 = F16Vec4OutRef(pc.out1_ptr + off4 * 2ul);
+
+        uint cols4 = pc.N >> 2u;
+        float lsq = 0.0;
+        for (uint i = tid; i < cols4; i += 128u) {
+            vec4 xv = x4.v[i];
+            lsq += dot(xv, xv);
+        }
+        float sg_sq = subgroupAdd(lsq);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float inv_rms = inversesqrt(((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) / float(pc.N) + pc.eps);
+
+        for (uint i = tid; i < cols4; i += 128u) {
+            vec4 ov = x4.v[i] * inv_rms * w4.v[i];
+            y_f32.v[i] = ov;
+            y_f16.v[i] = f16vec4(clamp(ov, -65504.0, 65504.0));
+        }
+    } else if (pc.mode == 1u) {
+        uint idx = gl_WorkGroupID.x * 128u + tid;
+        if (idx >= pc.N) return;
+        uint a_stride = (pc.stride_a != 0u) ? pc.stride_a : pc.N;
+        float inv_hc = 1.0 / float(pc.HC);
+        float x = F32Ref(pc.a_ptr + uint64_t(tok) * uint64_t(a_stride) * 4ul).v[idx] * inv_hc;
+        float y = clamp(x / (1.0 + exp(-x)), -65504.0, 65504.0);
+        F16OutRef(pc.out0_ptr + uint64_t(tok) * uint64_t(pc.N) * 2ul).v[idx] = float16_t(y);
+    } else if (pc.mode == 2u) {
+        // mode 2: Dispatch(div_ceil(N, 512), B, 1) — each thread handles 1 vec4 across HC streams
+        uint n4 = pc.N >> 2u;
+        uint idx4 = gl_WorkGroupID.x * 128u + tid;
+        if (idx4 >= n4) return;
+        uint64_t tok_hc_elems = uint64_t(tok) * uint64_t(pc.HC) * uint64_t(pc.N);
+        F32Vec4Ref xn4 = F32Vec4Ref(pc.a_ptr + tok_hc_elems * 4ul);
+        bool gate_f16 = (pc._pad == 1u);
+        F32Vec4Ref gr4 = F32Vec4Ref(pc.b_ptr + tok_hc_elems * 4ul);
+        F16Vec4Ref gr4_h = F16Vec4Ref(pc.b_ptr + tok_hc_elems * 2ul);
+
+        vec4 acc = vec4(0.0);
+        if (pc.HC == 4u) {
+            vec4 g0 = gate_f16 ? vec4(gr4_h.v[0u * n4 + idx4]) : gr4.v[0u * n4 + idx4];
+            vec4 g1 = gate_f16 ? vec4(gr4_h.v[1u * n4 + idx4]) : gr4.v[1u * n4 + idx4];
+            vec4 g2 = gate_f16 ? vec4(gr4_h.v[2u * n4 + idx4]) : gr4.v[2u * n4 + idx4];
+            vec4 g3 = gate_f16 ? vec4(gr4_h.v[3u * n4 + idx4]) : gr4.v[3u * n4 + idx4];
+            vec4 x0 = xn4.v[0u * n4 + idx4];
+            vec4 x1 = xn4.v[1u * n4 + idx4];
+            vec4 x2 = xn4.v[2u * n4 + idx4];
+            vec4 x3 = xn4.v[3u * n4 + idx4];
+            acc = x0 * (vec4(1.0) / (vec4(1.0) + exp(-g0)))
+                + x1 * (vec4(1.0) / (vec4(1.0) + exp(-g1)))
+                + x2 * (vec4(1.0) / (vec4(1.0) + exp(-g2)))
+                + x3 * (vec4(1.0) / (vec4(1.0) + exp(-g3)));
+        } else {
+            for (uint c = 0u; c < pc.HC; ++c) {
+                uint o4 = c * n4 + idx4;
+                vec4 gv_in = gate_f16 ? vec4(gr4_h.v[o4]) : gr4.v[o4];
+                vec4 gv = vec4(1.0) / (vec4(1.0) + exp(-gv_in));
+                acc += xn4.v[o4] * gv;
+            }
+        }
+        vec4 res = acc * (1.0 / float(pc.HC));
+        uint64_t out_tok_elems = uint64_t(tok) * uint64_t(pc.N);
+        if (pc.out0_ptr != 0ul) {
+            F32Vec4OutRef(pc.out0_ptr + out_tok_elems * 4ul).v[idx4] = res;
+        }
+        if (pc.out1_ptr != 0ul) {
+            F16Vec4OutRef(pc.out1_ptr + out_tok_elems * 2ul).v[idx4] =
+                f16vec4(clamp(res, -65504.0, 65504.0));
+        }
+    } else {
+        // mode 3: fused hc_write (R[g] += block_out * w_g) + RMSNorm -> xn F32 + F16.
+        // Dispatch(HC, B, 1), same thread mapping and reduction order as mode 0 / rms_norm.
+        uint g = gl_WorkGroupID.x;
+        if (g >= pc.HC) return;
+        uint64_t off_elems = (uint64_t(tok) * uint64_t(pc.HC) + uint64_t(g)) * uint64_t(pc.N);
+        F32Vec4RWRef r4 = F32Vec4RWRef(pc.a_ptr + off_elems * 4ul);
+        F32Vec4Ref b4 = F32Vec4Ref(pc.b_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul);
+        F32Vec4Ref w4 = F32Vec4Ref(pc.d_ptr + uint64_t(g) * uint64_t(pc.N) * 4ul);
+        F32Vec4OutRef y_f32 = F32Vec4OutRef(pc.out0_ptr + off_elems * 4ul);
+        F16Vec4OutRef y_f16 = F16Vec4OutRef(pc.out1_ptr + off_elems * 2ul);
+        uint inj_stride = (pc.stride_a != 0u) ? pc.stride_a : pc.HC;
+        float inj_g = F32Ref(pc.c_ptr + uint64_t(tok) * uint64_t(inj_stride) * 4ul).v[g];
+        float w_scale = 2.0 / (1.0 + exp(-(inj_g / float(pc.HC))));
+        uint cols4 = pc.N >> 2u;
+        float lsq = 0.0;
+        for (uint i = tid; i < cols4; i += 128u) {
+            vec4 rv = r4.v[i];
+            rv = rv + b4.v[i] * w_scale;
+            r4.v[i] = rv;
+            lsq += dot(rv, rv);
+        }
+        float sg_sq = subgroupAdd(lsq);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+        float inv_rms = inversesqrt(((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) / float(pc.N) + pc.eps);
+        for (uint i = tid; i < cols4; i += 128u) {
+            vec4 ov = r4.v[i] * inv_rms * w4.v[i];
+            y_f32.v[i] = ov;
+            y_f16.v[i] = f16vec4(clamp(ov, -65504.0, 65504.0));
+        }
+    }
+}

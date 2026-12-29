@@ -7,6 +7,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Q5KBlockRef {
     float16_t d;
@@ -34,23 +35,17 @@ layout(push_constant) uniform PushConstants {
     uint out_stride;
 } pc;
 
-uint get_scale_byte(Q5KBlockRef b, uint idx) {
-    return (b.scales32[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xFFu;
-}
-
-void get_scale_min_k4(Q5KBlockRef b, uint j, out uint sc, out uint m) {
+void get_scale_min_k4_words(uint sw0, uint sw1, uint sw2, uint j, out uint sc, out uint m) {
     if (j < 4u) {
-        sc = get_scale_byte(b, j) & 63u;
-        m  = get_scale_byte(b, j + 4u) & 63u;
+        uint sh = j * 8u;
+        sc = (sw0 >> sh) & 63u;
+        m  = (sw1 >> sh) & 63u;
     } else {
-        uint s_hi = get_scale_byte(b, j + 4u);
-        sc = (s_hi & 0xFu) | ((get_scale_byte(b, j - 4u) >> 6u) << 4u);
-        m  = (s_hi >> 4u)  | ((get_scale_byte(b, j) >> 6u) << 4u);
+        uint sh = (j - 4u) * 8u;
+        uint s_hi = (sw2 >> sh) & 0xFFu;
+        sc = (s_hi & 0xFu) | (((sw0 >> (sh + 6u)) & 3u) << 4u);
+        m  = (s_hi >> 4u)  | (((sw1 >> (sh + 6u)) & 3u) << 4u);
     }
-}
-
-float contrib(vec4 q, vec4 x, float d, float mm) {
-    return d * dot(q, x) - mm * ((x.x + x.y) + (x.z + x.w));
 }
 
 void main() {
@@ -66,42 +61,43 @@ void main() {
     uint sh0 = 2u * c;
     uint sh1 = sh0 + 1u;
 
-    if (pc.batch_m <= 1u) {
-        F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+    F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
+
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
         float acc = 0.0;
         for (uint b = 0u; b < n_blocks; ++b) {
             Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
-
-            uint sc0, m0, sc1, m1;
-            get_scale_min_k4(blk, 2u * c + 0u, sc0, m0);
-            get_scale_min_k4(blk, 2u * c + 1u, sc1, m1);
-
+            uint sw0 = blk.scales32[0];
+            uint sw1 = blk.scales32[1];
+            uint sw2 = blk.scales32[2];
             float d_f = float(blk.d);
             float dmin_f = float(blk.dmin);
-            float d1 = d_f * float(sc0);
-            float m1_f = dmin_f * float(m0);
-            float d2 = d_f * float(sc1);
-            float m2_f = dmin_f * float(m1);
-
             uint qw = blk.ql32[lane];
             uint qhw = blk.qh32[g];
+            uint x_base4 = (b << 6u) + (c << 4u) + g;
 
+            uint sc0, m0;
+            get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 0u, sc0, m0);
+            float d1 = d_f * float(sc0);
+            float m1_f = dmin_f * float(m0);
             vec4 q_lo = vec4(
                 float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
                 float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
                 float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
                 float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+            vec4 x_lo = x4.v[x_base4];
+            acc += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+
+            uint sc1, m1;
+            get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 1u, sc1, m1);
+            float d2 = d_f * float(sc1);
+            float m2_f = dmin_f * float(m1);
             vec4 q_hi = vec4(
                 float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
                 float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
                 float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
                 float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
-
-            uint x_base4 = (b << 6u) + (c << 4u) + g;
-            vec4 x_lo = x4.v[x_base4];
             vec4 x_hi = x4.v[x_base4 + 8u];
-
-            acc += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
             acc += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
         }
         acc = subgroupAdd(acc);
@@ -111,60 +107,231 @@ void main() {
         return;
     }
 
-    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
-    F32Vec4Ref x0 = F32Vec4Ref(pc.x_ptr);
-    F32Vec4Ref x1 = F32Vec4Ref(pc.x_ptr + xs);
-    F32Vec4Ref x2v = F32Vec4Ref(pc.x_ptr + 2ul * xs);
-    F32Vec4Ref x3 = F32Vec4Ref(pc.x_ptr + 3ul * xs);
+    const uint xs4 = pc.in_stride >> 2u;
+
+    if (SPEC_MULTI_ROW == 2u) {
+        vec2 acc = vec2(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
+            uint sw0 = blk.scales32[0];
+            uint sw1 = blk.scales32[1];
+            uint sw2 = blk.scales32[2];
+            float d_f = float(blk.d);
+            float dmin_f = float(blk.dmin);
+            uint qw = blk.ql32[lane];
+            uint qhw = blk.qh32[g];
+            uint x_base4 = (b << 6u) + (c << 4u) + g;
+
+            {
+                uint sc0, m0;
+                get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 0u, sc0, m0);
+                float d1 = d_f * float(sc0);
+                float m1_f = dmin_f * float(m0);
+                vec4 q_lo = vec4(
+                    float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
+                    float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
+                    float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
+                    float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+                vec4 xv0 = x4.v[x_base4];
+                acc.x += d1 * dot(q_lo, xv0) - m1_f * ((xv0.x + xv0.y) + (xv0.z + xv0.w));
+                vec4 xv1 = x4.v[xs4 + x_base4];
+                acc.y += d1 * dot(q_lo, xv1) - m1_f * ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+            }
+            {
+                uint sc1, m1;
+                get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 1u, sc1, m1);
+                float d2 = d_f * float(sc1);
+                float m2_f = dmin_f * float(m1);
+                vec4 q_hi = vec4(
+                    float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
+                vec4 xv0 = x4.v[x_base4 + 8u];
+                acc.x += d2 * dot(q_hi, xv0) - m2_f * ((xv0.x + xv0.y) + (xv0.z + xv0.w));
+                vec4 xv1 = x4.v[xs4 + x_base4 + 8u];
+                acc.y += d2 * dot(q_hi, xv1) - m2_f * ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+            }
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 3u) {
+        vec3 acc = vec3(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
+            uint sw0 = blk.scales32[0];
+            uint sw1 = blk.scales32[1];
+            uint sw2 = blk.scales32[2];
+            float d_f = float(blk.d);
+            float dmin_f = float(blk.dmin);
+            uint qw = blk.ql32[lane];
+            uint qhw = blk.qh32[g];
+            uint x_base4 = (b << 6u) + (c << 4u) + g;
+
+            {
+                uint sc0, m0;
+                get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 0u, sc0, m0);
+                float d1 = d_f * float(sc0);
+                float m1_f = dmin_f * float(m0);
+                vec4 q_lo = vec4(
+                    float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
+                    float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
+                    float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
+                    float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+                vec4 xv0 = x4.v[x_base4];
+                acc.x += d1 * dot(q_lo, xv0) - m1_f * ((xv0.x + xv0.y) + (xv0.z + xv0.w));
+                vec4 xv1 = x4.v[xs4 + x_base4];
+                acc.y += d1 * dot(q_lo, xv1) - m1_f * ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                vec4 xv2 = x4.v[2u * xs4 + x_base4];
+                acc.z += d1 * dot(q_lo, xv2) - m1_f * ((xv2.x + xv2.y) + (xv2.z + xv2.w));
+            }
+            {
+                uint sc1, m1;
+                get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 1u, sc1, m1);
+                float d2 = d_f * float(sc1);
+                float m2_f = dmin_f * float(m1);
+                vec4 q_hi = vec4(
+                    float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
+                vec4 xv0 = x4.v[x_base4 + 8u];
+                acc.x += d2 * dot(q_hi, xv0) - m2_f * ((xv0.x + xv0.y) + (xv0.z + xv0.w));
+                vec4 xv1 = x4.v[xs4 + x_base4 + 8u];
+                acc.y += d2 * dot(q_hi, xv1) - m2_f * ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                vec4 xv2 = x4.v[2u * xs4 + x_base4 + 8u];
+                acc.z += d2 * dot(q_hi, xv2) - m2_f * ((xv2.x + xv2.y) + (xv2.z + xv2.w));
+            }
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+            OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 4u) {
+        vec4 acc = vec4(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
+            uint sw0 = blk.scales32[0];
+            uint sw1 = blk.scales32[1];
+            uint sw2 = blk.scales32[2];
+            float d_f = float(blk.d);
+            float dmin_f = float(blk.dmin);
+            uint qw = blk.ql32[lane];
+            uint qhw = blk.qh32[g];
+            uint x_base4 = (b << 6u) + (c << 4u) + g;
+
+            {
+                uint sc0, m0;
+                get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 0u, sc0, m0);
+                float d1 = d_f * float(sc0);
+                float m1_f = dmin_f * float(m0);
+                vec4 q_lo = vec4(
+                    float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
+                    float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
+                    float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
+                    float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+                vec4 xv0 = x4.v[x_base4];
+                acc.x += d1 * dot(q_lo, xv0) - m1_f * ((xv0.x + xv0.y) + (xv0.z + xv0.w));
+                vec4 xv1 = x4.v[xs4 + x_base4];
+                acc.y += d1 * dot(q_lo, xv1) - m1_f * ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                vec4 xv2 = x4.v[2u * xs4 + x_base4];
+                acc.z += d1 * dot(q_lo, xv2) - m1_f * ((xv2.x + xv2.y) + (xv2.z + xv2.w));
+                vec4 xv3 = x4.v[3u * xs4 + x_base4];
+                acc.w += d1 * dot(q_lo, xv3) - m1_f * ((xv3.x + xv3.y) + (xv3.z + xv3.w));
+            }
+            {
+                uint sc1, m1;
+                get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 1u, sc1, m1);
+                float d2 = d_f * float(sc1);
+                float m2_f = dmin_f * float(m1);
+                vec4 q_hi = vec4(
+                    float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
+                    float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
+                vec4 xv0 = x4.v[x_base4 + 8u];
+                acc.x += d2 * dot(q_hi, xv0) - m2_f * ((xv0.x + xv0.y) + (xv0.z + xv0.w));
+                vec4 xv1 = x4.v[xs4 + x_base4 + 8u];
+                acc.y += d2 * dot(q_hi, xv1) - m2_f * ((xv1.x + xv1.y) + (xv1.z + xv1.w));
+                vec4 xv2 = x4.v[2u * xs4 + x_base4 + 8u];
+                acc.z += d2 * dot(q_hi, xv2) - m2_f * ((xv2.x + xv2.y) + (xv2.z + xv2.w));
+                vec4 xv3 = x4.v[3u * xs4 + x_base4 + 8u];
+                acc.w += d2 * dot(q_hi, xv3) - m2_f * ((xv3.x + xv3.y) + (xv3.z + xv3.w));
+            }
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        acc.w = subgroupAdd(acc.w);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+            OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+            OutRef(pc.y_ptr + 3ul * ys).v[row] = acc.w;
+        }
+        return;
+    }
 
     vec4 acc = vec4(0.0);
     for (uint b = 0u; b < n_blocks; ++b) {
         Q5KBlockRef blk = Q5KBlockRef(row_ptr + uint64_t(b) * 176ul);
-
-        uint sc0, m0, sc1, m1;
-        get_scale_min_k4(blk, 2u * c + 0u, sc0, m0);
-        get_scale_min_k4(blk, 2u * c + 1u, sc1, m1);
-
+        uint sw0 = blk.scales32[0];
+        uint sw1 = blk.scales32[1];
+        uint sw2 = blk.scales32[2];
         float d_f = float(blk.d);
         float dmin_f = float(blk.dmin);
-        float d1 = d_f * float(sc0);
-        float m1_f = dmin_f * float(m0);
-        float d2 = d_f * float(sc1);
-        float m2_f = dmin_f * float(m1);
-
         uint qw = blk.ql32[lane];
         uint qhw = blk.qh32[g];
-
-        vec4 q_lo = vec4(
-            float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
-            float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
-            float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
-            float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
-        vec4 q_hi = vec4(
-            float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
-            float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
-            float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
-            float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
-
         uint x_base4 = (b << 6u) + (c << 4u) + g;
-        vec4 x_lo = x0.v[x_base4];
-        vec4 x_hi = x0.v[x_base4 + 8u];
-        acc.x += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
-        acc.x += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
-        if (pc.batch_m > 1u) {
-            x_lo = x1.v[x_base4]; x_hi = x1.v[x_base4 + 8u];
-            acc.y += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
-            acc.y += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+
+        {
+            uint sc0, m0;
+            get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 0u, sc0, m0);
+            float d1 = d_f * float(sc0);
+            float m1_f = dmin_f * float(m0);
+            vec4 q_lo = vec4(
+                float(((qw >>  0u) & 0xFu) | (((qhw >> ( 0u + sh0)) & 1u) << 4u)),
+                float(((qw >>  8u) & 0xFu) | (((qhw >> ( 8u + sh0)) & 1u) << 4u)),
+                float(((qw >> 16u) & 0xFu) | (((qhw >> (16u + sh0)) & 1u) << 4u)),
+                float(((qw >> 24u) & 0xFu) | (((qhw >> (24u + sh0)) & 1u) << 4u)));
+            vec4 x_lo = x4.v[x_base4];
+            acc.x += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
+            if (pc.batch_m > 1u) { x_lo = x4.v[xs4 + x_base4]; acc.y += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w)); }
+            if (pc.batch_m > 2u) { x_lo = x4.v[2u * xs4 + x_base4]; acc.z += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w)); }
+            if (pc.batch_m > 3u) { x_lo = x4.v[3u * xs4 + x_base4]; acc.w += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w)); }
         }
-        if (pc.batch_m > 2u) {
-            x_lo = x2v.v[x_base4]; x_hi = x2v.v[x_base4 + 8u];
-            acc.z += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
-            acc.z += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
-        }
-        if (pc.batch_m > 3u) {
-            x_lo = x3.v[x_base4]; x_hi = x3.v[x_base4 + 8u];
-            acc.w += d1 * dot(q_lo, x_lo) - m1_f * ((x_lo.x + x_lo.y) + (x_lo.z + x_lo.w));
-            acc.w += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+        {
+            uint sc1, m1;
+            get_scale_min_k4_words(sw0, sw1, sw2, 2u * c + 1u, sc1, m1);
+            float d2 = d_f * float(sc1);
+            float m2_f = dmin_f * float(m1);
+            vec4 q_hi = vec4(
+                float(((qw >>  4u) & 0xFu) | (((qhw >> ( 0u + sh1)) & 1u) << 4u)),
+                float(((qw >> 12u) & 0xFu) | (((qhw >> ( 8u + sh1)) & 1u) << 4u)),
+                float(((qw >> 20u) & 0xFu) | (((qhw >> (16u + sh1)) & 1u) << 4u)),
+                float(((qw >> 28u) & 0xFu) | (((qhw >> (24u + sh1)) & 1u) << 4u)));
+            vec4 x_hi = x4.v[x_base4 + 8u];
+            acc.x += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w));
+            if (pc.batch_m > 1u) { x_hi = x4.v[xs4 + x_base4 + 8u]; acc.y += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w)); }
+            if (pc.batch_m > 2u) { x_hi = x4.v[2u * xs4 + x_base4 + 8u]; acc.z += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w)); }
+            if (pc.batch_m > 3u) { x_hi = x4.v[3u * xs4 + x_base4 + 8u]; acc.w += d2 * dot(q_hi, x_hi) - m2_f * ((x_hi.x + x_hi.y) + (x_hi.z + x_hi.w)); }
         }
     }
 

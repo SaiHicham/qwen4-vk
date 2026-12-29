@@ -256,8 +256,12 @@ VkContext::VkContext(const VkContextConfig& cfg) {
             }
         }
 
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext_host_props{};
+        ext_host_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT;
+
         VkPhysicalDeviceVulkan13Properties vk13_props{};
         vk13_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        vk13_props.pNext = &ext_host_props;
 
         VkPhysicalDeviceVulkan12Properties vk12_props{};
         vk12_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
@@ -296,12 +300,16 @@ VkContext::VkContext(const VkContextConfig& cfg) {
 
         bool has_mem_budget = false;
         bool has_cm_ext = false;
+        bool has_ext_host = false;
         for (const auto& e : dev_exts) {
             if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
                 has_mem_budget = true;
             }
             if (std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) {
                 has_cm_ext = true;
+            }
+            if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
+                has_ext_host = true;
             }
         }
         if (!has_mem_budget) {
@@ -479,6 +487,13 @@ VkContext::VkContext(const VkContextConfig& cfg) {
         if (use_coop_matrix) {
             enabled_dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         }
+        has_ext_mem_host_ = has_ext_host;
+        min_host_ptr_align_ = ext_host_props.minImportedHostPointerAlignment
+                                  ? ext_host_props.minImportedHostPointerAlignment
+                                  : 4096ull;
+        if (has_ext_host) {
+            enabled_dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        }
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &en2;
@@ -577,7 +592,8 @@ TimestampQueryPool VkContext::create_timestamp_pool(uint32_t count) const {
 
 ComputePipeline VkContext::create_compute_pipeline(
     const std::string& spv_path,
-    uint32_t push_constant_size) const {
+    uint32_t push_constant_size,
+    const VkSpecializationInfo* spec_info) const {
     if (push_constant_size == 0 || push_constant_size > max_push_constants_size_) {
         throw std::runtime_error("Invalid push_constant_size: " + std::to_string(push_constant_size));
     }
@@ -619,6 +635,7 @@ ComputePipeline VkContext::create_compute_pipeline(
         stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         stage.module = shader;
         stage.pName = "main";
+        stage.pSpecializationInfo = spec_info;
 
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -636,6 +653,115 @@ ComputePipeline VkContext::create_compute_pipeline(
 
     vkDestroyShaderModule(device_, shader, nullptr);
     return out;
+}
+
+bool VkContext::import_host_buffer(
+    const void* host_ptr,
+    uint64_t size_bytes,
+    VkBuffer& out_buf,
+    VkDeviceMemory& out_mem,
+    VkDeviceAddress& out_addr) const {
+    out_buf = VK_NULL_HANDLE;
+    out_mem = VK_NULL_HANDLE;
+    out_addr = 0;
+    if (!has_ext_mem_host_ || host_ptr == nullptr || size_bytes == 0) return false;
+
+    auto get_props = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+        vkGetDeviceProcAddr(device_, "vkGetMemoryHostPointerPropertiesEXT"));
+    if (!get_props) return false;
+
+    VkMemoryHostPointerPropertiesEXT hp_props{};
+    hp_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+    if (get_props(device_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host_ptr, &hp_props) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkExternalMemoryBufferCreateInfo ext_bci{};
+    ext_bci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    ext_bci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+    uint32_t qfs[2] = {compute_queue_family_, transfer_queue_family_};
+    const bool concurrent = has_dedicated_transfer_ && (qfs[0] != qfs[1]);
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.pNext = &ext_bci;
+    bci.size = size_bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    bci.queueFamilyIndexCount = concurrent ? 2u : 0u;
+    bci.pQueueFamilyIndices = concurrent ? qfs : nullptr;
+
+    if (vkCreateBuffer(device_, &bci, nullptr, &out_buf) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, out_buf, &req);
+    const uint32_t valid_bits = req.memoryTypeBits & hp_props.memoryTypeBits;
+    if (valid_bits == 0) {
+        vkDestroyBuffer(device_, out_buf, nullptr);
+        out_buf = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(physical_device_, &mp);
+    uint32_t chosen_type = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if ((valid_bits & (1u << i)) == 0) continue;
+        if ((mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+            chosen_type = i;
+            if ((mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) break;
+        }
+    }
+    if (chosen_type == UINT32_MAX) {
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            if ((valid_bits & (1u << i)) != 0) { chosen_type = i; break; }
+        }
+    }
+    if (chosen_type == UINT32_MAX) {
+        vkDestroyBuffer(device_, out_buf, nullptr);
+        out_buf = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkImportMemoryHostPointerInfoEXT imp{};
+    imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = const_cast<void*>(host_ptr);
+
+    VkMemoryAllocateFlagsInfo afi{};
+    afi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    afi.pNext = &imp;
+    afi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &afi;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = chosen_type;
+
+    if (vkAllocateMemory(device_, &mai, nullptr, &out_mem) != VK_SUCCESS) {
+        vkDestroyBuffer(device_, out_buf, nullptr);
+        out_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(device_, out_buf, out_mem, 0) != VK_SUCCESS) {
+        vkFreeMemory(device_, out_mem, nullptr);
+        vkDestroyBuffer(device_, out_buf, nullptr);
+        out_buf = VK_NULL_HANDLE;
+        out_mem = VK_NULL_HANDLE;
+        return false;
+    }
+
+    VkBufferDeviceAddressInfo bdai{};
+    bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bdai.buffer = out_buf;
+    out_addr = vkGetBufferDeviceAddress(device_, &bdai);
+    return out_addr != 0;
 }
 
 void VkContext::destroy_pipeline(ComputePipeline& p) const {
@@ -763,6 +889,14 @@ void VkContext::wait_transfer(uint64_t value) const {
     swi.pSemaphores = &transfer_timeline_sem_;
     swi.pValues = &value;
     vk_check(vkWaitSemaphores(device_, &swi, UINT64_MAX), "vkWaitSemaphores(transfer)");
+}
+
+uint64_t VkContext::transfer_completed_val() const {
+    if (transfer_timeline_sem_ == VK_NULL_HANDLE) return 0;
+    uint64_t val = 0;
+    vk_check(vkGetSemaphoreCounterValue(device_, transfer_timeline_sem_, &val),
+             "vkGetSemaphoreCounterValue(transfer)");
+    return val;
 }
 
 void VkContext::submit_and_wait(VkCommandBuffer cmd) {

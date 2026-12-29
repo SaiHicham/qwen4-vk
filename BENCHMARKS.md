@@ -893,3 +893,137 @@ Peak `DEVICE_LOCAL` stays at `6,441.38 MiB` (`<= 6,450`), so the 88-slot reducti
 Done and verified: multi-row `M = 1..4` support in all 7 dense GEMV shaders (`batch_m`, `in_stride`, `out_stride` push constants, original fast path preserved), `GemvPC`/`cmd_gemv_multi` plumbing, and the `--gemv-parity` gate.
 
 Not yet done: the `IQ*` MoE shaders are still single-row; `forward_verify_small_batch` (single command buffer, per-row checkpoints, batched MoE) is not implemented, so `--spec` still verifies through the batched prefill path; `qwen4_vk_server --spec` is not wired, so its `mtp_accept_rate` reads `0.0`. Gate 5.1a passes only in the exact-row deterministic-MoE configuration recorded in 7.2, and spec is still slower than plain decode - the throughput rows above are the honest baseline for the next step.
+
+---
+
+### 7.6 RX 7600 Four-Stage Optimization Pass (Dense Profile, Single-CB Token, Multi-Row `forward_verify`, Batched Uploads)
+
+Measured on native Windows 11 (`AMD Radeon RX 7600 8 GB`, `gfx1102`, `3600` expert slots = `4062.00 MiB`, `WDDM` guardrail `<= 6550 MiB`):
+
+1. **Step 1 — `DenseProfiler` (`--coding-bench --decode 64 --no-cpu-compare --trace`) & `SPEC_MULTI_ROW` LDS audit:**
+   - Audited all 7 `*_gemv.comp` shaders (`f32`, `bf16`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_xs`): zero module-scope `shared` declarations exist in any of the 7 kernels, so `SPEC_MULTI_ROW=0` reserves zero extra LDS.
+   - Warm `pos=270` (`compute_logits=1`, `total=16.94 ms`): `Q8_0=3.02 ms` (272 ops), `Q5_K=2.94 ms` (37 ops), `RouterSiLU=1.66 ms` (76 ops), `QSA=1.41 ms` (9 ops), `IQ4_XS=1.28 ms` (19 ops), `Q4_K=1.07 ms` (13 ops), `F32=0.67 ms` (77 ops), `HC=0.51 ms` (233 ops), `GDN=0.49 ms` (30 ops), `BF16=0.41 ms` (68 ops), `RMSNorm=0.28 ms` (81 ops), `Q6_K_trunk=0.25 ms` (9 ops), plus LM head (`compute_logits=0` `~15.39 ms` vs `compute_logits=1` `~17.00 ms`).
+
+2. **Step 2 — Single-CB `forward_token` (`VK_EXT_external_memory_host` + on-device BDA resolution):**
+   - Collapsed the 40 per-layer host syncs into one command buffer per token (`softmax_topk8.comp` resolving VRAM `slot_bda_table` on hit vs `VirtualAlloc`-backed `d_host_expert_bda_` on miss, writing `[40][8]` trace into `hc_chosen_experts_` for end-of-token LRU + async-publish SDMA promotion).
+   - Warm 270-tok coding `--spec 0` (`--coding-bench --decode 64`): `sync_overhead` dropped from `5.10 ms/tok` to **`1.25 ms/tok`**, warm decode `38.92 -> 39.78 tok/s` (`90.41%` cache hit, peak `DEVICE_LOCAL = 6,349.12 MiB`).
+
+3. **Step 3 — `B = 2..4` Speculative Verify (`forward_verify`, `SPEC_MULTI_ROW=1`):**
+   - Added `forward_verify` fast path in `forward_prefill_rows` for `2 <= B <= 4` bypassing `dequant_dense_f16`, `dequant_iq_f16`, and `coop_gemm`: dense projections run via `cmd_gemv_multi`, `verify_moe_group.comp` deduplicates up to `8*B <= 32` expert selections into `VerifyMoeTable`, and all 6 `iq*_moe.comp` shaders (`mode=3/4`, `SPEC_MULTI_ROW=1`) evaluate each unique expert weight block once across active batch rows. Also fixed `d_mtp_cat_` allocation sizing (`2 * HC * N` floats instead of `2 * N`) which previously overflowed during `forward_mtp_token`.
+
+4. **Step 4 — Batched `upload_to_device` (`begin_upload_batch` / `end_upload_batch`):**
+   - Batched the 787 dense/LUT uploads (`1,857.61 MiB`) across the 64 MiB staging ring into ~30 ring flushes (grouping `vkCmdCopyBuffer` per destination slab) instead of per-tensor `submit_and_wait`: upload wall time dropped from `1,052.8 ms` to **`975.1–988.6 ms`** (warm/cold OS page cache variance noted; `--validation` `errors=0, warnings=0`).
+
+#### Final Verification Summary (Post-Final-Edit Runs)
+
+| Check / Benchmark | Before (M4 / M5.1) | After (Steps 1–4) | Notes / Telemetry |
+| --- | --- | --- | --- |
+| `--gemv-parity` | PASS (`max\|d\|=1.431e-06`) | **PASS (`max\|d\|=1.431e-06`)** | All 28 dense GEMV cases (`M=1..4`) |
+| Top-10 `int8-g8` parity (`"The capital of France is"`) | `10/10` | **10/10** | `max\|dlogit\|=1.5552e-03`, `rms=2.5494e-04` (Ranks 1–10 match GPU Q8) |
+| `--verify-parity` (`n=4` `forward_verify`, `n=8` `forward_prefill`) | `7/7` (`n=8`, `max\|dlogit\|=0.747`) | **`3/3` (`n=4`) + `7/7` (`n=8`)** | `n=4 max\|dlogit\|<=0.5000`; `n=8 <=0.9918` |
+| `--coding-bench --decode 64` (`--spec 0`, warm) | `38.92 tok/s`, `sync=5.10 ms/tok` | **39.78 tok/s**, `sync=1.25 ms/tok` | Cold `36.62 tok/s`; hit `90.41%`; `DEVICE_LOCAL=6,349.12 MiB` |
+| Coding warm (`--spec 2 --warmup --max-new 64`) | `10.66 tok/s` (`verify=4,396.1 ms`) | **22.75 tok/s** (`verify=1,423.6 ms`) | `40.0%` accept, `tok/step=1.83`, `DEVICE_LOCAL=6,441.38 MiB` |
+| Coding warm (`--spec 3 --warmup --max-new 64`) | `8.60 tok/s` (`verify=5,038.8 ms`) | **23.42 tok/s** (`verify=1,334.6 ms`) | `41.7%` accept, `tok/step=2.29`, `DEVICE_LOCAL=6,441.38 MiB` |
+| Prose decode (`--mtp-check`, `"The capital of France is"`, 64 tok) | - | **`49.18 tok/s` (`spec=2`) / `49.02 tok/s` (`spec=3`)** | Both `identical=YES` (`91.3%` / `87.0%` accept, `98.3%` / `99.3%` hit) |
+| Coding `--mtp-check` (`spec=2` / `spec=3`, 64 tok) | `identical=NO` (Gate 5.1a) | **25.76 / 23.95 tok/s** (`identical=NO`) | Matches Gate 5.1a near-tie flip (`50.0%` / `44.4%` accept) |
+| Cold-start `--spec 0 --max-new 1` & upload | `1,052.8 ms` upload | **`975.5 ms` upload**, `1,698.7 ms` prefill | `errors=0, warnings=0` under `--validation` (`--spec 0` & `--spec 2`) |
+
+---
+
+### 7.7 Speculative Replay Elimination, Rank-Ordered MoE Verify, `softmax_topk8` Wave32 & Fused HC Pass
+
+Measured on native Windows 11 (`AMD Radeon RX 7600 8 GB`, `gfx1102`, live desktop WDDM budget `5.32–5.69 GiB` yielding `65–73` auto/requested expert slots/layer; `DEVICE_LOCAL <= 5,674.38 MiB`, within the `6,550 MiB` guardrail):
+
+1. **Part 1 — Eliminate Post-Verify Sequential Replay (`replay`: `610.8 ms` -> `8.2 ms`, `replay_tok = 0`):**
+   - Added bounded per-row verify snapshots `d_verify_row_snap_` (`189.35 MiB` inside existing Slab 8 slack; 3 rows × {GDN `S`, GDN `conv`, QSA `idx_tail`, PLE `hist`}) written inside `gdn_prefill.comp`, `qsa_index.comp`, and `ple_layer1.comp`, with QSA `K/V` written directly to `base_pos + row`.
+   - On `0..B-1` acceptance, `restore_verify_row(r)` copies the row checkpoint and advances `pos_` directly without sequential replay; fixed `pf_last_rows_ = 0` reset at the end of `forward_token()` and `run_spec_pass` replay/chunk boundary `j0` clamping so `blk.40` seeds stay synchronized across rollbacks.
+   - Coding acceptance jumped from `40.0%` (`--spec 2`) / `41.7%` (`--spec 3`) to **`66.1–70.4%`** (`--spec 2`) / **`53.3–62.1%`** (`--spec 3`), and coding `--mtp-check` reached **`PASS (token-for-token identical)`** across all 4 `(short, coding) x (spec=2, spec=3)` cases.
+
+2. **Part 2 — Fix `forward_verify` Rank-Ordered MoE Accumulation & Measure Miss Offload:**
+   - Added `k_used`, `tok_idx[32]`, and `tok_w[32]` to `VerifyMoeTable` (`1808 B`) + `s_moe_acc[4][32][4]` in all 6 `iq*_moe.comp` (`mode == 4u`) kernels so grouped verify reduces each token's 8 active experts in exact `top-1..8` rank order while reading each weight block once per batch.
+   - `--verify-parity` (`n=4` `forward_verify`): `row=0 max|dlogit|=0.0000`, `row=1 0.0003`, `row=2 0.0008` (`3/3 MATCH`); `n=8` `forward_prefill`: `7/7 MATCH` (`max|dlogit|<=0.0210`). (Previously `n=4` had up to `0.5000`.)
+   - Measured verify cold-miss offload (`100%` miss via `--cache-mib 1` `CpuMoePool` 12T AVX2 vs `94%` miss via `--validation --spec 2` GPU PCIe Host-BDA): CPU MoE took `1,270.6 ms` (`6.62 tok/s`, `verify=1,907.6 ms`) vs GPU Host-BDA `203.3 ms` (`28.56 tok/s`, `verify=400.0 ms`) — GPU Host-BDA is `~7.3x` faster on misses (keeps single-CB execution without 40 host syncs), so misses remain on GPU.
+
+3. **Part 3 — `blk.40` MTP Audit & N-Gram Hybrid Evaluation (`--ngram` opt-in):**
+   - With `pf_last_rows_` and replay seed fixes applied, pure `blk.40` MTP already achieved `66.1–70.4%` on `--spec 2` and `53.3–62.1%` on `--spec 3`.
+   - Prototyped prompt+history suffix n-gram lookup (`match_ngram_suffix`): deterministic `min_n=3` override lowered `spec=3` coding acceptance (`63.6% -> 46.9%` / `21.28 tok/s`) and `p1<0.15, min_n=6` slightly dipped `spec=2` (`70.4% -> 66.7%`); kept opt-in behind `--ngram` in `qwen4_vk_ref` so pure `blk.40` MTP remains default.
+
+4. **Part 4 — Wave32 Parallel `softmax_topk8.comp` & Fused `hc_down_silu` + `hc_up_mix`:**
+   - Replaced the serial `tid == 0` `8 × 256` router loop in `shaders/softmax_topk8.comp` with Wave32 subgroup `subgroupMax` + `subgroupBallot` + `subgroupBroadcast` (8 experts/lane) and parallel `lane < k_used` cache/BDA resolution.
+   - Added `shaders/hc_down_silu.comp` (Q8_0 `w_down` + `hc_mix_gate` `mode=0`) and `shaders/hc_up_mix.comp` (Q8_0 `w_up` + `hc_mix_gate` `mode=1`, removing the `d_hc_gate_raw_` roundtrip) for both `M = 1` and `M = 2..4` (`SPEC_MULTI_ROW`). Tested fusing `hc_write + rms_norm`, which regressed `int8-g8` parity (`1.5562e-03`) and GPU occupancy (`4` WGs), so `hc_write + rms_norm` was cleanly retained separately (`9.0599e-06` parity PASS).
+   - Tuned WDDM allocation backoff in `src/vk_expert_cache.cpp` (`82% -> 91%`), raising live desktop auto-cache from `58` to **`71 slots/layer`** (`3,205.00 MiB`, `34.30 tok/s` auto-cache `--spec 2`).
+
+#### Final Verification Summary (Post-Final-Edit Runs)
+
+| Check / Benchmark | Before (§7.6) | After (§7.7) | Notes / Telemetry |
+| --- | --- | --- | --- |
+| `--verify-parity` (`n=4` `forward_verify`, `n=8` `forward_prefill`) | `3/3` (`n=4 <=0.5000`), `7/7` (`n=8`) | **`3/3` (`n=4 <=0.0008`), `7/7` (`n=8 <=0.0210`)** | `row=0 0.0000`, `row=1 0.0003`, `row=2 0.0008` |
+| Top-10 `int8-g8` parity (`"The capital of France is"`) | `10/10` (`max\|dlogit\|=1.5552e-03`) | **`10/10` (`max\|dlogit\|=9.0599e-06`)** | `rms=2.0110e-06`, `" Paris"` diff `0.00e+00` (`PASS`) |
+| `--mtp-check` `short` (`spec=2` / `spec=3`, `--cache-mib 3300`) | `49.18 / 49.02 tok/s` (`identical=YES`) | **`49.67 / 50.22 tok/s` (`identical=YES`)** | `91.3% / 87.0%` accept, `replay=3.1 / 3.1 ms`, `replay_tok=0` |
+| `--mtp-check` `coding` (`spec=2` / `spec=3`, `--cache-mib 3300`) | `25.76 / 23.95 tok/s` (`identical=NO`) | **`30.54 / 27.90 tok/s` (`identical=YES`)** | `66.1% / 53.3%` accept, `replay=8.2 / 12.2 ms`, **`PASS`** |
+| `--coding-bench --decode 64` (`--spec 0`, `--cache-mib 3300`) | `39.78 tok/s` (`90.41%` hit, `90` slots) | **`39.06 tok/s`** (`86.62%` hit, `73` slots) | Cold `38.61 tok/s`, `gpu_dense=14.33 ms/tok`, `sync=0.89 ms/tok` (`PASS`) |
+| Coding warm (`--spec 2 --warmup --max-new 64`, `--cache-mib 3300`) | `22.75 tok/s` (`40.0%`, `verify=1,423.6`, `replay=610.8`) | **`35.59 tok/s` (`+56.4%`)** | `66.7%` accept, `tok/step=2.37`, `verify=1,151.0 ms`, `replay=8.2 ms`, `DEVICE_LOCAL=5,674.38 MiB` |
+| Coding warm (`--spec 3 --warmup --max-new 64`, `--cache-mib 3300`) | `23.42 tok/s` (`41.7%`, `verify=1,334.6`, `replay=541.5`) | **`33.19 tok/s` (`+41.7%`)** | `62.1%` accept, `tok/step=2.91`, `verify=1,188.2 ms`, `replay=9.1 ms`, `DEVICE_LOCAL=5,674.38 MiB` |
+| Coding warm auto-cache (`--spec 2 --warmup --max-new 64`) | - | **`34.30 tok/s`** (`71` slots/layer) | `66.1%` accept, `replay=8.7 ms`, `DEVICE_LOCAL=5,584.38 MiB` (WDDM budget `5.60 GiB`) |
+| `--validation` (`--spec 2 --max-new 16 --cache-mib 3300`) | `errors=0, warnings=0` | **`errors=0, warnings=0`** | `DEVICE_LOCAL=5,674.38 MiB` |
+
+---
+
+### 7.8 Milestone 5.2: Single-CB Draft Loop, Pruned `draft_vocab_en`, `blk.40` Cache Floor, Confidence Gating & `qwen4_vk_server` MTP
+
+Measured on native Windows 11 (`AMD Radeon RX 7600 8 GB`, `gfx1102`, auto WDDM cache budget yielding `67` trunk slots/layer + `20` `blk.40` slots when MTP is enabled at `5,437.38 MiB` peak `DEVICE_LOCAL`, and `79` trunk slots/layer = `3,160` slots at `5,590.62 MiB` peak `DEVICE_LOCAL` when `--spec 0` defers MTP allocations):
+
+1. **Part 1 — Indirect Pruned Draft LM Head (`--draft-vocab`, `shaders/q6_k_gemv.comp`):**
+   - Added `row_ids_bda` indirection to `shaders/q6_k_gemv.comp` (`SPEC_MULTI_ROW == 0u`), loading `draft_vocab_en.bin` (`40,525` `int32_t` IDs) into `DeviceLocal` via `VkQwen4Model::set_draft_vocab` for draft steps while keeping full `248,320`-row verification lossless in `forward_verify`.
+   - On `spec=2` warm coding decode (`64` tok), draft LM-head + loop time dropped from `175.7 ms` (full vocab) to **`91.0 ms` (`1.42 ms/tok`)**, lifting warm coding decode from `41.54` to **`45.32 tok/s`** and `short` prose (`spec=3`) from `62.70` to **`70.23 tok/s`**.
+
+2. **Part 2 — Single-Submission `K`-Step Draft Loop + GPU Argmax + `blk.40` Cache Floor:**
+   - Added `shaders/emb_lookup_bf16.comp` (host-imported `VirtualAlloc` `token_embd.weight` via `VK_EXT_external_memory_host`, `0 MiB` VRAM), `shaders/q4_k_moe.comp` (Wave32 GPU MoE for `blk.40`), and `shaders/argmax_f32.comp` (Wave32 `(token_id, top1_softmax_prob)` reduction) so `draft_mtp_steps()` records all `K` (`1..3`) draft steps in a single command buffer without mid-draft CPU syncs, paired with `catchup_mtp_batch()` for single-submission MTP catchup.
+   - Reserved a `20`-slot VRAM floor (`~33.75 MiB`) for `blk.40` (`mtp_layer_index_`) inside `VkExpertCache` and fixed an async SDMA promotion race (`promote_prefill_misses_async` now publishes through `slot_promoting` + `pending_pubs_`, matching `record_layers_batch_and_promote`, and `forward_token` / `forward_verify` / `plan_prefill_access` call `publish_completed_transfers()`).
+
+3. **Part 3 — Confidence-Gated Speculation (`--spec-min-p`):**
+   - Added `--spec-min-p` (defaults to `0.5` when `spec >= 3`, `0.0` otherwise) + `restore_mtp_snapshot()` when a truncated verify batch (`keep < orig_drafts`) accepts all `keep` drafts.
+   - On `spec=3` warm coding (`draft_vocab_en.bin`), `--spec-min-p 0.5` raised acceptance from `55.6%` to **`75.9%`**, trimmed verified tokens from `96` to **`79`**, cut `verify` from `1,351.8 ms` to **`1,165.4 ms`**, and lifted decode from `39.37` to **`44.64 tok/s`**.
+
+4. **Part 4 — `qwen4_vk_server.exe` MTP Wiring & Lazy Allocation:**
+   - Enabled `--spec 3`, `--spec-min-p 0.5`, and auto-detected `draft_vocab_en.bin` by default in `src/server_main.cpp` (supporting greedy and stochastic residual-resampling verification, SSE streaming, `reasoning_budget_tokens` overrides, multi-request state reset, and `/metrics` `mtp_accept_rate`, `mtp_drafts`, `mtp_accepted`).
+   - Deferred `blk.40` weights, `d_verify_row_snap_` (`189.35 MiB`), `d_snap_`, `d_mtp_*`, `host_embd_`, and the `blk.40` cache floor when `--spec 0`, freeing VRAM for **`3,160` expert slots** (`79` slots/layer) and **`40.38 tok/s`** warm `--spec 0` coding decode.
+
+#### Milestone 5.2 Verification Summary (Post-Final-Edit Runs)
+
+| Check / Benchmark | Before (§7.7) | After (§7.8) | Notes / Telemetry |
+| --- | --- | --- | --- |
+| `--gemv-parity --no-cpu-compare` | `PASS` | **`PASS`** | All `M=1..4` GEMV shapes `max\|d\| <= 1.431e-06` |
+| `--verify-parity --no-cpu-compare` | `3/3 (n=4 <=0.0008)`, `7/7 (n=8 <=0.0210)` | **`3/3 (n=4 <=0.0008)`, `7/7 (n=8 <=0.0205)`** | `row=0 0.0000`, `row=1 0.0003`, `row=2 0.0008` |
+| `--mtp-check --force-gpu-moe` (`min_p=0.0`, 36 tok) | - | **`PASS`** | `short` + `coding` `spec=2,3` all `identical=YES` |
+| `--mtp-check` `short` (full vs `draft_vocab_en`, 64 tok) | `49.67 / 50.22 tok/s` | **`59.67 / 62.70`** (full) · **`64.55 / 70.23 tok/s`** (`en`) | `91.3% / 87.0%` accept, `tok/step=2.78 / 3.56`, `draft=106.4 / 115.4 ms` (`en`), `identical=YES` |
+| `--mtp-check` `coding` (auto-cache `67` slots/layer, 64 tok) | `30.54 / 27.90 tok/s` (`--cache-mib 3300`) | `38.98 / 36.29` (full) · `39.29 / 39.22 tok/s` (`en`) | Auto-cache flips near-tie tok #22 between runs (`forward_prefill` GPU FP16 vs CPU FP32 miss split); `--force-gpu-moe` + `draft_vocab_en` matches 58/64 before verify FP tie |
+| `--coding-bench --decode 64` (`--spec 0`, lazy MTP off) | `39.06 tok/s` (`73` slots, `86.62%` hit) | **`40.38 tok/s`** (`79` slots, `88.11%` hit) | Cold `36.82 tok/s`, `int8-g8` `max\|dlogit\|=9.0599e-06` (`PASS`), `DEVICE_LOCAL=5,590.62 MiB` |
+| Coding `--decode 64` (`--spec 2`, full vocab, `min_p=0.0`) | `35.59 tok/s` (`66.7%`, `verify=1,151.0`) | **`41.54 tok/s`** warm (`34.26` cold) | `68.5%` accept, `tok/step=2.37`, `draft=175.7 ms`, `verify=1,240.6 ms`, `replay=8.1 ms`, `81.3%` hit |
+| Coding `--decode 64` (`--spec 2`, `draft_vocab_en`, `min_p=0.0`) | - | **`45.32 tok/s`** warm (`36.48` cold) | `68.5%` accept, `tok/step=2.37`, **`draft=91.0 ms` (`1.42 ms/tok`)**, `verify=1,196.7 ms`, `DEVICE_LOCAL=5,437.38 MiB` |
+| Coding `--decode 64` (`--spec 3`, `draft_vocab_en`, `min_p=0.0`) | `33.19 tok/s` (`62.1%`, `verify=1,188.2`) | **`39.37 tok/s`** warm (`33.40` cold) | `55.6%` accept, `tok/step=2.67`, `draft=124.2 ms`, `verify=1,351.8 ms`, `verify_tok=96` |
+| Coding `--decode 64` (`--spec 3`, `draft_vocab_en`, `min_p=0.5`) | - | **`44.64 tok/s`** warm (`36.60` cold) | **`75.9%` accept**, `tok/step=2.56`, `draft=131.5 ms`, `verify=1,165.4 ms`, `verify_tok=79`, `DEVICE_LOCAL=5,437.38 MiB` |
+| `qwen4_vk_server.exe` (`/metrics`, `--spec 3 --spec-min-p 0.5`) | - | **`mtp_accept_rate = 0.8767`** (`64/73`) | 3 requests (greedy C++, SSE stream, `temp=0.6` + budget); `device_local_mib=5437.38` |
+| `--validation` (`--spec 3 --spec-min-p 0.5 --draft-vocab ... --max-new 16`) | `errors=0, warnings=0` | **`errors=0, warnings=0`** | `DEVICE_LOCAL=5,437.38 MiB` |
+
+---
+
+### 7.9 Windows 11 WDDM VRAM Debloat & Auto-Cache Uplift
+
+Reversible registry/shell cleanup (`scripts/wddm_debloat.ps1`, backed up to `scripts/wddm_backup.reg`, revertible via `scripts/wddm_restore.ps1`) + safe idle GPU process cleanup on native Windows 11 (`AMD Radeon RX 7600 8 GB / gfx1102`):
+
+- **Process Dedicated VRAM Reclaimed (`Get-Counter '\GPU Process Memory(*)\Dedicated Usage'`):** Total desktop Dedicated VRAM dropped from **`2,713.63 MiB`** (`msedge` `1,156.61 MiB`, `dwm` `713.84 MiB`, `chrome` `264.95 MiB`, `T3 Code (Beta)` `190.71 MiB`, `explorer` `108.46 MiB`, `msedgewebview2` `84.40 MiB`) down to **`1,120.03 MiB`** (`dwm` `623.92 MiB`, `T3 Code (Beta)` `182.96 MiB`, `msedgewebview2` `81.15 MiB`, `chrome-headless-shell` `44.50 MiB`, `explorer` `23.98 MiB`) — **`-1,593.60 MiB` (`-1.56 GiB`) reclaimed**. AMD Adrenalin processes (`AMDRSServ` `4.39 MiB` + `RadeonSoftware` `18.51 MiB` + `AMDRSSrcExt` `15.29 MiB` = `38.19 MiB`) were below the `80 MiB` threshold and left untouched.
+- **Physical WDDM Thrashing Cliff Discovery:** While live `VK_EXT_memory_budget` under load rose from **`5.47–5.48 GiB`** to **`6.75–6.81 GiB`**, pushing `DEVICE_LOCAL` to `6,022.38 MiB` (`80` slots/layer, `3,643 MiB` cache) crossed Windows WDDM's physical eviction threshold (~`5.8 GiB`), slowing dense uploads (`987 -> 1,760 ms`) and dropping warm `--spec 2` coding (`draft_vocab_en`) to `31.76 tok/s`. Tuning `VkExpertCache` auto-cache to `kDefaultTargetCache = 3350 MiB` (`73` slots/layer, `DEVICE_LOCAL = 5,708.38 MiB`) captured `+240` trunk slots cleanly below the cliff (`988–990 ms` upload, `errors=0 warnings=0` under `--validation`).
+
+| Metric | Pre-Debloat (`67` slots) | Post-Debloat (`67` slots, `3100 MiB` cap) | Post-Debloat (`73` slots, `3350 MiB` target) | Post-Debloat (`80` slots, WDDM cliff) |
+| --- | --- | --- | --- | --- |
+| Idle `qwen4_inspect --vk-probe` `DEVICE_LOCAL` budget / usage | `7.19 GiB` / `0 MiB` | `7.19 GiB` / `0 MiB` | — | — |
+| Total desktop GPU Dedicated usage | `2,713.63 MiB` | **`1,120.03 MiB`** | `~1,120 MiB` | `~1,120 MiB` |
+| Live `qwen4_vk_ref` `DEVICE_LOCAL` budget | `5.47–5.48 GiB` | **`6.75–6.78 GiB`** | **`6.80 GiB`** | `6.78–6.81 GiB` |
+| Auto `VkExpertCache` slots/layer (total slots) | `67` (`2,700`) | `67` (`2,700`) | **`73` (`2,940`)** | `80` (`3,220`) |
+| Peak `DEVICE_LOCAL` usage (`--spec 2`) | `5,437.38 MiB` | `5,437.38 MiB` | `5,708.38 MiB` | `6,022.38 MiB` (paging) |
+| Warm `--spec 2` full-vocab coding (`cache_hit` / `gpu_moe` / `tok/s`) | `81.3%` / `627.5 ms` / `41.54` | `81.3%` / `627.7 ms` / **`42.48`** | **`82.3%` / `563.9 ms` / `42.61`** (`35.61` cold) | `81.1%` / `810.7 ms` / `22.82` |
+| Warm `--spec 2` `draft_vocab_en` coding (`cache_hit` / `gpu_moe` / `tok/s`) | `81.3%` / `627.1 ms` / **`45.32`** | `81.3%` / `627.0 ms` / `45.11` | **`82.3%` / `602.4 ms`** / `43.75` (`37.06` cold; `62.5%` accept) | `81.1%` / `789.4 ms` / `31.76` |
+
+
+

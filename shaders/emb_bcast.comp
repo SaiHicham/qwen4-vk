@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Broadcast one embedding stream [B, N] staged in ReBAR into the initial HC-stream residual R [B, HC, N].
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32Vec4OutRef {
+    vec4 v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t src_ptr;
+    uint64_t dst_ptr;
+    uint     N;
+    uint     HC;
+    uint     B;
+    uint     _pad;
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    uint idx4 = gl_WorkGroupID.x * 128u + tid;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.B) return;
+    uint n4 = pc.N >> 2u;
+    if (idx4 >= n4) return;
+    vec4 v = F32Vec4Ref(pc.src_ptr + uint64_t(tok) * uint64_t(pc.N) * 4ul).v[idx4];
+    for (uint c = 0u; c < pc.HC; ++c) {
+        uint64_t off = (uint64_t(tok) * uint64_t(pc.HC) + uint64_t(c)) * uint64_t(pc.N) * 4ul;
+        F32Vec4OutRef(pc.dst_ptr + off).v[idx4] = v;
+    }
+}

@@ -1,0 +1,156 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I32Ref {
+    int v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32OutRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer U64Ref {
+    uint64_t v[];
+};
+struct HostExpertBda {
+    uint64_t gate;
+    uint64_t up;
+    uint64_t down;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer HostBdaRef {
+    HostExpertBda v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer RouterOutRef {
+    uint  top_ids[8];
+    float top_weights[8];
+    uint  hit_count;
+    uint  miss_count;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer LayerCacheMetaRef {
+    uint64_t base_addr;
+    uint64_t gate_stride;
+    uint64_t up_stride;
+    uint64_t slot_stride;
+};
+struct VerifyMoeEntry {
+    uint64_t gate_ptr;
+    uint64_t up_ptr;
+    uint64_t down_ptr;
+    float    weights[4];
+    uint     tok_mask;
+    uint     _pad;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer VerifyMoeTableRef {
+    VerifyMoeEntry entries[32];
+    uint count;
+    uint batch_m;
+    uint k_used;
+    uint _pad;
+    uint tok_idx[32];
+    float tok_w[32];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t router_out_ptr;    // [B] RouterOutRef (stride 72 B)
+    uint64_t cache_map_ptr;     // 0 or layer int[256]
+    uint64_t slot_bda_ptr;      // 0 or [n_layers * slots_per_layer] uint64_t
+    uint64_t host_bda_ptr;      // [256] HostExpertBda
+    uint64_t layer_meta_ptr;    // LayerCacheMeta for this layer
+    uint64_t verify_table_ptr;  // VerifyMoeTableRef
+    uint64_t chosen_out_ptr;    // 0 or uint32_t chosen trace [B][n_layers][8]
+    uint     B;                 // 2..4
+    uint     k_used;            // 8
+    uint     slot_base_idx;     // layer * slots_per_layer
+    uint     chosen_tok_stride; // n_layers * 8
+} pc;
+
+shared uint  s_eids[32];
+shared uint  s_masks[32];
+shared float s_weights[32][4];
+shared uint  s_cnt;
+shared uint  s_tok_idx[32];
+shared float s_tok_w[32];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+
+    if (lane == 0u) {
+        uint cnt = 0u;
+        for (uint b = 0u; b < pc.B; ++b) {
+            RouterOutRef r = RouterOutRef(pc.router_out_ptr + uint64_t(b) * 72ul);
+            for (uint k = 0u; k < pc.k_used; ++k) {
+                uint eid = r.top_ids[k];
+                float w  = r.top_weights[k];
+                if (pc.chosen_out_ptr != 0ul) {
+                    U32OutRef(pc.chosen_out_ptr).v[b * pc.chosen_tok_stride + k] = eid;
+                }
+                int found = -1;
+                for (uint u = 0u; u < cnt; ++u) {
+                    if (s_eids[u] == eid) {
+                        found = int(u);
+                        break;
+                    }
+                }
+                uint ent_i;
+                if (found < 0) {
+                    ent_i = cnt++;
+                    s_eids[ent_i] = eid;
+                    s_masks[ent_i] = (1u << b);
+                    s_weights[ent_i][0] = 0.0;
+                    s_weights[ent_i][1] = 0.0;
+                    s_weights[ent_i][2] = 0.0;
+                    s_weights[ent_i][3] = 0.0;
+                    s_weights[ent_i][b] = w;
+                } else {
+                    ent_i = uint(found);
+                    s_masks[ent_i] |= (1u << b);
+                    s_weights[ent_i][b] += w;
+                }
+                s_tok_idx[b * pc.k_used + k] = ent_i;
+                s_tok_w[b * pc.k_used + k] = w;
+            }
+        }
+        s_cnt = cnt;
+    }
+    barrier();
+
+    VerifyMoeTableRef vtbl = VerifyMoeTableRef(pc.verify_table_ptr);
+    if (lane < pc.B * pc.k_used) {
+        vtbl.tok_idx[lane] = s_tok_idx[lane];
+        vtbl.tok_w[lane]   = s_tok_w[lane];
+    }
+    uint cnt = s_cnt;
+    if (lane < cnt) {
+        uint eid = s_eids[lane];
+        int slot = (pc.cache_map_ptr != 0ul) ? I32Ref(pc.cache_map_ptr).v[eid] : -1;
+        if (slot >= 0) {
+            LayerCacheMetaRef meta = LayerCacheMetaRef(pc.layer_meta_ptr);
+            uint64_t s_base = (pc.slot_bda_ptr != 0ul)
+                ? U64Ref(pc.slot_bda_ptr).v[pc.slot_base_idx + uint(slot)]
+                : (meta.base_addr + uint64_t(uint(slot)) * meta.slot_stride);
+            vtbl.entries[lane].gate_ptr = s_base;
+            vtbl.entries[lane].up_ptr   = s_base + meta.gate_stride;
+            vtbl.entries[lane].down_ptr = s_base + meta.gate_stride + meta.up_stride;
+        } else {
+            HostExpertBda hb = HostBdaRef(pc.host_bda_ptr).v[eid];
+            vtbl.entries[lane].gate_ptr = hb.gate;
+            vtbl.entries[lane].up_ptr   = hb.up;
+            vtbl.entries[lane].down_ptr = hb.down;
+        }
+        vtbl.entries[lane].weights[0] = s_weights[lane][0];
+        vtbl.entries[lane].weights[1] = s_weights[lane][1];
+        vtbl.entries[lane].weights[2] = s_weights[lane][2];
+        vtbl.entries[lane].weights[3] = s_weights[lane][3];
+        vtbl.entries[lane].tok_mask   = s_masks[lane];
+        vtbl.entries[lane]._pad       = 0u;
+    }
+    if (lane == 0u) {
+        vtbl.count   = cnt;
+        vtbl.batch_m = pc.B;
+        vtbl.k_used  = pc.k_used;
+        vtbl._pad    = 0u;
+    }
+}

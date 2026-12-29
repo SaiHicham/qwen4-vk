@@ -1,0 +1,35 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32Vec2OutRef {
+    vec2 v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t embd_ptr;     // token_embd.weight [vocab, N] BF16 (via host or device BDA)
+    uint64_t out_ptr;      // [N] F32 destination
+    uint64_t tok_id_ptr;   // 0 -> use pc.fixed_tok_id; else U32Ref(tok_id_ptr).v[0]
+    uint N;                // must be even (2048)
+    uint fixed_tok_id;
+} pc;
+
+void main() {
+    uint n2 = pc.N >> 1u;
+    uint i = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    if (i >= n2) return;
+
+    uint tok_id = (pc.tok_id_ptr != 0ul) ? U32Ref(pc.tok_id_ptr).v[0] : pc.fixed_tok_id;
+    uint64_t row_ptr = pc.embd_ptr + uint64_t(tok_id) * uint64_t(pc.N) * 2ul;
+    uint w2 = U32Ref(row_ptr).v[i];
+    float f0 = uintBitsToFloat((w2 & 0xFFFFu) << 16u);
+    float f1 = uintBitsToFloat(w2 & 0xFFFF0000u);
+    F32Vec2OutRef(pc.out_ptr).v[i] = vec2(f0, f1);
+}

@@ -1,0 +1,118 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+struct DraftStepResult {
+    uint  token_id;
+    float prob;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer DraftOutRef {
+    DraftStepResult v[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t logits_ptr;
+    uint64_t row_ids_bda; // 0 -> real_id = idx; else U32Ref(row_ids_bda).v[idx]
+    uint64_t out_ptr;     // DraftOutRef[step_idx]
+    uint N;
+    uint step_idx;
+} pc;
+
+shared float s_val[8];
+shared uint  s_idx[8];
+shared float s_gmax;
+shared uint  s_best_idx;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint row = gl_WorkGroupID.y;
+    uint n_elem = pc.N & 0x7FFFFFFFu;
+    bool need_prob = (pc.N & 0x80000000u) == 0u;
+
+    F32Ref lg = F32Ref(pc.logits_ptr + uint64_t(row) * uint64_t(n_elem) * 4ul);
+
+    float lmax = -3.402823466e38;
+    uint  lidx = 0u;
+    for (uint i = tid; i < n_elem; i += 256u) {
+        float v = lg.v[i];
+        if (v > lmax) {
+            lmax = v;
+            lidx = i;
+        }
+    }
+
+    float sg_m = subgroupMax(lmax);
+    uvec4 tie_mask = subgroupBallot(lmax == sg_m);
+    uint  win_lane = findLSB(tie_mask.x);
+    uint  sg_best  = subgroupBroadcast(lidx, win_lane);
+    if (lane == 0u) {
+        s_val[sg_id] = sg_m;
+        s_idx[sg_id] = sg_best;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float gm = s_val[0];
+        uint  bi = s_idx[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            float v = s_val[s];
+            uint  idx = s_idx[s];
+            if (v > gm || (v == gm && idx < bi)) {
+                gm = v;
+                bi = idx;
+            }
+        }
+        s_gmax = gm;
+        s_best_idx = bi;
+    }
+    barrier();
+
+    if (!need_prob) {
+        if (tid == 0u) {
+            uint bi = s_best_idx;
+            uint real_id = (pc.row_ids_bda != 0ul) ? U32Ref(pc.row_ids_bda).v[bi] : bi;
+            DraftOutRef(pc.out_ptr).v[pc.step_idx + row].token_id = real_id;
+            DraftOutRef(pc.out_ptr).v[pc.step_idx + row].prob     = 0.0;
+        }
+        return;
+    }
+
+    float gmax = s_gmax;
+    float lsum = 0.0;
+    for (uint i = tid; i < n_elem; i += 256u) {
+        float d = lg.v[i] - gmax;
+        if (d > -16.0) {
+            lsum += exp(d);
+        }
+    }
+
+    float sg_sum = subgroupAdd(lsum);
+    if (lane == 0u) {
+        s_val[sg_id] = sg_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float total_sum = ((s_val[0] + s_val[1]) + (s_val[2] + s_val[3])) +
+                          ((s_val[4] + s_val[5]) + (s_val[6] + s_val[7]));
+        float prob = (total_sum > 0.0) ? (1.0 / total_sum) : 0.0;
+        uint bi = s_best_idx;
+        uint real_id = (pc.row_ids_bda != 0ul) ? U32Ref(pc.row_ids_bda).v[bi] : bi;
+        DraftOutRef(pc.out_ptr).v[pc.step_idx + row].token_id = real_id;
+        DraftOutRef(pc.out_ptr).v[pc.step_idx + row].prob     = prob;
+    }
+}

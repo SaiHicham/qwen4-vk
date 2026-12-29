@@ -9,6 +9,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q6KBlockRef {
     uint16_t ql16[64];
@@ -18,6 +19,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q6K
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec2Ref {
     vec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
     float v[];
@@ -33,6 +37,7 @@ layout(push_constant) uniform PushConstants {
     uint batch_m;
     uint in_stride;
     uint out_stride;
+    uint64_t row_ids_bda; // 0 -> rows 0..N-1; else uint[N] indirect vocab row indices
 } pc;
 
 float row_dot(vec2 q1, vec2 q2, vec2 q3, vec2 q4, float s0, float s2, float s4, float s6,
@@ -49,14 +54,15 @@ void main() {
     if (row >= pc.N) return;
 
     uint n_blocks = pc.K >> 8u;
-    uint64_t row_ptr = pc.a_ptr + uint64_t(row) * uint64_t(n_blocks) * 210ul;
+    uint src_row = (SPEC_MULTI_ROW == 0u && pc.row_ids_bda != 0ul) ? U32Ref(pc.row_ids_bda).v[row] : row;
+    uint64_t row_ptr = pc.a_ptr + uint64_t(src_row) * uint64_t(n_blocks) * 210ul;
 
     uint h = lane >> 4u;        // 0..1 (128-element half)
     uint t = lane & 15u;        // 0..15 pair index -> l = 2*t, 2*t+1
     uint is = t >> 3u;          // 0..1 (l/16)
     uint sc_base = 8u * h + is;
 
-    if (pc.batch_m <= 1u) {
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
         F32Vec2Ref x2 = F32Vec2Ref(pc.x_ptr);
         float acc = 0.0;
         for (uint b = 0u; b < n_blocks; ++b) {
@@ -94,44 +100,243 @@ void main() {
         return;
     }
 
-    const uint64_t xs = uint64_t(pc.in_stride) * 4ul;
-    F32Vec2Ref x0 = F32Vec2Ref(pc.x_ptr);
-    F32Vec2Ref x1 = F32Vec2Ref(pc.x_ptr + xs);
-    F32Vec2Ref x2v = F32Vec2Ref(pc.x_ptr + 2ul * xs);
-    F32Vec2Ref x3 = F32Vec2Ref(pc.x_ptr + 3ul * xs);
+    const uint xs2 = pc.in_stride >> 1u;
+    F32Vec2Ref x2 = F32Vec2Ref(pc.x_ptr);
+
+    if (SPEC_MULTI_ROW == 2u) {
+        vec2 acc = vec2(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
+            uint ql_a = uint(blk.ql16[h * 32u + t]);
+            uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
+            uint qh_p = uint(blk.qh16[h * 16u + t]);
+            const float dd = float(blk.d);
+            uint x_base2 = (b << 7u) + (h << 6u) + t;
+
+            vec2 partial;
+            {
+                vec2 q1 = vec2(
+                    float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+                    float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+                float s0 = float(blk.scales[sc_base + 0u]);
+                partial.x = s0 * dot(q1, x2.v[x_base2 + 0u]);
+                partial.y = s0 * dot(q1, x2.v[xs2 + x_base2 + 0u]);
+            }
+            {
+                vec2 q2 = vec2(
+                    float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+                    float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+                float s2 = float(blk.scales[sc_base + 2u]);
+                partial.x += s2 * dot(q2, x2.v[x_base2 + 16u]);
+                partial.y += s2 * dot(q2, x2.v[xs2 + x_base2 + 16u]);
+            }
+            {
+                vec2 q3 = vec2(
+                    float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+                    float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+                float s4 = float(blk.scales[sc_base + 4u]);
+                partial.x += s4 * dot(q3, x2.v[x_base2 + 32u]);
+                partial.y += s4 * dot(q3, x2.v[xs2 + x_base2 + 32u]);
+            }
+            {
+                vec2 q4 = vec2(
+                    float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+                    float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+                float s6 = float(blk.scales[sc_base + 6u]);
+                partial.x += s6 * dot(q4, x2.v[x_base2 + 48u]);
+                partial.y += s6 * dot(q4, x2.v[xs2 + x_base2 + 48u]);
+            }
+            acc += dd * partial;
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 3u) {
+        vec3 acc = vec3(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
+            uint ql_a = uint(blk.ql16[h * 32u + t]);
+            uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
+            uint qh_p = uint(blk.qh16[h * 16u + t]);
+            const float dd = float(blk.d);
+            uint x_base2 = (b << 7u) + (h << 6u) + t;
+
+            vec3 partial;
+            {
+                vec2 q1 = vec2(
+                    float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+                    float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+                float s0 = float(blk.scales[sc_base + 0u]);
+                partial.x = s0 * dot(q1, x2.v[x_base2 + 0u]);
+                partial.y = s0 * dot(q1, x2.v[xs2 + x_base2 + 0u]);
+                partial.z = s0 * dot(q1, x2.v[2u * xs2 + x_base2 + 0u]);
+            }
+            {
+                vec2 q2 = vec2(
+                    float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+                    float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+                float s2 = float(blk.scales[sc_base + 2u]);
+                partial.x += s2 * dot(q2, x2.v[x_base2 + 16u]);
+                partial.y += s2 * dot(q2, x2.v[xs2 + x_base2 + 16u]);
+                partial.z += s2 * dot(q2, x2.v[2u * xs2 + x_base2 + 16u]);
+            }
+            {
+                vec2 q3 = vec2(
+                    float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+                    float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+                float s4 = float(blk.scales[sc_base + 4u]);
+                partial.x += s4 * dot(q3, x2.v[x_base2 + 32u]);
+                partial.y += s4 * dot(q3, x2.v[xs2 + x_base2 + 32u]);
+                partial.z += s4 * dot(q3, x2.v[2u * xs2 + x_base2 + 32u]);
+            }
+            {
+                vec2 q4 = vec2(
+                    float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+                    float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+                float s6 = float(blk.scales[sc_base + 6u]);
+                partial.x += s6 * dot(q4, x2.v[x_base2 + 48u]);
+                partial.y += s6 * dot(q4, x2.v[xs2 + x_base2 + 48u]);
+                partial.z += s6 * dot(q4, x2.v[2u * xs2 + x_base2 + 48u]);
+            }
+            acc += dd * partial;
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+            OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+        }
+        return;
+    }
+
+    if (SPEC_MULTI_ROW == 4u) {
+        vec4 acc = vec4(0.0);
+        for (uint b = 0u; b < n_blocks; ++b) {
+            Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
+            uint ql_a = uint(blk.ql16[h * 32u + t]);
+            uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
+            uint qh_p = uint(blk.qh16[h * 16u + t]);
+            const float dd = float(blk.d);
+            uint x_base2 = (b << 7u) + (h << 6u) + t;
+
+            vec4 partial;
+            {
+                vec2 q1 = vec2(
+                    float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+                    float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+                float s0 = float(blk.scales[sc_base + 0u]);
+                partial.x = s0 * dot(q1, x2.v[x_base2 + 0u]);
+                partial.y = s0 * dot(q1, x2.v[xs2 + x_base2 + 0u]);
+                partial.z = s0 * dot(q1, x2.v[2u * xs2 + x_base2 + 0u]);
+                partial.w = s0 * dot(q1, x2.v[3u * xs2 + x_base2 + 0u]);
+            }
+            {
+                vec2 q2 = vec2(
+                    float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+                    float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+                float s2 = float(blk.scales[sc_base + 2u]);
+                partial.x += s2 * dot(q2, x2.v[x_base2 + 16u]);
+                partial.y += s2 * dot(q2, x2.v[xs2 + x_base2 + 16u]);
+                partial.z += s2 * dot(q2, x2.v[2u * xs2 + x_base2 + 16u]);
+                partial.w += s2 * dot(q2, x2.v[3u * xs2 + x_base2 + 16u]);
+            }
+            {
+                vec2 q3 = vec2(
+                    float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+                    float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+                float s4 = float(blk.scales[sc_base + 4u]);
+                partial.x += s4 * dot(q3, x2.v[x_base2 + 32u]);
+                partial.y += s4 * dot(q3, x2.v[xs2 + x_base2 + 32u]);
+                partial.z += s4 * dot(q3, x2.v[2u * xs2 + x_base2 + 32u]);
+                partial.w += s4 * dot(q3, x2.v[3u * xs2 + x_base2 + 32u]);
+            }
+            {
+                vec2 q4 = vec2(
+                    float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+                    float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+                float s6 = float(blk.scales[sc_base + 6u]);
+                partial.x += s6 * dot(q4, x2.v[x_base2 + 48u]);
+                partial.y += s6 * dot(q4, x2.v[xs2 + x_base2 + 48u]);
+                partial.z += s6 * dot(q4, x2.v[2u * xs2 + x_base2 + 48u]);
+                partial.w += s6 * dot(q4, x2.v[3u * xs2 + x_base2 + 48u]);
+            }
+            acc += dd * partial;
+        }
+        acc.x = subgroupAdd(acc.x);
+        acc.y = subgroupAdd(acc.y);
+        acc.z = subgroupAdd(acc.z);
+        acc.w = subgroupAdd(acc.w);
+        if (lane == 0u) {
+            const uint64_t ys = uint64_t(pc.out_stride) * 4ul;
+            OutRef(pc.y_ptr).v[row] = acc.x;
+            OutRef(pc.y_ptr + ys).v[row] = acc.y;
+            OutRef(pc.y_ptr + 2ul * ys).v[row] = acc.z;
+            OutRef(pc.y_ptr + 3ul * ys).v[row] = acc.w;
+        }
+        return;
+    }
 
     vec4 acc = vec4(0.0);
     for (uint b = 0u; b < n_blocks; ++b) {
         Q6KBlockRef blk = Q6KBlockRef(row_ptr + uint64_t(b) * 210ul);
-
         uint ql_a = uint(blk.ql16[h * 32u + t]);
         uint ql_b = uint(blk.ql16[h * 32u + 16u + t]);
         uint qh_p = uint(blk.qh16[h * 16u + t]);
-
-        vec2 q1 = vec2(
-            float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
-            float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
-        vec2 q2 = vec2(
-            float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
-            float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
-        vec2 q3 = vec2(
-            float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
-            float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
-        vec2 q4 = vec2(
-            float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
-            float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
-
-        float s0 = float(blk.scales[sc_base + 0u]);
-        float s2 = float(blk.scales[sc_base + 2u]);
-        float s4 = float(blk.scales[sc_base + 4u]);
-        float s6 = float(blk.scales[sc_base + 6u]);
         const float dd = float(blk.d);
-
         uint x_base2 = (b << 7u) + (h << 6u) + t;
-        acc.x += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x0, x_base2);
-        if (pc.batch_m > 1u) acc.y += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x1, x_base2);
-        if (pc.batch_m > 2u) acc.z += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x2v, x_base2);
-        if (pc.batch_m > 3u) acc.w += dd * row_dot(q1, q2, q3, q4, s0, s2, s4, s6, x3, x_base2);
+
+        vec4 partial = vec4(0.0);
+        {
+            vec2 q1 = vec2(
+                float(int((ql_a & 0xFu) | (((qh_p >> 0u) & 3u) << 4u)) - 32),
+                float(int(((ql_a >> 8u) & 0xFu) | (((qh_p >> 8u) & 3u) << 4u)) - 32));
+            float s0 = float(blk.scales[sc_base + 0u]);
+            partial.x = s0 * dot(q1, x2.v[x_base2 + 0u]);
+            if (pc.batch_m > 1u) partial.y = s0 * dot(q1, x2.v[xs2 + x_base2 + 0u]);
+            if (pc.batch_m > 2u) partial.z = s0 * dot(q1, x2.v[2u * xs2 + x_base2 + 0u]);
+            if (pc.batch_m > 3u) partial.w = s0 * dot(q1, x2.v[3u * xs2 + x_base2 + 0u]);
+        }
+        {
+            vec2 q2 = vec2(
+                float(int((ql_b & 0xFu) | (((qh_p >> 2u) & 3u) << 4u)) - 32),
+                float(int(((ql_b >> 8u) & 0xFu) | (((qh_p >> 10u) & 3u) << 4u)) - 32));
+            float s2 = float(blk.scales[sc_base + 2u]);
+            partial.x += s2 * dot(q2, x2.v[x_base2 + 16u]);
+            if (pc.batch_m > 1u) partial.y += s2 * dot(q2, x2.v[xs2 + x_base2 + 16u]);
+            if (pc.batch_m > 2u) partial.z += s2 * dot(q2, x2.v[2u * xs2 + x_base2 + 16u]);
+            if (pc.batch_m > 3u) partial.w += s2 * dot(q2, x2.v[3u * xs2 + x_base2 + 16u]);
+        }
+        {
+            vec2 q3 = vec2(
+                float(int(((ql_a >> 4u) & 0xFu) | (((qh_p >> 4u) & 3u) << 4u)) - 32),
+                float(int(((ql_a >> 12u) & 0xFu) | (((qh_p >> 12u) & 3u) << 4u)) - 32));
+            float s4 = float(blk.scales[sc_base + 4u]);
+            partial.x += s4 * dot(q3, x2.v[x_base2 + 32u]);
+            if (pc.batch_m > 1u) partial.y += s4 * dot(q3, x2.v[xs2 + x_base2 + 32u]);
+            if (pc.batch_m > 2u) partial.z += s4 * dot(q3, x2.v[2u * xs2 + x_base2 + 32u]);
+            if (pc.batch_m > 3u) partial.w += s4 * dot(q3, x2.v[3u * xs2 + x_base2 + 32u]);
+        }
+        {
+            vec2 q4 = vec2(
+                float(int(((ql_b >> 4u) & 0xFu) | (((qh_p >> 6u) & 3u) << 4u)) - 32),
+                float(int(((ql_b >> 12u) & 0xFu) | (((qh_p >> 14u) & 3u) << 4u)) - 32));
+            float s6 = float(blk.scales[sc_base + 6u]);
+            partial.x += s6 * dot(q4, x2.v[x_base2 + 48u]);
+            if (pc.batch_m > 1u) partial.y += s6 * dot(q4, x2.v[xs2 + x_base2 + 48u]);
+            if (pc.batch_m > 2u) partial.z += s6 * dot(q4, x2.v[2u * xs2 + x_base2 + 48u]);
+            if (pc.batch_m > 3u) partial.w += s6 * dot(q4, x2.v[3u * xs2 + x_base2 + 48u]);
+        }
+        acc += dd * partial;
     }
 
     acc = subgroupAdd(acc);

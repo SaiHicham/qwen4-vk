@@ -61,12 +61,18 @@ public:
 
 private:
     static constexpr uint32_t kMaxActiveExperts = 8;
-    static constexpr uint32_t kMaxBatchToks = 256;
-    static constexpr uint32_t kMaxBatchPairs = 2048;
+    static constexpr uint32_t kMaxBatchToks = 2048;
+    static constexpr uint32_t kMaxBatchPairs = 16384;
     static constexpr uint32_t kMaxFfn = 2048;
     static constexpr uint32_t kMaxEmbd = 4096;
     static constexpr uint32_t kGateChunkRows = 16;
     static constexpr uint32_t kDownChunkRows = 32;
+
+    struct BatchExpertGroup {
+        uint32_t expert_id = 0;
+        uint32_t pair_start = 0;
+        uint32_t pair_count = 0; // 1..4
+    };
 
     struct JobDesc {
         uint32_t phase = 0; // 1 = gate+up+SiLU, 2 = down+scale+sum, 3 = batch gate+up+SiLU, 4 = batch down+sum
@@ -82,6 +88,7 @@ private:
         const uint32_t* pair_tok_ids = nullptr;
         const float* pair_weights = nullptr;
         uint32_t n_pairs = 0;
+        uint32_t n_groups = 0;
         uint32_t batch_active_tok_count = 0;
         uint32_t n_ff = 0;
         uint32_t n_embd = 0;
@@ -99,6 +106,7 @@ private:
 
     std::vector<float> inter_;
     std::vector<float> batch_inter_;
+    std::vector<BatchExpertGroup> batch_groups_;
     std::vector<uint32_t> batch_active_toks_;
     std::vector<uint32_t> batch_tok_counts_;
     std::vector<uint32_t> batch_tok_pairs_;

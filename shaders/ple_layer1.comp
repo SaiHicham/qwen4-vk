@@ -28,6 +28,8 @@ layout(push_constant) uniform PushConstants {
     uint HC;
     uint mode; // 0 = signed-sqrt sigmoid gate + broadcast value; 1 = dilated causal conv(dil=3) + SiLU + add R + shift hist
     uint _pad; // optional n_tok for mode 1 batch (0 or 1 = single token)
+    uint64_t hist_snap_ptr;
+    uint64_t hist_snap_stride;
 } pc;
 
 shared float s_sg[4];
@@ -115,6 +117,13 @@ void main() {
             h6 = h7;
             h7 = h8;
             h8 = cur;
+
+            if (pc.hist_snap_ptr != 0ul && t + 1u < n_tok) {
+                F32RWRef hs = F32RWRef(pc.hist_snap_ptr + uint64_t(t) * pc.hist_snap_stride + uint64_t(ch) * 36ul);
+                hs.v[0] = h0; hs.v[1] = h1; hs.v[2] = h2;
+                hs.v[3] = h3; hs.v[4] = h4; hs.v[5] = h5;
+                hs.v[6] = h6; hs.v[7] = h7; hs.v[8] = h8;
+            }
         }
 
         hist.v[0] = h0;

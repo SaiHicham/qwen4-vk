@@ -11,6 +11,7 @@
 #extension GL_EXT_integer_dot_product : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MULTI_ROW = 0u;
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8BlockRef {
     float16_t d;
@@ -62,7 +63,7 @@ void main() {
     uint blk_lane = lane >> 3u; // 0..3 blocks in parallel across 32 lanes
     uint grp = lane & 7u;       // 0..7 uint32 groups per 32-element block
 
-    if (pc.batch_m <= 1u) {
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
         F32Vec4Ref x4 = F32Vec4Ref(pc.x_ptr);
         float acc = 0.0;
         if (pc.flags == 0u) {
