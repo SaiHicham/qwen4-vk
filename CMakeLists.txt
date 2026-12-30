@@ -104,6 +104,12 @@ set(QWEN4_SHADER_NAMES
     qsa_decode.comp
     qsa_index.comp
     kv_promote.comp
+    kv_int4_asym_encode.comp
+    qsa_decode_int4_aux.comp
+    qsa_decode_int4_c64.comp
+    qsa_prefill_int4_c64.comp
+    qsa_prefill_fa_int4_c64.comp
+    kv_promote_int4_c64.comp
     f32_to_f16.comp
     dequant_dense_f16.comp
     dequant_iq_f16.comp

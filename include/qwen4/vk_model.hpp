@@ -21,6 +21,21 @@ enum class MoeExecMode {
     CpuAvx2Only,
 };
 
+enum class KvCacheMode {
+    Int8G8,
+    Int4C64,
+    Int4Kc64Vc32,
+};
+
+inline const char* kv_cache_mode_name(KvCacheMode m) {
+    switch (m) {
+        case KvCacheMode::Int8G8:       return "int8";
+        case KvCacheMode::Int4C64:      return "int4_c64";
+        case KvCacheMode::Int4Kc64Vc32: return "int4_kc64_vc32";
+    }
+    return "int8";
+}
+
 struct VkForwardTimings {
     double host_embed_ple_ms = 0.0;
     double gpu_dense_ms = 0.0;
@@ -78,12 +93,31 @@ struct alignas(8) KvHotDesc {
 };
 static_assert(sizeof(KvHotDesc) == 64, "KvHotDesc size must match GLSL KvHotDescRef");
 
+struct alignas(8) KvInt4HotDesc {
+    uint64_t hot_k_q = 0;
+    uint64_t hot_v_q = 0;
+    uint64_t hot_k_s = 0;
+    uint64_t hot_v_s = 0;
+    uint64_t block_slot_ptr = 0;
+    uint64_t slot_block_ptr = 0;
+    uint64_t slot_last_gen_ptr = 0;
+    uint64_t meta_ptr = 0;
+    uint64_t chunk_slot_ptr = 0;
+    uint64_t cslot_chunk_ptr = 0;
+    uint64_t cslot_last_gen_ptr = 0;
+    uint64_t cmeta_ptr = 0;
+};
+static_assert(sizeof(KvInt4HotDesc) == 96, "KvInt4HotDesc size must match GLSL KvInt4HotDescRef");
+
 class VkQwen4Model {
 public:
     static constexpr uint32_t kKvPageTokens = 4096u;
     static constexpr uint32_t kKvMaxPages = 32u;
     static constexpr uint32_t kKvQ8Group = 8u;
     static constexpr uint32_t kKvHotBlocks = 2048u;
+    static constexpr uint32_t kKvHotChunks = 1024u;
+    static constexpr uint32_t kInt4ChunkTokens = 64u;
+    static constexpr uint32_t kInt4TailCap = 128u;
     static constexpr uint32_t kMaxSparseBlocks = 512u;
     static constexpr uint32_t kPrefillChunk = 2048u;
     static constexpr uint32_t kMaxPrefillMicroBatches = 48u;
@@ -94,7 +128,8 @@ public:
         const std::string& shader_dir,
         uint32_t max_seq_len = 32768,
         uint64_t requested_cache_mib = 0,
-        bool enable_mtp = true);
+        bool enable_mtp = true,
+        KvCacheMode kv_mode = KvCacheMode::Int8G8);
 
     ~VkQwen4Model();
     VkQwen4Model(const VkQwen4Model&) = delete;
@@ -137,7 +172,8 @@ public:
         std::vector<float>* logits_out,
         VkPrefillTimings* timings_out = nullptr,
         bool trace = false,
-        std::vector<std::vector<float>>* row_logits = nullptr);
+        std::vector<std::vector<float>>* row_logits = nullptr,
+        bool tentative_rows = false);
 
     // Speculative verify helper: same as forward_prefill, but with row_logits != nullptr
     // every row's LM-head logits are returned (requires token_ids.size() <= kSpecMaxRows).
@@ -215,16 +251,26 @@ public:
     // QSA KV pages are append-only by position and never need copying in a single-session cache).
     struct HostCheckpoint {
         std::vector<uint8_t> data;
+        std::vector<uint8_t> int4_tail_data;
         uint32_t pos = 0;
         uint32_t mtp_pos = 0;
+        uint32_t committed_q_len = 0;
+        uint32_t mtp_committed_q_len = 0;
         int32_t prev_tokens[2] = {-1, -1};
         bool valid() const { return !data.empty(); }
     };
-    uint64_t host_checkpoint_bytes() const { return snap_total_bytes_; }
+    uint64_t host_checkpoint_bytes() const { return snap_total_bytes_ + int4_tail_total_bytes_; }
     uint64_t kv_page_bytes() const { return kv_page_bytes_; }
     uint32_t max_kv_pages() const { return max_kv_pages_; }
+    uint32_t allocated_kv_pages() const { return allocated_kv_pages_; }
     uint64_t kv_reserve_bytes() const { return kv_reserve_bytes_; }
+    uint64_t kv_host_bytes() const;
+    uint64_t kv_vram_fixed_bytes() const { return kv_vram_fixed_bytes_; }
     bool kv_offload_enabled() const { return kv_offload_; }
+    KvCacheMode kv_cache_mode() const { return kv_mode_; }
+    uint32_t committed_q_len() const { return committed_q_len_; }
+    uint32_t mtp_committed_q_len() const { return mtp_committed_q_len_; }
+    void int4_decode_pipeline_stats(PipelineExecStats& dense, PipelineExecStats& sparse) const;
     // Releases read-only GGUF shard mappings whose tensors are fully resident in VRAM or private
     // host slabs (host_slabs_ + host_embd_ptr_). Never releases ple_table_'s shard.
     // Call only when no external consumer (e.g. CPU reference model) still reads `archive`.
@@ -240,6 +286,13 @@ public:
 
     // Synthetic 8192-token sparse QSA parity & multi-step execution self-test (Gate 4b)
     bool verify_synthetic_8k_qsa(bool trace = false);
+
+    // Gate 2 int4_asym KV self-test: pipeline stats (VGPR/scratch), single-layer parity at S=4096 & 32768
+    // vs exact FP64 oracle and int8-g8 comparison, plus chunk-boundary (63->64->65, 127->128->129) checks.
+    bool verify_int4_kv_single_layer(bool trace = false);
+    void flush_committed_int4_chunks_sync(bool flush_trunk = true, bool flush_mtp = true);
+    void reset_qsa_timing_accum();
+    double last_qsa_attn_us_per_layer() const;
 
 private:
     struct VkLayerWeights {
@@ -307,6 +360,13 @@ private:
         GpuTensor kv_slot_last_gen;  // [2048] uint32_t (DeviceLocal)
         GpuTensor rb_kv_hot_meta;    // [4] uint32_t (ReBAR: cursor, gen, hits, misses)
         GpuTensor rb_kv_hot_desc;    // [1] KvHotDesc (ReBAR)
+        GpuTensor k_tail;            // [128][2][256] F16 (DeviceLocal, int4 modes)
+        GpuTensor v_tail;            // [128][2][256] F16 (DeviceLocal, int4 modes)
+        GpuTensor kv_chunk_slot;     // [max_chunks] uint16_t (DeviceLocal, int4+offload)
+        GpuTensor kv_cslot_chunk;    // [hot_chunks] uint32_t (DeviceLocal, int4+offload)
+        GpuTensor kv_cslot_last_gen; // [hot_chunks] uint32_t (DeviceLocal, int4+offload)
+        GpuTensor rb_kv_hot_cmeta;   // [4] uint32_t (ReBAR, int4+offload)
+        GpuTensor rb_kv_int4_hot_desc; // [1] KvInt4HotDesc (ReBAR, int4+offload)
         uint64_t  snap_S_off = 0;
         uint64_t  snap_conv_off = 0;
         uint64_t  snap_idx_tail_off = 0;
@@ -399,6 +459,13 @@ private:
         ComputePipeline qsa_decode;
         ComputePipeline qsa_index;
         ComputePipeline kv_promote;
+        ComputePipeline kv_int4_asym_encode;
+        ComputePipeline qsa_decode_int4_aux;
+        ComputePipeline qsa_decode_int4_dense;
+        ComputePipeline qsa_decode_int4_sparse;
+        ComputePipeline qsa_prefill_int4;
+        ComputePipeline qsa_prefill_fa_int4;
+        ComputePipeline kv_promote_int4;
 
         ComputePipeline f32_to_f16;
         ComputePipeline dequant_dense_f16;
@@ -458,7 +525,8 @@ private:
         const std::string& shader_dir,
         uint32_t max_seq_len,
         uint64_t requested_cache_mib,
-        bool enable_mtp);
+        bool enable_mtp,
+        KvCacheMode kv_mode);
 
     const ComputePipeline& gemv_pipeline_for(GgmlType type) const;
     const ComputePipeline& gemv_pipeline_multi_for(GgmlType type, uint32_t batch_m = 4u) const;
@@ -492,7 +560,14 @@ private:
                        bool emit_barrier = true, bool out_f16 = false) const;
     const ComputePipeline* coop_gemm_dense_for(GgmlType t, bool use_bm64) const;
     const ComputePipeline* coop_gemm_iq_for(GgmlType t, bool use_bm64) const;
-    void record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw, const VkLayerState& st, int64_t pos);
+    void record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw, const VkLayerState& st,
+                          int64_t pos, bool is_mtp = false, bool allow_int4_flush = false);
+    void cmd_invalidate_int4_hot(VkCommandBuffer cmd, const VkLayerState& st, uint32_t min_block) const;
+    void cmd_encode_int4_chunks(VkCommandBuffer cmd, const VkLayerState& st,
+                                uint32_t chunk_start, uint32_t n_chunks,
+                                uint32_t pos_batch = 0u, uint32_t batch_len = 0u,
+                                VkDeviceAddress k_batch = 0ull, VkDeviceAddress v_batch = 0ull) const;
+    void assert_int4_tail_bound(uint32_t pos0, uint32_t committed, uint32_t B, const char* where) const;
     void prepare_mtp_scratch();
     uint64_t rebuild_snap_regions();
     void cmd_hc_read_batch(VkCommandBuffer cmd, uint32_t B, VkDeviceAddress r_addr,
@@ -584,15 +659,27 @@ private:
     uint32_t allocated_kv_pages_ = 0;
     uint32_t max_kv_pages_ = 0;
     bool kv_offload_ = false;
+    KvCacheMode kv_mode_ = KvCacheMode::Int8G8;
     uint32_t kv_hot_blocks_ = kKvHotBlocks;
+    uint32_t kv_hot_chunks_ = kKvHotChunks;
     uint32_t kv_promote_wgs_ = 128u;
     uint32_t qsa_dec_splits_ = 16u;
     uint32_t kv_hot_max_blocks_ = 0;
+    uint32_t kv_hot_max_chunks_ = 0;
+    uint32_t committed_q_len_ = 0;
+    uint32_t mtp_committed_q_len_ = 0;
+    uint32_t snap_committed_q_len_ = 0;
+    uint32_t snap_mtp_committed_q_len_ = 0;
+    uint64_t kv_vram_fixed_bytes_ = 0;
+    uint64_t int4_tail_total_bytes_ = 0;
     GpuTensor d_kv_miss_list_;
+    GpuTensor d_kv_cmiss_list_;
     GpuTensor d_qsa_split_scratch_;
     std::vector<GpuTensor> kv_page_slabs_;
     std::vector<GpuTensor> kv_host_page_slabs_;
     GpuTensor rb_pf_stage_pt_; // [1] KvPageTable pointing at pf_xn_ 160 MiB staging region
+    mutable double qsa_attn_ms_accum_ = 0.0;
+    mutable uint64_t qsa_attn_layer_calls_ = 0;
 
     // MoE + shared expert scratch
     GpuTensor d_router_logits_;

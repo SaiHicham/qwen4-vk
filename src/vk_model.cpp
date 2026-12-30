@@ -310,6 +310,102 @@ struct KvPromotePC {
 };
 static_assert(sizeof(KvPromotePC) == 56);
 
+struct KvInt4EncodePC {
+    uint64_t k_tail_ptr = 0;
+    uint64_t v_tail_ptr = 0;
+    uint64_t k_batch_ptr = 0;
+    uint64_t v_batch_ptr = 0;
+    uint64_t page_table_ptr = 0;
+    uint32_t chunk_start = 0;
+    uint32_t n_chunks = 0;
+    uint32_t pos_batch = 0;
+    uint32_t batch_len = 0;
+    uint32_t v_chunk_size = 64u;
+    uint32_t _pad = 0u;
+};
+static_assert(sizeof(KvInt4EncodePC) == 64);
+
+struct QsaDecodeInt4AuxPC {
+    uint64_t q_full_ptr = 0;
+    uint64_t k_cur_ptr = 0;
+    uint64_t v_cur_ptr = 0;
+    uint64_t q_norm_ptr = 0;
+    uint64_t k_norm_ptr = 0;
+    uint64_t q_cur_ptr = 0;
+    uint64_t k_tail_ptr = 0;
+    uint64_t v_tail_ptr = 0;
+    uint64_t rope_inv_freq_ptr = 0;
+    uint64_t attn_out_ptr = 0;
+    uint64_t split_scratch_ptr = 0;
+    uint32_t pos = 0;
+    uint32_t mode = 0;
+    uint32_t n_splits = 1u;
+    float    eps = 1e-6f;
+};
+static_assert(sizeof(QsaDecodeInt4AuxPC) == 104);
+
+struct QsaDecodeInt4PC {
+    uint64_t q_full_ptr = 0;
+    uint64_t q_cur_ptr = 0;
+    uint64_t page_table_ptr = 0;
+    uint64_t k_tail_ptr = 0;
+    uint64_t v_tail_ptr = 0;
+    uint64_t sel_blocks_ptr = 0;
+    uint64_t attn_out_ptr = 0;
+    uint64_t hot_ptr = 0;
+    uint64_t split_scratch_ptr = 0;
+    uint32_t pos = 0;
+    uint32_t committed_q_len = 0;
+    uint32_t hot_max_blocks = 0;
+    uint32_t hot_max_chunks = 0;
+    uint32_t n_splits = 1u;
+    uint32_t _pad = 0u;
+};
+static_assert(sizeof(QsaDecodeInt4PC) == 96);
+
+struct QsaPrefillInt4PC {
+    uint64_t q_full_ptr = 0;
+    uint64_t k_cur_ptr = 0;
+    uint64_t v_cur_ptr = 0;
+    uint64_t q_norm_ptr = 0;
+    uint64_t k_norm_ptr = 0;
+    uint64_t q_cur_ptr = 0;
+    uint64_t page_table_ptr = 0;
+    uint64_t k_tail_ptr = 0;
+    uint64_t v_tail_ptr = 0;
+    uint64_t rope_inv_freq_ptr = 0;
+    uint64_t sel_blocks_ptr = 0;
+    uint64_t attn_out_ptr = 0;
+    uint32_t pos = 0;
+    uint32_t n_tok = 0;
+    uint32_t committed_q_len = 0;
+    uint32_t mode = 0;
+    uint32_t use_sparse = 0;
+    uint32_t v_chunk_size = 64u;
+    uint32_t write_tail_start = 0xFFFFFFFFu;
+    float    eps = 1e-6f;
+};
+static_assert(sizeof(QsaPrefillInt4PC) == 128);
+
+struct KvPromoteInt4PC {
+    uint64_t page_table_ptr = 0;
+    uint64_t hot_desc_ptr = 0;
+    uint64_t sel_blocks_ptr = 0;
+    uint64_t b_miss_list_ptr = 0;
+    uint64_t c_miss_list_ptr = 0;
+    uint32_t n_sel = 0;
+    uint32_t committed_blocks = 0;
+    uint32_t max_blocks = 0;
+    uint32_t max_chunks = 0;
+    uint32_t min_block = 0;
+    uint32_t mode = 0;
+    uint32_t hot_blocks = 0;
+    uint32_t hot_chunks = 0;
+    uint32_t v_chunk_size = 64u;
+    uint32_t _pad = 0u;
+};
+static_assert(sizeof(KvPromoteInt4PC) == 80);
+
 struct QsaIndexPC {
     uint64_t q_raw_ptr = 0;
     uint64_t k_raw_ptr = 0;
@@ -787,6 +883,13 @@ void VkQwen4Model::Pipelines::destroy(const VkContext& ctx) {
     ctx.destroy_pipeline(qsa_decode);
     ctx.destroy_pipeline(qsa_index);
     ctx.destroy_pipeline(kv_promote);
+    ctx.destroy_pipeline(kv_int4_asym_encode);
+    ctx.destroy_pipeline(qsa_decode_int4_aux);
+    ctx.destroy_pipeline(qsa_decode_int4_dense);
+    ctx.destroy_pipeline(qsa_decode_int4_sparse);
+    ctx.destroy_pipeline(qsa_prefill_int4);
+    ctx.destroy_pipeline(qsa_prefill_fa_int4);
+    ctx.destroy_pipeline(kv_promote_int4);
 
     ctx.destroy_pipeline(f32_to_f16);
     ctx.destroy_pipeline(dequant_dense_f16);
@@ -846,8 +949,9 @@ VkQwen4Model VkQwen4Model::load(
     const std::string& shader_dir,
     uint32_t max_seq_len,
     uint64_t requested_cache_mib,
-    bool enable_mtp) {
-    return VkQwen4Model(ctx, archive, shader_dir, max_seq_len, requested_cache_mib, enable_mtp);
+    bool enable_mtp,
+    KvCacheMode kv_mode) {
+    return VkQwen4Model(ctx, archive, shader_dir, max_seq_len, requested_cache_mib, enable_mtp, kv_mode);
 }
 
 VkQwen4Model::VkQwen4Model(
@@ -856,7 +960,8 @@ VkQwen4Model::VkQwen4Model(
     const std::string& shader_dir,
     uint32_t max_seq_len,
     uint64_t requested_cache_mib,
-    bool enable_mtp)
+    bool enable_mtp,
+    KvCacheMode kv_mode)
     : ctx_(&ctx),
       cfg_(Qwen4Config::from_gguf(archive)),
       max_seq_len_(std::min<uint32_t>(std::max<uint32_t>(1u, max_seq_len), kKvMaxPages * kKvPageTokens)),
@@ -865,6 +970,7 @@ VkQwen4Model::VkQwen4Model(
           const char* s = std::getenv("QWEN4_KV_OFFLOAD");
           return (s == nullptr || s[0] == '\0') ? true : (std::strcmp(s, "0") != 0);
       }()),
+      kv_mode_(kv_mode),
       kv_hot_blocks_([]() -> uint32_t {
           const char* s = std::getenv("QWEN4_KV_HOT_BLOCKS");
           if (s == nullptr || s[0] == '\0') return kKvHotBlocks;
@@ -999,6 +1105,26 @@ VkQwen4Model::VkQwen4Model(
         pipes_.qsa_decode    = ctx_->create_compute_pipeline(spv("qsa_decode"),    sizeof(QsaDecodePC));
         pipes_.qsa_index     = ctx_->create_compute_pipeline(spv("qsa_index"),     sizeof(QsaIndexPC));
         pipes_.kv_promote    = ctx_->create_compute_pipeline(spv("kv_promote"),    sizeof(KvPromotePC));
+        if (kv_mode_ != KvCacheMode::Int8G8) {
+            const uint32_t v_csz = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+            const uint32_t spec_dense[2]  = {0u, v_csz};
+            const uint32_t spec_sparse[2] = {1u, v_csz};
+            const VkSpecializationMapEntry sents[2] = {
+                {0u, 0u, sizeof(uint32_t)},
+                {1u, sizeof(uint32_t), sizeof(uint32_t)},
+            };
+            VkSpecializationInfo si_dense{2u, sents, sizeof(spec_dense), spec_dense};
+            VkSpecializationInfo si_sparse{2u, sents, sizeof(spec_sparse), spec_sparse};
+            pipes_.kv_int4_asym_encode   = ctx_->create_compute_pipeline(spv("kv_int4_asym_encode"),    sizeof(KvInt4EncodePC));
+            pipes_.qsa_decode_int4_aux   = ctx_->create_compute_pipeline(spv("qsa_decode_int4_aux"),    sizeof(QsaDecodeInt4AuxPC));
+            pipes_.qsa_decode_int4_dense = ctx_->create_compute_pipeline(spv("qsa_decode_int4_c64"),    sizeof(QsaDecodeInt4PC), &si_dense, true);
+            pipes_.qsa_decode_int4_sparse= ctx_->create_compute_pipeline(spv("qsa_decode_int4_c64"),    sizeof(QsaDecodeInt4PC), &si_sparse, true);
+            pipes_.qsa_prefill_int4      = ctx_->create_compute_pipeline(spv("qsa_prefill_int4_c64"),   sizeof(QsaPrefillInt4PC));
+            if (ctx_->has_cooperative_matrix()) {
+                pipes_.qsa_prefill_fa_int4 = ctx_->create_compute_pipeline(spv("qsa_prefill_fa_int4_c64"), sizeof(QsaPrefillInt4PC));
+            }
+            pipes_.kv_promote_int4       = ctx_->create_compute_pipeline(spv("kv_promote_int4_c64"),    sizeof(KvPromoteInt4PC));
+        }
 
         pipes_.f32_to_f16        = ctx_->create_compute_pipeline(spv("f32_to_f16"),        sizeof(F32ToF16PC));
         pipes_.dequant_dense_f16 = ctx_->create_compute_pipeline(spv("dequant_dense_f16"), sizeof(DequantDensePC));
@@ -1121,6 +1247,10 @@ VkQwen4Model::VkQwen4Model(
         if (kv_offload_) {
             d_kv_miss_list_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
                                             1025ull * sizeof(uint32_t), GgmlType::I32);
+            if (kv_mode_ != KvCacheMode::Int8G8) {
+                d_kv_cmiss_list_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                 1025ull * sizeof(uint32_t), GgmlType::I32);
+            }
         }
         d_qsa_split_scratch_ = alloc_->alloc(MemoryPoolKind::DeviceLocal,
                                              (16ull * 32ull * 256ull + 16ull * 32ull * 2ull) * sizeof(float),
@@ -1211,35 +1341,93 @@ VkQwen4Model::VkQwen4Model(
                 st.qsa_idx_tail = alloc_->alloc(MemoryPoolKind::DeviceLocal, tail_bytes, GgmlType::F32);
                 st.qsa_idx_dead = alloc_->alloc(MemoryPoolKind::DeviceLocal, dead_bytes, GgmlType::F32);
                 state_bytes_ += tail_bytes + dead_bytes;
+                if (kv_mode_ != KvCacheMode::Int8G8) {
+                    const uint64_t t_bytes = static_cast<uint64_t>(kInt4TailCap) * cfg_.n_head_kv *
+                                             cfg_.head_dim * sizeof(uint16_t);
+                    st.k_tail = alloc_->alloc(MemoryPoolKind::DeviceLocal, t_bytes, GgmlType::F16);
+                    st.v_tail = alloc_->alloc(MemoryPoolKind::DeviceLocal, t_bytes, GgmlType::F16);
+                    state_bytes_ += 2ull * t_bytes;
+                    int4_tail_total_bytes_ += 2ull * t_bytes;
+                    kv_vram_fixed_bytes_ += 2ull * t_bytes;
+                }
                 if (kv_offload_) {
                     const uint32_t max_blk = std::min<uint32_t>(
                         kKvMaxPages * (kKvPageTokens / cfg_.idx_block),
                         div_ceil(max_seq_len_, cfg_.idx_block));
                     kv_hot_max_blocks_ = max_blk;
-                    // 4 tokens x 2 KV heads: k_q(2048B) + v_q(2048B) + k_s(512B) + v_s(512B) = 5120 B/block
-                    const uint64_t hq_b = static_cast<uint64_t>(kv_hot_blocks_) * 2048ull;
-                    const uint64_t hs_b = static_cast<uint64_t>(kv_hot_blocks_) * 512ull;
-                    const uint64_t hot_bytes = 2ull * hq_b + 2ull * hs_b;
-                    st.kv_hot_slab = alloc_->alloc(MemoryPoolKind::DeviceLocal, hot_bytes, GgmlType::I8);
-                    const uint64_t bs_bytes = static_cast<uint64_t>(max_blk) * sizeof(uint16_t);
-                    st.kv_block_slot = alloc_->alloc(MemoryPoolKind::DeviceLocal, bs_bytes, GgmlType::I16);
-                    st.kv_slot_block = alloc_->alloc(MemoryPoolKind::DeviceLocal,
-                                                     static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
-                    st.kv_slot_last_gen = alloc_->alloc(MemoryPoolKind::DeviceLocal,
-                                                        static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
-                    st.rb_kv_hot_meta = alloc_->alloc(MemoryPoolKind::ReBar, 4ull * sizeof(uint32_t), GgmlType::I32);
-                    std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
-                    st.rb_kv_hot_desc = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvHotDesc), GgmlType::I8);
-                    auto* hd = static_cast<KvHotDesc*>(st.rb_kv_hot_desc.mapped);
-                    hd->hot_k_q           = st.kv_hot_slab.addr;
-                    hd->hot_v_q           = st.kv_hot_slab.addr + hq_b;
-                    hd->hot_k_s           = st.kv_hot_slab.addr + 2ull * hq_b;
-                    hd->hot_v_s           = st.kv_hot_slab.addr + 2ull * hq_b + hs_b;
-                    hd->block_slot_ptr    = st.kv_block_slot.addr;
-                    hd->slot_block_ptr    = st.kv_slot_block.addr;
-                    hd->slot_last_gen_ptr = st.kv_slot_last_gen.addr;
-                    hd->meta_ptr          = st.rb_kv_hot_meta.addr;
-                    state_bytes_ += hot_bytes + bs_bytes + 2ull * kv_hot_blocks_ * sizeof(uint32_t);
+                    if (kv_mode_ == KvCacheMode::Int8G8) {
+                        // 4 tokens x 2 KV heads: k_q(2048B) + v_q(2048B) + k_s(512B) + v_s(512B) = 5120 B/block
+                        const uint64_t hq_b = static_cast<uint64_t>(kv_hot_blocks_) * 2048ull;
+                        const uint64_t hs_b = static_cast<uint64_t>(kv_hot_blocks_) * 512ull;
+                        const uint64_t hot_bytes = 2ull * hq_b + 2ull * hs_b;
+                        st.kv_hot_slab = alloc_->alloc(MemoryPoolKind::DeviceLocal, hot_bytes, GgmlType::I8);
+                        const uint64_t bs_bytes = static_cast<uint64_t>(max_blk) * sizeof(uint16_t);
+                        st.kv_block_slot = alloc_->alloc(MemoryPoolKind::DeviceLocal, bs_bytes, GgmlType::I16);
+                        st.kv_slot_block = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                         static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
+                        st.kv_slot_last_gen = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                            static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
+                        st.rb_kv_hot_meta = alloc_->alloc(MemoryPoolKind::ReBar, 4ull * sizeof(uint32_t), GgmlType::I32);
+                        std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
+                        st.rb_kv_hot_desc = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvHotDesc), GgmlType::I8);
+                        auto* hd = static_cast<KvHotDesc*>(st.rb_kv_hot_desc.mapped);
+                        hd->hot_k_q           = st.kv_hot_slab.addr;
+                        hd->hot_v_q           = st.kv_hot_slab.addr + hq_b;
+                        hd->hot_k_s           = st.kv_hot_slab.addr + 2ull * hq_b;
+                        hd->hot_v_s           = st.kv_hot_slab.addr + 2ull * hq_b + hs_b;
+                        hd->block_slot_ptr    = st.kv_block_slot.addr;
+                        hd->slot_block_ptr    = st.kv_slot_block.addr;
+                        hd->slot_last_gen_ptr = st.kv_slot_last_gen.addr;
+                        hd->meta_ptr          = st.rb_kv_hot_meta.addr;
+                        const uint64_t fixed_add = hot_bytes + bs_bytes + 2ull * kv_hot_blocks_ * sizeof(uint32_t);
+                        state_bytes_ += fixed_add;
+                        kv_vram_fixed_bytes_ += fixed_add;
+                    } else {
+                        const bool vc32 = (kv_mode_ == KvCacheMode::Int4Kc64Vc32);
+                        const uint32_t max_ch = std::min<uint32_t>(
+                            kKvMaxPages * (kKvPageTokens / kInt4ChunkTokens),
+                            div_ceil(max_seq_len_, kInt4ChunkTokens));
+                        kv_hot_max_chunks_ = max_ch;
+                        const uint64_t hq_b = static_cast<uint64_t>(kv_hot_blocks_) * 1024ull; // 4 tok * 2 h * 256 * 2B
+                        const uint64_t hk_b = static_cast<uint64_t>(kv_hot_chunks_) * 2048ull; // 1 chunk * 2 h * 256 * 4B
+                        const uint64_t hv_b = static_cast<uint64_t>(kv_hot_chunks_) * (vc32 ? 4096ull : 2048ull);
+                        const uint64_t hot_bytes = 2ull * hq_b + hk_b + hv_b;
+                        st.kv_hot_slab = alloc_->alloc(MemoryPoolKind::DeviceLocal, hot_bytes, GgmlType::I8);
+                        const uint64_t bs_bytes = static_cast<uint64_t>(max_blk) * sizeof(uint16_t);
+                        const uint64_t cs_bytes = static_cast<uint64_t>(max_ch) * sizeof(uint16_t);
+                        st.kv_block_slot = alloc_->alloc(MemoryPoolKind::DeviceLocal, bs_bytes, GgmlType::I16);
+                        st.kv_slot_block = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                         static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
+                        st.kv_slot_last_gen = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                            static_cast<uint64_t>(kv_hot_blocks_) * sizeof(uint32_t), GgmlType::I32);
+                        st.kv_chunk_slot = alloc_->alloc(MemoryPoolKind::DeviceLocal, cs_bytes, GgmlType::I16);
+                        st.kv_cslot_chunk = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                          static_cast<uint64_t>(kv_hot_chunks_) * sizeof(uint32_t), GgmlType::I32);
+                        st.kv_cslot_last_gen = alloc_->alloc(MemoryPoolKind::DeviceLocal,
+                                                             static_cast<uint64_t>(kv_hot_chunks_) * sizeof(uint32_t), GgmlType::I32);
+                        st.rb_kv_hot_meta = alloc_->alloc(MemoryPoolKind::ReBar, 4ull * sizeof(uint32_t), GgmlType::I32);
+                        std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
+                        st.rb_kv_hot_cmeta = alloc_->alloc(MemoryPoolKind::ReBar, 4ull * sizeof(uint32_t), GgmlType::I32);
+                        std::memset(st.rb_kv_hot_cmeta.mapped, 0, 4ull * sizeof(uint32_t));
+                        st.rb_kv_int4_hot_desc = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvInt4HotDesc), GgmlType::I8);
+                        auto* hd = static_cast<KvInt4HotDesc*>(st.rb_kv_int4_hot_desc.mapped);
+                        hd->hot_k_q            = st.kv_hot_slab.addr;
+                        hd->hot_v_q            = st.kv_hot_slab.addr + hq_b;
+                        hd->hot_k_s            = st.kv_hot_slab.addr + 2ull * hq_b;
+                        hd->hot_v_s            = st.kv_hot_slab.addr + 2ull * hq_b + hk_b;
+                        hd->block_slot_ptr     = st.kv_block_slot.addr;
+                        hd->slot_block_ptr     = st.kv_slot_block.addr;
+                        hd->slot_last_gen_ptr  = st.kv_slot_last_gen.addr;
+                        hd->meta_ptr           = st.rb_kv_hot_meta.addr;
+                        hd->chunk_slot_ptr     = st.kv_chunk_slot.addr;
+                        hd->cslot_chunk_ptr    = st.kv_cslot_chunk.addr;
+                        hd->cslot_last_gen_ptr = st.kv_cslot_last_gen.addr;
+                        hd->cmeta_ptr          = st.rb_kv_hot_cmeta.addr;
+                        const uint64_t fixed_add = hot_bytes + bs_bytes + cs_bytes +
+                                                   2ull * (kv_hot_blocks_ + kv_hot_chunks_) * sizeof(uint32_t);
+                        state_bytes_ += fixed_add;
+                        kv_vram_fixed_bytes_ += fixed_add;
+                    }
                 }
             }
 
@@ -1438,12 +1626,21 @@ VkQwen4Model::VkQwen4Model(
             for (const auto& lw_i : layers_) {
                 if (!lw_i.is_recurrent) ++n_qsa_layers;
             }
-            const uint64_t kq_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
-            const uint64_t vq_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
-            const uint64_t ks_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                                   (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
-            const uint64_t vs_b  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                                   (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+            uint64_t kq_b = 0, vq_b = 0, ks_b = 0, vs_b = 0;
+            if (kv_mode_ == KvCacheMode::Int8G8) {
+                kq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
+                vq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
+                ks_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                       (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
+                vs_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                       (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+            } else {
+                const uint32_t v_csz = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+                kq_b = static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * cfg_.head_dim * sizeof(uint16_t);
+                vq_b = static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * cfg_.v_head_dim * sizeof(uint16_t);
+                ks_b = static_cast<uint64_t>(kKvPageTokens / 64u) * cfg_.n_head_kv * cfg_.head_dim * 4ull;
+                vs_b = static_cast<uint64_t>(kKvPageTokens / v_csz) * cfg_.n_head_kv * cfg_.v_head_dim * 4ull;
+            }
             const uint64_t idx_b = static_cast<uint64_t>(kKvPageTokens / cfg_.idx_block) *
                                    cfg_.idx_dim * sizeof(uint16_t);
             kv_page_bytes_ = kv_offload_
@@ -1590,15 +1787,27 @@ VkQwen4Model::VkQwen4Model(VkQwen4Model&& other) noexcept
       allocated_kv_pages_(other.allocated_kv_pages_),
       max_kv_pages_(other.max_kv_pages_),
       kv_offload_(other.kv_offload_),
+      kv_mode_(other.kv_mode_),
       kv_hot_blocks_(other.kv_hot_blocks_),
+      kv_hot_chunks_(other.kv_hot_chunks_),
       kv_promote_wgs_(other.kv_promote_wgs_),
       qsa_dec_splits_(other.qsa_dec_splits_),
       kv_hot_max_blocks_(other.kv_hot_max_blocks_),
+      kv_hot_max_chunks_(other.kv_hot_max_chunks_),
+      committed_q_len_(other.committed_q_len_),
+      mtp_committed_q_len_(other.mtp_committed_q_len_),
+      snap_committed_q_len_(other.snap_committed_q_len_),
+      snap_mtp_committed_q_len_(other.snap_mtp_committed_q_len_),
+      kv_vram_fixed_bytes_(other.kv_vram_fixed_bytes_),
+      int4_tail_total_bytes_(other.int4_tail_total_bytes_),
       d_kv_miss_list_(other.d_kv_miss_list_),
+      d_kv_cmiss_list_(other.d_kv_cmiss_list_),
       d_qsa_split_scratch_(other.d_qsa_split_scratch_),
       kv_page_slabs_(std::move(other.kv_page_slabs_)),
       kv_host_page_slabs_(std::move(other.kv_host_page_slabs_)),
       rb_pf_stage_pt_(other.rb_pf_stage_pt_),
+      qsa_attn_ms_accum_(other.qsa_attn_ms_accum_),
+      qsa_attn_layer_calls_(other.qsa_attn_layer_calls_),
       d_router_logits_(other.d_router_logits_),
       d_sh_gate_(other.d_sh_gate_),
       d_sh_up_(other.d_sh_up_),
@@ -2095,12 +2304,21 @@ void VkQwen4Model::ensure_kv_capacity(uint32_t required_tokens) {
         if (!layers_[l].is_recurrent) ++n_qsa;
     }
 
-    const uint64_t kq_bytes  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
-    const uint64_t vq_bytes  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
-    const uint64_t ks_bytes  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                               (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
-    const uint64_t vs_bytes  = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                               (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+    uint64_t kq_bytes = 0, vq_bytes = 0, ks_bytes = 0, vs_bytes = 0;
+    if (kv_mode_ == KvCacheMode::Int8G8) {
+        kq_bytes = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
+        vq_bytes = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
+        ks_bytes = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                   (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
+        vs_bytes = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                   (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+    } else {
+        const uint32_t v_csz = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+        kq_bytes = static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * cfg_.head_dim * sizeof(uint16_t);
+        vq_bytes = static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * cfg_.v_head_dim * sizeof(uint16_t);
+        ks_bytes = static_cast<uint64_t>(kKvPageTokens / 64u) * cfg_.n_head_kv * cfg_.head_dim * 4ull;
+        vs_bytes = static_cast<uint64_t>(kKvPageTokens / v_csz) * cfg_.n_head_kv * cfg_.v_head_dim * 4ull;
+    }
     const uint64_t idx_bytes = static_cast<uint64_t>(kKvPageTokens / cfg_.idx_block) *
                                cfg_.idx_dim * sizeof(uint16_t);
     const uint64_t per_layer = kq_bytes + vq_bytes + ks_bytes + vs_bytes + idx_bytes;
@@ -2183,7 +2401,119 @@ void VkQwen4Model::reset_kv_hot_stats() {
             m[2] = 0u;
             m[3] = 0u;
         }
+        if (st.rb_kv_hot_cmeta.mapped != nullptr) {
+            auto* cm = static_cast<uint32_t*>(st.rb_kv_hot_cmeta.mapped);
+            cm[2] = 0u;
+            cm[3] = 0u;
+        }
     }
+}
+
+uint64_t VkQwen4Model::kv_host_bytes() const {
+    uint64_t total = 0;
+    for (const auto& s : kv_host_page_slabs_) total += s.bytes;
+    return total;
+}
+
+void VkQwen4Model::int4_decode_pipeline_stats(PipelineExecStats& dense, PipelineExecStats& sparse) const {
+    dense = ctx_->query_pipeline_stats(pipes_.qsa_decode_int4_dense.pipeline);
+    sparse = ctx_->query_pipeline_stats(pipes_.qsa_decode_int4_sparse.pipeline);
+}
+
+void VkQwen4Model::reset_qsa_timing_accum() {
+    qsa_attn_ms_accum_ = 0.0;
+    qsa_attn_layer_calls_ = 0;
+}
+
+double VkQwen4Model::last_qsa_attn_us_per_layer() const {
+    return qsa_attn_layer_calls_ ? (qsa_attn_ms_accum_ * 1000.0 / static_cast<double>(qsa_attn_layer_calls_)) : 0.0;
+}
+
+void VkQwen4Model::assert_int4_tail_bound(uint32_t pos0, uint32_t committed, uint32_t B, const char* where) const {
+    if (kv_mode_ == KvCacheMode::Int8G8) return;
+    if (pos0 < committed || (pos0 - committed) + B > kInt4TailCap) {
+        throw std::runtime_error(std::string("int4_asym tail ring overflow in ") + where +
+                                 ": pos0=" + std::to_string(pos0) +
+                                 " committed=" + std::to_string(committed) +
+                                 " B=" + std::to_string(B));
+    }
+}
+
+void VkQwen4Model::cmd_invalidate_int4_hot(VkCommandBuffer cmd, const VkLayerState& st, uint32_t min_block) const {
+    if (!kv_offload_ || kv_mode_ == KvCacheMode::Int8G8 || st.rb_kv_int4_hot_desc.addr == 0ull) return;
+    KvPromoteInt4PC pp{};
+    pp.hot_desc_ptr = st.rb_kv_int4_hot_desc.addr;
+    pp.max_blocks   = kv_hot_max_blocks_;
+    pp.max_chunks   = kv_hot_max_chunks_;
+    pp.min_block    = min_block;
+    pp.mode         = 1u;
+    pp.hot_blocks   = kv_hot_blocks_;
+    pp.hot_chunks   = kv_hot_chunks_;
+    pp.v_chunk_size = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote_int4.pipeline);
+    vkCmdPushConstants(cmd, pipes_.kv_promote_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+    vkCmdDispatch(cmd, 1u, 1u, 1u);
+}
+
+void VkQwen4Model::cmd_encode_int4_chunks(
+    VkCommandBuffer cmd, const VkLayerState& st,
+    uint32_t chunk_start, uint32_t n_chunks,
+    uint32_t pos_batch, uint32_t batch_len,
+    VkDeviceAddress k_batch, VkDeviceAddress v_batch) const {
+    if (kv_mode_ == KvCacheMode::Int8G8 || n_chunks == 0u) return;
+    KvInt4EncodePC ep{};
+    ep.k_tail_ptr     = st.k_tail.addr;
+    ep.v_tail_ptr     = st.v_tail.addr;
+    ep.k_batch_ptr    = k_batch;
+    ep.v_batch_ptr    = v_batch;
+    ep.page_table_ptr = st.rb_kv_page_table.addr;
+    ep.chunk_start    = chunk_start;
+    ep.n_chunks       = n_chunks;
+    ep.pos_batch      = pos_batch;
+    ep.batch_len      = batch_len;
+    ep.v_chunk_size   = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_int4_asym_encode.pipeline);
+    vkCmdPushConstants(cmd, pipes_.kv_int4_asym_encode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
+    vkCmdDispatch(cmd, cfg_.n_head_kv, n_chunks, div_ceil(cfg_.head_dim, 64u));
+    ctx_->cmd_barrier_compute_to_compute(cmd);
+    if (kv_offload_) {
+        cmd_invalidate_int4_hot(cmd, st, chunk_start << 4u);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
+}
+
+void VkQwen4Model::flush_committed_int4_chunks_sync(bool flush_trunk, bool flush_mtp) {
+    if (kv_mode_ == KvCacheMode::Int8G8) return;
+    const uint32_t trunk_n = (flush_trunk && pos_ >= committed_q_len_ + kInt4ChunkTokens)
+                                 ? ((pos_ - committed_q_len_) / kInt4ChunkTokens) : 0u;
+    const uint32_t mtp_n = (flush_mtp && mtp_available() && mtp_pos_ >= mtp_committed_q_len_ + kInt4ChunkTokens)
+                               ? ((mtp_pos_ - mtp_committed_q_len_) / kInt4ChunkTokens) : 0u;
+    if (trunk_n == 0u && mtp_n == 0u) return;
+
+    VkCommandBuffer cmd = cmd_state_->cmd_a;
+    vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(flush_int4)");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(flush_int4)");
+
+    if (trunk_n > 0u) {
+        const uint32_t ch0 = committed_q_len_ / kInt4ChunkTokens;
+        for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+            if (!layers_[l].is_recurrent) {
+                cmd_encode_int4_chunks(cmd, states_[l], ch0, trunk_n);
+            }
+        }
+    }
+    if (mtp_n > 0u) {
+        const uint32_t ch0 = mtp_committed_q_len_ / kInt4ChunkTokens;
+        cmd_encode_int4_chunks(cmd, states_[mtp_layer_index_], ch0, mtp_n);
+    }
+
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(flush_int4)");
+    ctx_->submit_and_wait(cmd);
+    if (trunk_n > 0u) committed_q_len_ += trunk_n * kInt4ChunkTokens;
+    if (mtp_n > 0u) mtp_committed_q_len_ += mtp_n * kInt4ChunkTokens;
 }
 
 void VkQwen4Model::reset_state() {
@@ -2207,12 +2537,26 @@ void VkQwen4Model::reset_state() {
         if (st.qsa_idx_dead.buffer != VK_NULL_HANDLE) {
             vkCmdFillBuffer(cmd, st.qsa_idx_dead.buffer, st.qsa_idx_dead.buffer_offset, st.qsa_idx_dead.bytes, 0);
         }
+        if (st.k_tail.buffer != VK_NULL_HANDLE) {
+            vkCmdFillBuffer(cmd, st.k_tail.buffer, st.k_tail.buffer_offset, st.k_tail.bytes, 0);
+        }
+        if (st.v_tail.buffer != VK_NULL_HANDLE) {
+            vkCmdFillBuffer(cmd, st.v_tail.buffer, st.v_tail.buffer_offset, st.v_tail.bytes, 0);
+        }
         if (kv_offload_ && st.kv_block_slot.buffer != VK_NULL_HANDLE) {
             vkCmdFillBuffer(cmd, st.kv_block_slot.buffer, st.kv_block_slot.buffer_offset, st.kv_block_slot.bytes, 0xFFFFFFFFu);
             vkCmdFillBuffer(cmd, st.kv_slot_block.buffer, st.kv_slot_block.buffer_offset, st.kv_slot_block.bytes, 0xFFFFFFFFu);
             vkCmdFillBuffer(cmd, st.kv_slot_last_gen.buffer, st.kv_slot_last_gen.buffer_offset, st.kv_slot_last_gen.bytes, 0u);
             if (st.rb_kv_hot_meta.mapped != nullptr) {
                 std::memset(st.rb_kv_hot_meta.mapped, 0, 4ull * sizeof(uint32_t));
+            }
+            if (st.kv_chunk_slot.buffer != VK_NULL_HANDLE) {
+                vkCmdFillBuffer(cmd, st.kv_chunk_slot.buffer, st.kv_chunk_slot.buffer_offset, st.kv_chunk_slot.bytes, 0xFFFFFFFFu);
+                vkCmdFillBuffer(cmd, st.kv_cslot_chunk.buffer, st.kv_cslot_chunk.buffer_offset, st.kv_cslot_chunk.bytes, 0xFFFFFFFFu);
+                vkCmdFillBuffer(cmd, st.kv_cslot_last_gen.buffer, st.kv_cslot_last_gen.buffer_offset, st.kv_cslot_last_gen.bytes, 0u);
+                if (st.rb_kv_hot_cmeta.mapped != nullptr) {
+                    std::memset(st.rb_kv_hot_cmeta.mapped, 0, 4ull * sizeof(uint32_t));
+                }
             }
         }
     }
@@ -2226,10 +2570,13 @@ void VkQwen4Model::reset_state() {
     prev_tokens_[1] = -1;
     pos_ = 0;
     mtp_pos_ = 0;
+    committed_q_len_ = 0;
+    mtp_committed_q_len_ = 0;
 }
 
 void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw,
-                                    const VkLayerState& st, int64_t pos) {
+                                    const VkLayerState& st, int64_t pos,
+                                    bool is_mtp, bool allow_int4_flush) {
     const uint32_t N = cfg_.n_embd;
         cmd_gemv(cmd, lw.attn_q, N, cfg_.n_head * 2u * cfg_.head_dim, d_mixed_dev_.addr, d_qsa_q_full_.addr);
         if (lw.attn_k.type == GgmlType::BF16 && lw.attn_v.type == GgmlType::BF16 &&
@@ -2268,27 +2615,51 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
         }
         ctx_->cmd_barrier_compute_to_compute(cmd);
 
-        QsaDecodePC qp{};
-        qp.q_full_ptr        = d_qsa_q_full_.addr;
-        qp.k_cur_ptr         = d_qsa_k_cur_.addr;
-        qp.v_cur_ptr         = d_qsa_v_cur_.addr;
-        qp.q_norm_ptr        = lw.attn_q_norm.addr;
-        qp.k_norm_ptr        = lw.attn_k_norm.addr;
-        qp.q_cur_ptr         = d_qsa_q_cur_.addr;
-        qp.page_table_ptr    = st.rb_kv_page_table.addr;
-        qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
-        qp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
-        qp.attn_out_ptr      = d_qsa_attn_out_.addr;
-        qp.pos               = pos;
-        qp.mode              = 0u;
-        qp.eps               = cfg_.rms_eps;
-        qp.use_sparse        = 0u;
-        qp.hot_ptr           = kv_offload_ ? st.rb_kv_hot_desc.addr : 0ull;
-        qp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
         const uint32_t pq_qsa0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
-        vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-        vkCmdDispatch(cmd, cfg_.n_head + cfg_.n_head_kv, 1, 1);
+        const bool is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+        const uint32_t cur_committed = is_mtp ? mtp_committed_q_len_ : committed_q_len_;
+        if (!is_int4) {
+            QsaDecodePC qp{};
+            qp.q_full_ptr        = d_qsa_q_full_.addr;
+            qp.k_cur_ptr         = d_qsa_k_cur_.addr;
+            qp.v_cur_ptr         = d_qsa_v_cur_.addr;
+            qp.q_norm_ptr        = lw.attn_q_norm.addr;
+            qp.k_norm_ptr        = lw.attn_k_norm.addr;
+            qp.q_cur_ptr         = d_qsa_q_cur_.addr;
+            qp.page_table_ptr    = st.rb_kv_page_table.addr;
+            qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+            qp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
+            qp.attn_out_ptr      = d_qsa_attn_out_.addr;
+            qp.pos               = static_cast<uint32_t>(pos);
+            qp.mode              = 0u;
+            qp.eps               = cfg_.rms_eps;
+            qp.use_sparse        = 0u;
+            qp.hot_ptr           = kv_offload_ ? st.rb_kv_hot_desc.addr : 0ull;
+            qp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
+            vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+            vkCmdDispatch(cmd, cfg_.n_head + cfg_.n_head_kv, 1, 1);
+        } else {
+            QsaDecodeInt4AuxPC ap{};
+            ap.q_full_ptr        = d_qsa_q_full_.addr;
+            ap.k_cur_ptr         = d_qsa_k_cur_.addr;
+            ap.v_cur_ptr         = d_qsa_v_cur_.addr;
+            ap.q_norm_ptr        = lw.attn_q_norm.addr;
+            ap.k_norm_ptr        = lw.attn_k_norm.addr;
+            ap.q_cur_ptr         = d_qsa_q_cur_.addr;
+            ap.k_tail_ptr        = st.k_tail.addr;
+            ap.v_tail_ptr        = st.v_tail.addr;
+            ap.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+            ap.attn_out_ptr      = d_qsa_attn_out_.addr;
+            ap.split_scratch_ptr = d_qsa_split_scratch_.addr;
+            ap.pos               = static_cast<uint32_t>(pos);
+            ap.mode              = 0u;
+            ap.n_splits          = 1u;
+            ap.eps               = cfg_.rms_eps;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode_int4_aux.pipeline);
+            vkCmdPushConstants(cmd, pipes_.qsa_decode_int4_aux.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ap), &ap);
+            vkCmdDispatch(cmd, cfg_.n_head + cfg_.n_head_kv, 1, 1);
+        }
 
         QsaIndexPC ip{};
         ip.q_raw_ptr         = d_idx_q_raw_.addr;
@@ -2330,49 +2701,135 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
             ctx_->cmd_barrier_compute_to_compute(cmd);
 
             if (kv_offload_) {
-                KvPromotePC pp{};
-                pp.page_table_ptr = st.rb_kv_page_table.addr;
-                pp.hot_desc_ptr   = st.rb_kv_hot_desc.addr;
-                pp.sel_blocks_ptr = d_idx_sel_blocks_.addr;
-                pp.miss_list_ptr  = d_kv_miss_list_.addr;
-                pp.n_sel          = kMaxSparseBlocks;
-                pp.max_blocks     = kv_hot_max_blocks_;
-                pp.min_block      = 0u;
-                pp.mode           = 0u;
-                pp.hot_blocks     = kv_hot_blocks_;
-                const uint32_t pq_kp12 = active_prof_ ? active_prof_->mark(cmd) : 0u;
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
-                vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
-                vkCmdDispatch(cmd, 1, 1, 1);
-                if (active_prof_) active_prof_->add(pq_kp12, active_prof_->mark(cmd), DenseProfKind::KV_P12);
-                ctx_->cmd_barrier_compute_to_compute(cmd);
+                if (!is_int4) {
+                    KvPromotePC pp{};
+                    pp.page_table_ptr = st.rb_kv_page_table.addr;
+                    pp.hot_desc_ptr   = st.rb_kv_hot_desc.addr;
+                    pp.sel_blocks_ptr = d_idx_sel_blocks_.addr;
+                    pp.miss_list_ptr  = d_kv_miss_list_.addr;
+                    pp.n_sel          = kMaxSparseBlocks;
+                    pp.max_blocks     = kv_hot_max_blocks_;
+                    pp.min_block      = 0u;
+                    pp.mode           = 0u;
+                    pp.hot_blocks     = kv_hot_blocks_;
+                    const uint32_t pq_kp12 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+                    vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                    vkCmdDispatch(cmd, 1, 1, 1);
+                    if (active_prof_) active_prof_->add(pq_kp12, active_prof_->mark(cmd), DenseProfKind::KV_P12);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
 
-                pp.mode = 2u;
-                const uint32_t pq_kp3 = active_prof_ ? active_prof_->mark(cmd) : 0u;
-                vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
-                vkCmdDispatch(cmd, kv_promote_wgs_, 1, 1);
-                if (active_prof_) active_prof_->add(pq_kp3, active_prof_->mark(cmd), DenseProfKind::KV_P3);
-                ctx_->cmd_barrier_compute_to_compute(cmd);
+                    pp.mode = 2u;
+                    const uint32_t pq_kp3 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+                    vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                    vkCmdDispatch(cmd, kv_promote_wgs_, 1, 1);
+                    if (active_prof_) active_prof_->add(pq_kp3, active_prof_->mark(cmd), DenseProfKind::KV_P3);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                } else {
+                    KvPromoteInt4PC pp{};
+                    pp.page_table_ptr   = st.rb_kv_page_table.addr;
+                    pp.hot_desc_ptr     = st.rb_kv_int4_hot_desc.addr;
+                    pp.sel_blocks_ptr   = d_idx_sel_blocks_.addr;
+                    pp.b_miss_list_ptr  = d_kv_miss_list_.addr;
+                    pp.c_miss_list_ptr  = d_kv_cmiss_list_.addr;
+                    pp.n_sel            = kMaxSparseBlocks;
+                    pp.committed_blocks = cur_committed >> 2u;
+                    pp.max_blocks       = kv_hot_max_blocks_;
+                    pp.max_chunks       = kv_hot_max_chunks_;
+                    pp.min_block        = 0u;
+                    pp.mode             = 0u;
+                    pp.hot_blocks       = kv_hot_blocks_;
+                    pp.hot_chunks       = kv_hot_chunks_;
+                    pp.v_chunk_size     = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+                    const uint32_t pq_kp12 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote_int4.pipeline);
+                    vkCmdPushConstants(cmd, pipes_.kv_promote_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                    vkCmdDispatch(cmd, 1, 1, 1);
+                    if (active_prof_) active_prof_->add(pq_kp12, active_prof_->mark(cmd), DenseProfKind::KV_P12);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                    pp.mode = 2u;
+                    const uint32_t pq_kp3 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+                    vkCmdPushConstants(cmd, pipes_.kv_promote_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                    vkCmdDispatch(cmd, kv_promote_wgs_, 1, 1);
+                    if (active_prof_) active_prof_->add(pq_kp3, active_prof_->mark(cmd), DenseProfKind::KV_P3);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                }
             }
         }
 
         const uint32_t pq_qd = active_prof_ ? active_prof_->mark(cmd) : 0u;
-        qp.mode = 1u;
-        qp.use_sparse = use_sparse ? 1u : 0u;
-        qp.n_splits = use_sparse ? qsa_dec_splits_ : 1u;
-        qp.split_scratch_ptr = d_qsa_split_scratch_.addr;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
-        vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-        if (use_sparse) {
-            vkCmdDispatch(cmd, cfg_.n_head / 4u, qsa_dec_splits_, 1);
-            if (qsa_dec_splits_ > 1u) {
-                ctx_->cmd_barrier_compute_to_compute(cmd);
-                qp.mode = 2u;
-                vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+        if (!is_int4) {
+            QsaDecodePC qp{};
+            qp.q_full_ptr        = d_qsa_q_full_.addr;
+            qp.k_cur_ptr         = d_qsa_k_cur_.addr;
+            qp.v_cur_ptr         = d_qsa_v_cur_.addr;
+            qp.q_norm_ptr        = lw.attn_q_norm.addr;
+            qp.k_norm_ptr        = lw.attn_k_norm.addr;
+            qp.q_cur_ptr         = d_qsa_q_cur_.addr;
+            qp.page_table_ptr    = st.rb_kv_page_table.addr;
+            qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+            qp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
+            qp.attn_out_ptr      = d_qsa_attn_out_.addr;
+            qp.pos               = static_cast<uint32_t>(pos);
+            qp.mode              = 1u;
+            qp.eps               = cfg_.rms_eps;
+            qp.use_sparse        = use_sparse ? 1u : 0u;
+            qp.hot_ptr           = kv_offload_ ? st.rb_kv_hot_desc.addr : 0ull;
+            qp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
+            qp.n_splits          = use_sparse ? qsa_dec_splits_ : 1u;
+            qp.split_scratch_ptr = d_qsa_split_scratch_.addr;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode.pipeline);
+            vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+            if (use_sparse) {
+                vkCmdDispatch(cmd, cfg_.n_head / 4u, qsa_dec_splits_, 1);
+                if (qsa_dec_splits_ > 1u) {
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                    qp.mode = 2u;
+                    vkCmdPushConstants(cmd, pipes_.qsa_decode.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                    vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+                }
+            } else {
                 vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
             }
         } else {
-            vkCmdDispatch(cmd, cfg_.n_head, 1, 1);
+            const uint32_t dense_tiles = cur_committed >> 4u;
+            const uint32_t n_splits = use_sparse
+                ? std::min<uint32_t>(qsa_dec_splits_, 32u)
+                : ((dense_tiles < 16u) ? 1u : std::min<uint32_t>(qsa_dec_splits_, dense_tiles));
+            QsaDecodeInt4PC dp{};
+            dp.q_full_ptr        = d_qsa_q_full_.addr;
+            dp.q_cur_ptr         = d_qsa_q_cur_.addr;
+            dp.page_table_ptr    = st.rb_kv_page_table.addr;
+            dp.k_tail_ptr        = st.k_tail.addr;
+            dp.v_tail_ptr        = st.v_tail.addr;
+            dp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
+            dp.attn_out_ptr      = d_qsa_attn_out_.addr;
+            dp.hot_ptr           = (use_sparse && kv_offload_) ? st.rb_kv_int4_hot_desc.addr : 0ull;
+            dp.split_scratch_ptr = d_qsa_split_scratch_.addr;
+            dp.pos               = static_cast<uint32_t>(pos);
+            dp.committed_q_len   = cur_committed;
+            dp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
+            dp.hot_max_chunks    = kv_offload_ ? kv_hot_max_chunks_ : 0u;
+            dp.n_splits          = n_splits;
+            const ComputePipeline& dpipe = use_sparse ? pipes_.qsa_decode_int4_sparse : pipes_.qsa_decode_int4_dense;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dpipe.pipeline);
+            vkCmdPushConstants(cmd, dpipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dp), &dp);
+            vkCmdDispatch(cmd, cfg_.n_head_kv, n_splits, 1u);
+            if (n_splits > 1u) {
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+                QsaDecodeInt4AuxPC ap{};
+                ap.q_full_ptr        = d_qsa_q_full_.addr;
+                ap.attn_out_ptr      = d_qsa_attn_out_.addr;
+                ap.split_scratch_ptr = d_qsa_split_scratch_.addr;
+                ap.pos               = static_cast<uint32_t>(pos);
+                ap.mode              = 2u;
+                ap.n_splits          = n_splits;
+                ap.eps               = cfg_.rms_eps;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode_int4_aux.pipeline);
+                vkCmdPushConstants(cmd, pipes_.qsa_decode_int4_aux.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ap), &ap);
+                vkCmdDispatch(cmd, cfg_.n_head, 1u, 1u);
+            }
         }
         if (active_prof_) {
             const uint32_t pq_end = active_prof_->mark(cmd);
@@ -2380,6 +2837,11 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
             active_prof_->add(pq_qsa0, pq_end, DenseProfKind::QSA);
         }
         ctx_->cmd_barrier_compute_to_compute(cmd);
+
+        if (is_int4 && allow_int4_flush && ((static_cast<uint32_t>(pos) + 1u) & (kInt4ChunkTokens - 1u)) == 0u) {
+            const uint32_t ch = ((static_cast<uint32_t>(pos) + 1u) / kInt4ChunkTokens) - 1u;
+            cmd_encode_int4_chunks(cmd, st, ch, 1u);
+        }
 
         cmd_gemv(cmd, lw.attn_output, cfg_.n_head * cfg_.v_head_dim, N, d_qsa_attn_out_.addr, d_block_out_.addr);
 }
@@ -2395,6 +2857,12 @@ void VkQwen4Model::forward_token(
                                  ") reached max_seq_len (" + std::to_string(max_seq_len_) + ")");
     }
     ensure_kv_capacity(pos_ + 1u);
+    if (kv_mode_ != KvCacheMode::Int8G8) {
+        if (pos_ >= committed_q_len_ + kInt4ChunkTokens) {
+            flush_committed_int4_chunks_sync(true, false);
+        }
+        assert_int4_tail_bound(pos_, committed_q_len_, 1u, "forward_token");
+    }
 
     using clk = std::chrono::steady_clock;
     const auto t_total0 = clk::now();
@@ -2494,7 +2962,7 @@ void VkQwen4Model::forward_token(
 
     const bool emit_ts = (profile_timestamps_ || trace);
     DenseProfiler prof{};
-    if (trace) {
+    if (emit_ts) {
         prof.tpool = &tpool;
         prof.spans.reserve(1024);
         active_prof_ = &prof;
@@ -2586,7 +3054,7 @@ void VkQwen4Model::forward_token(
 
             cmd_gemv(cmd_a, lw.ssm_out, cfg_.ssm_inner, N, d_gdn_y_.addr, d_block_out_.addr);
         } else {
-            record_qsa_block(cmd_a, lw, st, static_cast<int64_t>(pos_));
+            record_qsa_block(cmd_a, lw, st, static_cast<int64_t>(pos_), false, true);
         }
 
         ctx_->cmd_barrier_compute_to_compute(cmd_a);
@@ -2715,7 +3183,7 @@ void VkQwen4Model::forward_token(
         vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(single_cb)");
 
         if (emit_ts) {
-            tpool.reset(cmd_a, 0, trace ? 2048u : 88u);
+            tpool.reset(cmd_a, 0, emit_ts ? 2048u : 88u);
 
             uint32_t prev_q = q_cur++;
             tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prev_q);
@@ -2868,7 +3336,7 @@ void VkQwen4Model::forward_token(
             vk_check(vkBeginCommandBuffer(cmd_a, &cbbi), "vkBeginCommandBuffer(batch_a)");
 
             if (emit_ts && l == 0) {
-                tpool.reset(cmd_a, 0, trace ? 2048u : 176u);
+                tpool.reset(cmd_a, 0, emit_ts ? 2048u : 176u);
             }
 
             if (pending_gpu_moe) {
@@ -3157,7 +3625,7 @@ void VkQwen4Model::forward_token(
     }
 
     active_prof_ = nullptr;
-    if (trace && !prof.spans.empty()) {
+    if (emit_ts && !prof.spans.empty()) {
         const auto pticks = tpool.read_ticks(200, prof.next_q - 200u);
         double totals[static_cast<size_t>(DenseProfKind::Count)] = {};
         uint32_t counts[static_cast<size_t>(DenseProfKind::Count)] = {};
@@ -3166,39 +3634,46 @@ void VkQwen4Model::forward_token(
             const uint64_t t1 = pticks[sp.q1 - 200u];
             if (t1 >= t0) {
                 const size_t idx = static_cast<size_t>(sp.kind);
-                totals[idx] += tpool.ticks_to_ms(t1 - t0);
+                const double ms = tpool.ticks_to_ms(t1 - t0);
+                totals[idx] += ms;
                 ++counts[idx];
+                if (sp.kind == DenseProfKind::QSA_Dec) {
+                    qsa_attn_ms_accum_ += ms;
+                    ++qsa_attn_layer_calls_;
+                }
             }
         }
-        auto show = [&](DenseProfKind k, const char* lbl) {
-            const size_t i = static_cast<size_t>(k);
-            if (counts[i] > 0) std::printf(" %s=%.2f(%u)", lbl, totals[i], counts[i]);
-        };
-        std::printf("[dense-profile pos=%u compute_logits=%d total=%.2f ms]", pos_, compute_logits ? 1 : 0, gpu_dense_ms);
-        show(DenseProfKind::Q4_K, "Q4_K");
-        show(DenseProfKind::Q5_K, "Q5_K");
-        show(DenseProfKind::Q6_K_Trunk, "Q6_K_trunk");
-        show(DenseProfKind::Q6_K_Head, "Q6_K_head");
-        show(DenseProfKind::Q8_0, "Q8_0");
-        show(DenseProfKind::BF16, "BF16");
-        show(DenseProfKind::F32, "F32");
-        show(DenseProfKind::IQ4_XS, "IQ4_XS");
-        show(DenseProfKind::GDN, "GDN");
-        show(DenseProfKind::GDN_Scan, "GDN_s");
-        show(DenseProfKind::GDN_Norm, "GDN_n");
-        show(DenseProfKind::QSA, "QSA");
-        show(DenseProfKind::QSA_Idx1, "QSA_i1");
-        show(DenseProfKind::QSA_Idx2, "QSA_i2");
-        show(DenseProfKind::KV_P12, "KV_p12");
-        show(DenseProfKind::KV_P3, "KV_p3");
-        show(DenseProfKind::QSA_Dec, "QSA_dec");
-        show(DenseProfKind::RMSNorm, "RMSNorm");
-        show(DenseProfKind::HC, "HC");
-        show(DenseProfKind::HC_WriteRN, "HC_wrn");
-        show(DenseProfKind::HC_Down, "HC_dn");
-        show(DenseProfKind::HC_Up, "HC_up");
-        show(DenseProfKind::RouterSiLU, "RouterSiLU");
-        std::printf("\n");
+        if (trace) {
+            auto show = [&](DenseProfKind k, const char* lbl) {
+                const size_t i = static_cast<size_t>(k);
+                if (counts[i] > 0) std::printf(" %s=%.2f(%u)", lbl, totals[i], counts[i]);
+            };
+            std::printf("[dense-profile pos=%u compute_logits=%d total=%.2f ms]", pos_, compute_logits ? 1 : 0, gpu_dense_ms);
+            show(DenseProfKind::Q4_K, "Q4_K");
+            show(DenseProfKind::Q5_K, "Q5_K");
+            show(DenseProfKind::Q6_K_Trunk, "Q6_K_trunk");
+            show(DenseProfKind::Q6_K_Head, "Q6_K_head");
+            show(DenseProfKind::Q8_0, "Q8_0");
+            show(DenseProfKind::BF16, "BF16");
+            show(DenseProfKind::F32, "F32");
+            show(DenseProfKind::IQ4_XS, "IQ4_XS");
+            show(DenseProfKind::GDN, "GDN");
+            show(DenseProfKind::GDN_Scan, "GDN_s");
+            show(DenseProfKind::GDN_Norm, "GDN_n");
+            show(DenseProfKind::QSA, "QSA");
+            show(DenseProfKind::QSA_Idx1, "QSA_i1");
+            show(DenseProfKind::QSA_Idx2, "QSA_i2");
+            show(DenseProfKind::KV_P12, "KV_p12");
+            show(DenseProfKind::KV_P3, "KV_p3");
+            show(DenseProfKind::QSA_Dec, "QSA_dec");
+            show(DenseProfKind::RMSNorm, "RMSNorm");
+            show(DenseProfKind::HC, "HC");
+            show(DenseProfKind::HC_WriteRN, "HC_wrn");
+            show(DenseProfKind::HC_Down, "HC_dn");
+            show(DenseProfKind::HC_Up, "HC_up");
+            show(DenseProfKind::RouterSiLU, "RouterSiLU");
+            std::printf("\n");
+        }
     }
 
     if (compute_logits && logits_out != nullptr) {
@@ -3208,6 +3683,9 @@ void VkQwen4Model::forward_token(
     }
 
     pos_ += 1;
+    if (kv_mode_ != KvCacheMode::Int8G8 && (pos_ & (kInt4ChunkTokens - 1u)) == 0u) {
+        committed_q_len_ = pos_;
+    }
     pf_last_rows_ = 0;
 
     if (timings_out != nullptr) {
@@ -3660,16 +4138,25 @@ void VkQwen4Model::ensure_prefill_buffers() {
     pf_R_buf_off_        = pf_slab_.buffer_offset + off_R;
     if (kv_offload_ && rb_pf_stage_pt_.buffer == VK_NULL_HANDLE) {
         // Alias the 160 MiB contiguous dead region [pf_xn_, pf_xn_f16_, pf_hc_gate_raw_]
-        // (64 + 32 + 64 = 160 MiB = 32 pages x 5.0 MiB) during qsa_prefill_fa.
+        // (64 + 32 + 64 = 160 MiB >= 32 pages x 5.0 MiB int8 or 2.25/2.375 MiB int4) during qsa_prefill_fa.
         rb_pf_stage_pt_ = alloc_->alloc(MemoryPoolKind::ReBar, sizeof(KvPageTable), GgmlType::I8);
         auto* spt = static_cast<KvPageTable*>(rb_pf_stage_pt_.mapped);
         std::memset(spt, 0, sizeof(KvPageTable));
-        const uint64_t kq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
-        const uint64_t vq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
-        const uint64_t ks_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                              (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
-        const uint64_t vs_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                              (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+        uint64_t kq_b = 0, vq_b = 0, ks_b = 0, vs_b = 0;
+        if (kv_mode_ == KvCacheMode::Int8G8) {
+            kq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.head_dim;
+            vq_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * cfg_.v_head_dim;
+            ks_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                   (cfg_.head_dim / kKvQ8Group) * sizeof(uint16_t);
+            vs_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
+                   (cfg_.v_head_dim / kKvQ8Group) * sizeof(uint16_t);
+        } else {
+            const uint32_t v_csz = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+            kq_b = static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * cfg_.head_dim * sizeof(uint16_t);
+            vq_b = static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * cfg_.v_head_dim * sizeof(uint16_t);
+            ks_b = static_cast<uint64_t>(kKvPageTokens / 64u) * cfg_.n_head_kv * cfg_.head_dim * 4ull;
+            vs_b = static_cast<uint64_t>(kKvPageTokens / v_csz) * cfg_.n_head_kv * cfg_.v_head_dim * 4ull;
+        }
         const uint64_t pg_b = kq_b + vq_b + ks_b + vs_b;
         for (uint32_t pg = 0; pg < kKvMaxPages; ++pg) {
             const uint64_t pbase = pf_xn_addr_ + static_cast<uint64_t>(pg) * pg_b;
@@ -4243,7 +4730,8 @@ void VkQwen4Model::forward_prefill(
     std::vector<float>* logits_out,
     VkPrefillTimings* timings_out,
     bool trace,
-    std::vector<std::vector<float>>* row_logits) {
+    std::vector<std::vector<float>>* row_logits,
+    bool tentative_rows) {
     if (timings_out != nullptr) *timings_out = VkPrefillTimings{};
     if (token_ids.empty()) return;
 
@@ -4278,6 +4766,16 @@ void VkQwen4Model::forward_prefill(
     const auto t_ensure0 = clk::now();
     ensure_prefill_buffers();
     ensure_kv_capacity(pos_ + total_toks);
+    const bool pf_is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+    const bool pf_tentative_rows = tentative_rows || (row_logits != nullptr);
+    if (pf_is_int4) {
+        if (pos_ >= committed_q_len_ + kInt4ChunkTokens) {
+            flush_committed_int4_chunks_sync(true, false);
+        }
+        if (pf_tentative_rows) {
+            assert_int4_tail_bound(pos_, committed_q_len_, total_toks, "forward_prefill_rows");
+        }
+    }
     if (expert_cache_) {
         expert_cache_->flush_pending_promotions();
     }
@@ -4703,25 +5201,75 @@ void VkQwen4Model::forward_prefill(
                 cmd_coop_proj(cmd_a, lw.indexer_k_proj, pf_mixed_f16_addr_, B, N, cfg_.idx_dim,                       qsa_idx_k_raw, true);
                 if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 12u);
 
-                QsaPrefillPC qp{};
-                qp.q_full_ptr        = qsa_q_full;
-                qp.k_cur_ptr         = qsa_k_cur;
-                qp.v_cur_ptr         = qsa_v_cur;
-                qp.q_norm_ptr        = lw.attn_q_norm.addr;
-                qp.k_norm_ptr        = lw.attn_k_norm.addr;
-                qp.q_cur_ptr         = qsa_q_cur;
-                qp.page_table_ptr    = st.rb_kv_page_table.addr;
-                qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
-                qp.sel_blocks_ptr    = qsa_idx_sel;
-                qp.attn_out_ptr      = qsa_attn_out;
-                qp.pos               = pos0;
-                qp.n_tok             = B;
-                qp.mode              = 0u;
-                qp.eps               = cfg_.rms_eps;
-                qp.use_sparse        = 0u;
-                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
-                vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-                vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+                const uint32_t prev_committed = committed_q_len_;
+                const uint32_t new_committed = pf_tentative_rows
+                    ? prev_committed
+                    : ((pos0 + B) & ~(kInt4ChunkTokens - 1u));
+                const uint32_t n_new_chunks = (pf_is_int4 && new_committed > prev_committed)
+                    ? ((new_committed - prev_committed) / kInt4ChunkTokens) : 0u;
+                const uint32_t new_rem = (pos0 + B) - new_committed;
+                const uint32_t v_csz = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+                QsaPrefillInt4PC qp4{};
+                if (!pf_is_int4) {
+                    QsaPrefillPC qp{};
+                    qp.q_full_ptr        = qsa_q_full;
+                    qp.k_cur_ptr         = qsa_k_cur;
+                    qp.v_cur_ptr         = qsa_v_cur;
+                    qp.q_norm_ptr        = lw.attn_q_norm.addr;
+                    qp.k_norm_ptr        = lw.attn_k_norm.addr;
+                    qp.q_cur_ptr         = qsa_q_cur;
+                    qp.page_table_ptr    = st.rb_kv_page_table.addr;
+                    qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+                    qp.sel_blocks_ptr    = qsa_idx_sel;
+                    qp.attn_out_ptr      = qsa_attn_out;
+                    qp.pos               = pos0;
+                    qp.n_tok             = B;
+                    qp.mode              = 0u;
+                    qp.eps               = cfg_.rms_eps;
+                    qp.use_sparse        = 0u;
+                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+                    vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                    vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+                } else {
+                    if (n_new_chunks == 0u) {
+                        assert_int4_tail_bound(pos0, prev_committed, B, "forward_prefill_inline_tail");
+                    }
+                    qp4.q_full_ptr        = qsa_q_full;
+                    qp4.k_cur_ptr         = qsa_k_cur;
+                    qp4.v_cur_ptr         = qsa_v_cur;
+                    qp4.q_norm_ptr        = lw.attn_q_norm.addr;
+                    qp4.k_norm_ptr        = lw.attn_k_norm.addr;
+                    qp4.q_cur_ptr         = qsa_q_cur;
+                    qp4.page_table_ptr    = st.rb_kv_page_table.addr;
+                    qp4.k_tail_ptr        = st.k_tail.addr;
+                    qp4.v_tail_ptr        = st.v_tail.addr;
+                    qp4.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+                    qp4.sel_blocks_ptr    = qsa_idx_sel;
+                    qp4.attn_out_ptr      = qsa_attn_out;
+                    qp4.pos               = pos0;
+                    qp4.n_tok             = B;
+                    qp4.committed_q_len   = new_committed;
+                    qp4.mode              = 0u;
+                    qp4.use_sparse        = 0u;
+                    qp4.v_chunk_size      = v_csz;
+                    qp4.write_tail_start  = (n_new_chunks == 0u) ? pos0 : 0xFFFFFFFFu;
+                    qp4.eps               = cfg_.rms_eps;
+                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_int4.pipeline);
+                    vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp4), &qp4);
+                    vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+                    if (n_new_chunks > 0u) {
+                        ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                        cmd_encode_int4_chunks(cmd_a, st, prev_committed / kInt4ChunkTokens, n_new_chunks,
+                                               pos0, B, qsa_k_cur, qsa_v_cur);
+                        if (new_rem > 0u) {
+                            qp4.mode = 3u;
+                            qp4.write_tail_start = new_committed;
+                            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_int4.pipeline);
+                            vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp4), &qp4);
+                            vkCmdDispatch(cmd_a, cfg_.n_head_kv, new_rem, 1);
+                        }
+                    }
+                }
 
                 const uint32_t idx_max_blocks = std::min<uint32_t>(
                     kKvMaxPages * (kKvPageTokens / cfg_.idx_block),
@@ -4793,59 +5341,100 @@ void VkQwen4Model::forward_prefill(
 
                 static const bool qsa_gqa8 = (env_u32_hex_or_dec("QWEN4_QSA_GQA8", 1u) != 0u);
                 static const bool qsa_fa = (env_u32_hex_or_dec("QWEN4_QSA_FA", 1u) != 0u);
-                const bool use_fa = qsa_fa && (B >= 8u) && (pipes_.qsa_prefill_fa.pipeline != VK_NULL_HANDLE);
+                const bool use_fa = !pf_is_int4
+                    ? (qsa_fa && (B >= 8u) && (pipes_.qsa_prefill_fa.pipeline != VK_NULL_HANDLE))
+                    : (qsa_fa && !pf_tentative_rows && (B >= 8u) && (pipes_.qsa_prefill_fa_int4.pipeline != VK_NULL_HANDLE));
+                VkDeviceAddress active_pt = st.rb_kv_page_table.addr;
                 // Stage this QSA layer's host-RAM K/V pages into the dead 160 MiB [pf_xn_..pf_hc_gate_raw_]
                 // VRAM scratch region via sequential DMA so qsa_prefill_fa reads at full VRAM bandwidth.
-                if (kv_offload_ && (B >= 8u) && rb_pf_stage_pt_.buffer != VK_NULL_HANDLE &&
-                    (pf_hc_down_addr_ - pf_xn_addr_) >= (static_cast<uint64_t>(kKvMaxPages) * 5ull * kMiB)) {
+                const uint64_t pg_b = pf_is_int4
+                    ? (static_cast<uint64_t>(kKvPageTokens / 4u) * cfg_.n_head_kv * (cfg_.head_dim + cfg_.v_head_dim) * sizeof(uint16_t) +
+                       static_cast<uint64_t>(kKvPageTokens / 64u) * cfg_.n_head_kv * cfg_.head_dim * 4ull +
+                       static_cast<uint64_t>(kKvPageTokens / v_csz) * cfg_.n_head_kv * cfg_.v_head_dim * 4ull)
+                    : (static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * (cfg_.head_dim + cfg_.v_head_dim) +
+                       static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv * ((cfg_.head_dim + cfg_.v_head_dim) / kKvQ8Group) * sizeof(uint16_t));
+                if (kv_offload_ && use_fa && (B >= 8u) && rb_pf_stage_pt_.buffer != VK_NULL_HANDLE &&
+                    (pf_hc_down_addr_ - pf_xn_addr_) >= (static_cast<uint64_t>(kKvMaxPages) * pg_b)) {
                     uint32_t qsa_layer_ord = 0u;
                     for (uint32_t li = 0u; li < l; ++li) {
                         if (!layers_[li].is_recurrent) ++qsa_layer_ord;
                     }
                     const uint32_t active_pages = std::min<uint32_t>(
-                        allocated_kv_pages_, div_ceil(pos0 + B, kKvPageTokens));
-                    const uint64_t pg_b = static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                                          (cfg_.head_dim + cfg_.v_head_dim) +
-                                          static_cast<uint64_t>(kKvPageTokens) * cfg_.n_head_kv *
-                                          ((cfg_.head_dim + cfg_.v_head_dim) / kKvQ8Group) * sizeof(uint16_t);
-                    const uint64_t src_off = static_cast<uint64_t>(qsa_layer_ord) * pg_b;
-                    const uint64_t dst_base = (pf_xn_addr_ - pf_slab_.addr) + pf_slab_.buffer_offset;
-                    {
-                        VkMemoryBarrier2 mb{};
-                        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-                        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                        mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-                        mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-                        mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                        VkDependencyInfo dep{};
-                        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-                        dep.memoryBarrierCount = 1;
-                        dep.pMemoryBarriers = &mb;
-                        vkCmdPipelineBarrier2(cmd_a, &dep);
+                        allocated_kv_pages_,
+                        pf_is_int4
+                            ? ((new_committed > 0u) ? div_ceil(new_committed, kKvPageTokens) : 0u)
+                            : div_ceil(pos0 + B, kKvPageTokens));
+                    if (active_pages > 0u) {
+                        const uint64_t src_off = static_cast<uint64_t>(qsa_layer_ord) * pg_b;
+                        const uint64_t dst_base = (pf_xn_addr_ - pf_slab_.addr) + pf_slab_.buffer_offset;
+                        {
+                            VkMemoryBarrier2 mb{};
+                            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+                            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+                            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                            VkDependencyInfo dep{};
+                            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                            dep.memoryBarrierCount = 1;
+                            dep.pMemoryBarriers = &mb;
+                            vkCmdPipelineBarrier2(cmd_a, &dep);
+                        }
+                        for (uint32_t pg = 0u; pg < active_pages; ++pg) {
+                            VkBufferCopy cp{};
+                            cp.srcOffset = kv_host_page_slabs_[pg].buffer_offset + src_off;
+                            cp.dstOffset = dst_base + static_cast<uint64_t>(pg) * pg_b;
+                            cp.size = pg_b;
+                            vkCmdCopyBuffer(cmd_a, kv_host_page_slabs_[pg].buffer, pf_slab_.buffer, 1, &cp);
+                        }
+                        ctx_->cmd_barrier_transfer_to_compute(cmd_a);
+                        active_pt = rb_pf_stage_pt_.addr;
                     }
-                    for (uint32_t pg = 0u; pg < active_pages; ++pg) {
-                        VkBufferCopy cp{};
-                        cp.srcOffset = kv_host_page_slabs_[pg].buffer_offset + src_off;
-                        cp.dstOffset = dst_base + static_cast<uint64_t>(pg) * pg_b;
-                        cp.size = pg_b;
-                        vkCmdCopyBuffer(cmd_a, kv_host_page_slabs_[pg].buffer, pf_slab_.buffer, 1, &cp);
-                    }
-                    ctx_->cmd_barrier_transfer_to_compute(cmd_a);
-                    qp.page_table_ptr = rb_pf_stage_pt_.addr;
                 }
-                if (use_fa) {
-                    qp.mode = 0u;
-                    qp.use_sparse = use_sparse ? 1u : 0u;
-                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_fa.pipeline);
-                    vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_fa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-                    vkCmdDispatch(cmd_a, cfg_.n_head_kv, use_sparse ? B : div_ceil(B, 2u), 1);
+                if (!pf_is_int4) {
+                    QsaPrefillPC qp{};
+                    qp.q_full_ptr        = qsa_q_full;
+                    qp.k_cur_ptr         = qsa_k_cur;
+                    qp.v_cur_ptr         = qsa_v_cur;
+                    qp.q_norm_ptr        = lw.attn_q_norm.addr;
+                    qp.k_norm_ptr        = lw.attn_k_norm.addr;
+                    qp.q_cur_ptr         = qsa_q_cur;
+                    qp.page_table_ptr    = active_pt;
+                    qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+                    qp.sel_blocks_ptr    = qsa_idx_sel;
+                    qp.attn_out_ptr      = qsa_attn_out;
+                    qp.pos               = pos0;
+                    qp.n_tok             = B;
+                    qp.eps               = cfg_.rms_eps;
+                    if (use_fa) {
+                        qp.mode = 0u;
+                        qp.use_sparse = use_sparse ? 1u : 0u;
+                        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_fa.pipeline);
+                        vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_fa.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                        vkCmdDispatch(cmd_a, cfg_.n_head_kv, use_sparse ? B : div_ceil(B, 2u), 1);
+                    } else {
+                        const bool use_gqa8 = qsa_gqa8 && (B >= 8u);
+                        qp.mode = use_gqa8 ? 2u : 1u;
+                        qp.use_sparse = use_sparse ? 1u : 0u;
+                        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+                        vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                        vkCmdDispatch(cmd_a, use_gqa8 ? cfg_.n_head_kv : cfg_.n_head, B, 1);
+                    }
                 } else {
-                    const bool use_gqa8 = qsa_gqa8 && (B >= 8u);
-                    qp.mode = use_gqa8 ? 2u : 1u;
-                    qp.use_sparse = use_sparse ? 1u : 0u;
-                    vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
-                    vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-                    vkCmdDispatch(cmd_a, use_gqa8 ? cfg_.n_head_kv : cfg_.n_head, B, 1);
+                    qp4.page_table_ptr  = active_pt;
+                    qp4.committed_q_len = new_committed;
+                    qp4.use_sparse      = use_sparse ? 1u : 0u;
+                    if (use_fa) {
+                        qp4.mode = 0u;
+                        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_fa_int4.pipeline);
+                        vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_fa_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp4), &qp4);
+                        vkCmdDispatch(cmd_a, cfg_.n_head_kv, use_sparse ? B : div_ceil(B, 2u), 1);
+                    } else {
+                        qp4.mode = 1u;
+                        vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_int4.pipeline);
+                        vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp4), &qp4);
+                        vkCmdDispatch(cmd_a, cfg_.n_head, B, 1);
+                    }
                 }
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
                 if (do_pf_prof) tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 19u);
@@ -5887,6 +6476,9 @@ void VkQwen4Model::forward_prefill(
         }
 
         pos_ += B;
+        if (pf_is_int4 && !pf_tentative_rows) {
+            committed_q_len_ = pos_ & ~(kInt4ChunkTokens - 1u);
+        }
         pf_last_rows_ = B;
     }
 
@@ -6027,6 +6619,13 @@ void VkQwen4Model::forward_verify(
 
     ensure_prefill_buffers();
     ensure_kv_capacity(pos_ + B);
+    const bool vf_is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+    if (vf_is_int4) {
+        if (pos_ >= committed_q_len_ + kInt4ChunkTokens) {
+            flush_committed_int4_chunks_sync(true, false);
+        }
+        assert_int4_tail_bound(pos_, committed_q_len_, B, "forward_verify");
+    }
     uint64_t pub_val = 0ull;
     if (expert_cache_) {
         pub_val = expert_cache_->publish_completed_transfers();
@@ -6118,14 +6717,14 @@ void VkQwen4Model::forward_verify(
 
     const bool emit_ts = (profile_timestamps_ || trace);
     DenseProfiler prof{};
-    if (trace) {
+    if (emit_ts) {
         prof.tpool = &tpool;
         prof.spans.reserve(1024);
         active_prof_ = &prof;
     }
     uint32_t prev_q = 0;
     if (emit_ts) {
-        tpool.reset(cmd_a, 0, trace ? 2048u : 140u);
+        tpool.reset(cmd_a, 0, emit_ts ? 2048u : 140u);
         prev_q = q_cur++;
         tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, prev_q);
     }
@@ -6343,24 +6942,52 @@ void VkQwen4Model::forward_verify(
 
             const uint32_t pq_qsa0 = active_prof_ ? active_prof_->mark(cmd_a) : 0u;
             QsaPrefillPC qp{};
-            qp.q_full_ptr        = qsa_q_full;
-            qp.k_cur_ptr         = qsa_k_cur;
-            qp.v_cur_ptr         = qsa_v_cur;
-            qp.q_norm_ptr        = lw.attn_q_norm.addr;
-            qp.k_norm_ptr        = lw.attn_k_norm.addr;
-            qp.q_cur_ptr         = qsa_q_cur;
-            qp.page_table_ptr    = st.rb_kv_page_table.addr;
-            qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
-            qp.sel_blocks_ptr    = qsa_idx_sel;
-            qp.attn_out_ptr      = qsa_attn_out;
-            qp.pos               = pos0;
-            qp.n_tok             = B;
-            qp.mode              = 0u;
-            qp.eps               = cfg_.rms_eps;
-            qp.use_sparse        = 0u;
-            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
-            vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-            vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+            QsaPrefillInt4PC qp4{};
+            if (!vf_is_int4) {
+                qp.q_full_ptr        = qsa_q_full;
+                qp.k_cur_ptr         = qsa_k_cur;
+                qp.v_cur_ptr         = qsa_v_cur;
+                qp.q_norm_ptr        = lw.attn_q_norm.addr;
+                qp.k_norm_ptr        = lw.attn_k_norm.addr;
+                qp.q_cur_ptr         = qsa_q_cur;
+                qp.page_table_ptr    = st.rb_kv_page_table.addr;
+                qp.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+                qp.sel_blocks_ptr    = qsa_idx_sel;
+                qp.attn_out_ptr      = qsa_attn_out;
+                qp.pos               = pos0;
+                qp.n_tok             = B;
+                qp.mode              = 0u;
+                qp.eps               = cfg_.rms_eps;
+                qp.use_sparse        = 0u;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+            } else {
+                // Tentative verify tokens go strictly into FP16 ring tail (ZERO encode before accept).
+                qp4.q_full_ptr        = qsa_q_full;
+                qp4.k_cur_ptr         = qsa_k_cur;
+                qp4.v_cur_ptr         = qsa_v_cur;
+                qp4.q_norm_ptr        = lw.attn_q_norm.addr;
+                qp4.k_norm_ptr        = lw.attn_k_norm.addr;
+                qp4.q_cur_ptr         = qsa_q_cur;
+                qp4.page_table_ptr    = st.rb_kv_page_table.addr;
+                qp4.k_tail_ptr        = st.k_tail.addr;
+                qp4.v_tail_ptr        = st.v_tail.addr;
+                qp4.rope_inv_freq_ptr = d_rope_inv_freq_.addr;
+                qp4.sel_blocks_ptr    = qsa_idx_sel;
+                qp4.attn_out_ptr      = qsa_attn_out;
+                qp4.pos               = pos0;
+                qp4.n_tok             = B;
+                qp4.committed_q_len   = committed_q_len_;
+                qp4.mode              = 0u;
+                qp4.use_sparse        = 0u;
+                qp4.v_chunk_size      = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+                qp4.write_tail_start  = pos0;
+                qp4.eps               = cfg_.rms_eps;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_int4.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp4), &qp4);
+                vkCmdDispatch(cmd_a, cfg_.n_head + cfg_.n_head_kv, B, 1);
+            }
 
             const uint32_t idx_max_blocks = std::min<uint32_t>(
                 kKvMaxPages * (kKvPageTokens / cfg_.idx_block),
@@ -6412,11 +7039,19 @@ void VkQwen4Model::forward_verify(
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
             }
 
-            qp.mode = 1u;
-            qp.use_sparse = use_sparse ? 1u : 0u;
-            vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
-            vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
-            vkCmdDispatch(cmd_a, cfg_.n_head, B, 1);
+            if (!vf_is_int4) {
+                qp.mode = 1u;
+                qp.use_sparse = use_sparse ? 1u : 0u;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.qsa_prefill.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp), &qp);
+                vkCmdDispatch(cmd_a, cfg_.n_head, B, 1);
+            } else {
+                qp4.mode = 1u;
+                qp4.use_sparse = use_sparse ? 1u : 0u;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_prefill_int4.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.qsa_prefill_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qp4), &qp4);
+                vkCmdDispatch(cmd_a, cfg_.n_head, B, 1);
+            }
             if (active_prof_) active_prof_->add(pq_qsa0, active_prof_->mark(cmd_a), DenseProfKind::QSA);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
 
@@ -6731,7 +7366,7 @@ void VkQwen4Model::forward_verify(
     pf_last_rows_ = B;
 
     active_prof_ = nullptr;
-    if (trace && !prof.spans.empty()) {
+    if (emit_ts && !prof.spans.empty()) {
         const auto pticks = tpool.read_ticks(200, prof.next_q - 200u);
         double totals[static_cast<size_t>(DenseProfKind::Count)] = {};
         uint32_t counts[static_cast<size_t>(DenseProfKind::Count)] = {};
@@ -6740,33 +7375,40 @@ void VkQwen4Model::forward_verify(
             const uint64_t t1 = pticks[sp.q1 - 200u];
             if (t1 >= t0) {
                 const size_t idx = static_cast<size_t>(sp.kind);
-                totals[idx] += tpool.ticks_to_ms(t1 - t0);
+                const double ms = tpool.ticks_to_ms(t1 - t0);
+                totals[idx] += ms;
                 ++counts[idx];
+                if (sp.kind == DenseProfKind::QSA_Dec) {
+                    qsa_attn_ms_accum_ += ms;
+                    ++qsa_attn_layer_calls_;
+                }
             }
         }
-        auto show = [&](DenseProfKind k, const char* lbl) {
-            const size_t i = static_cast<size_t>(k);
-            if (counts[i] > 0) std::printf(" %s=%.2f(%u)", lbl, totals[i], counts[i]);
-        };
-        std::printf("[verify-dense-profile pos=%u B=%u]", pos0, B);
-        show(DenseProfKind::Q4_K, "Q4_K");
-        show(DenseProfKind::Q5_K, "Q5_K");
-        show(DenseProfKind::Q6_K_Trunk, "Q6_K_trunk");
-        show(DenseProfKind::Q6_K_Head, "Q6_K_head");
-        show(DenseProfKind::Q8_0, "Q8_0");
-        show(DenseProfKind::BF16, "BF16");
-        show(DenseProfKind::F32, "F32");
-        show(DenseProfKind::IQ4_XS, "IQ4_XS");
-        show(DenseProfKind::GDN, "GDN");
-        show(DenseProfKind::GDN_Scan, "GDN_s");
-        show(DenseProfKind::GDN_Norm, "GDN_n");
-        show(DenseProfKind::QSA, "QSA");
-        show(DenseProfKind::HC, "HC");
-        show(DenseProfKind::HC_WriteRN, "HC_wrn");
-        show(DenseProfKind::HC_Down, "HC_dn");
-        show(DenseProfKind::HC_Up, "HC_up");
-        show(DenseProfKind::RouterSiLU, "RouterSiLU");
-        std::printf("\n");
+        if (trace) {
+            auto show = [&](DenseProfKind k, const char* lbl) {
+                const size_t i = static_cast<size_t>(k);
+                if (counts[i] > 0) std::printf(" %s=%.2f(%u)", lbl, totals[i], counts[i]);
+            };
+            std::printf("[verify-dense-profile pos=%u B=%u]", pos0, B);
+            show(DenseProfKind::Q4_K, "Q4_K");
+            show(DenseProfKind::Q5_K, "Q5_K");
+            show(DenseProfKind::Q6_K_Trunk, "Q6_K_trunk");
+            show(DenseProfKind::Q6_K_Head, "Q6_K_head");
+            show(DenseProfKind::Q8_0, "Q8_0");
+            show(DenseProfKind::BF16, "BF16");
+            show(DenseProfKind::F32, "F32");
+            show(DenseProfKind::IQ4_XS, "IQ4_XS");
+            show(DenseProfKind::GDN, "GDN");
+            show(DenseProfKind::GDN_Scan, "GDN_s");
+            show(DenseProfKind::GDN_Norm, "GDN_n");
+            show(DenseProfKind::QSA, "QSA");
+            show(DenseProfKind::HC, "HC");
+            show(DenseProfKind::HC_WriteRN, "HC_wrn");
+            show(DenseProfKind::HC_Down, "HC_dn");
+            show(DenseProfKind::HC_Up, "HC_up");
+            show(DenseProfKind::RouterSiLU, "RouterSiLU");
+            std::printf("\n");
+        }
     }
 
     if (timings_out != nullptr) {
@@ -6822,11 +7464,16 @@ void VkQwen4Model::forward_prefill_rows(const std::vector<int32_t>& token_ids,
         forward_verify(token_ids, row_logits, logits_out, timings_out, row_argmax_out, trace);
         return;
     }
-    forward_prefill(token_ids, true, logits_out, timings_out, trace, row_logits);
-    if (row_argmax_out != nullptr && row_logits != nullptr) {
-        row_argmax_out->resize(row_logits->size());
-        for (size_t i = 0; i < row_logits->size(); ++i) {
-            const auto& v = (*row_logits)[i];
+    std::vector<std::vector<float>> local_row_logits;
+    std::vector<std::vector<float>>* eff_row_logits = row_logits;
+    if (eff_row_logits == nullptr && row_argmax_out != nullptr) {
+        eff_row_logits = &local_row_logits;
+    }
+    forward_prefill(token_ids, true, logits_out, timings_out, trace, eff_row_logits, /*tentative_rows=*/true);
+    if (row_argmax_out != nullptr && eff_row_logits != nullptr) {
+        row_argmax_out->resize(eff_row_logits->size());
+        for (size_t i = 0; i < eff_row_logits->size(); ++i) {
+            const auto& v = (*eff_row_logits)[i];
             int32_t best = 0;
             float bv = -std::numeric_limits<float>::infinity();
             for (size_t j = 0; j < v.size(); ++j) {
@@ -6952,7 +7599,7 @@ void VkQwen4Model::record_mtp_step_body(
     cmd_hc_read(cmd, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
                 true, d_mixed_dev_.addr);
     ctx_->cmd_barrier_compute_to_compute(cmd);
-    record_qsa_block(cmd, lw, st, pos);
+    record_qsa_block(cmd, lw, st, pos, /*is_mtp=*/true, /*allow_int4_flush=*/false);
     ++mtp_pos_;
     ctx_->cmd_barrier_compute_to_compute(cmd);
     cmd_hc_write_rms_norm(cmd, d_R_.addr, d_block_out_.addr, inject_addr,
@@ -7130,6 +7777,13 @@ void VkQwen4Model::draft_mtp_steps(
     if (K > kSpecMaxRows) {
         throw std::runtime_error("draft_mtp_steps: K exceeds kSpecMaxRows");
     }
+    if (kv_mode_ != KvCacheMode::Int8G8) {
+        if (mtp_pos_ >= mtp_committed_q_len_ + kInt4ChunkTokens) {
+            flush_committed_int4_chunks_sync(false, true);
+        }
+        assert_int4_tail_bound(mtp_pos_, mtp_committed_q_len_, K, "draft_mtp_steps");
+    }
+    ensure_kv_capacity(std::max(pos_, mtp_pos_ + K));
 
     const VkLayerWeights& lw = layers_[mtp_layer_index_];
     const bool gpu_mtp_ok = !force_cpu_fallback &&
@@ -7156,6 +7810,8 @@ void VkQwen4Model::draft_mtp_steps(
                     snap_prev_tokens_[0] = prev_tokens_[0];
                     snap_prev_tokens_[1] = prev_tokens_[1];
                     snap_mtp_pos_ = mtp_pos_;
+                    snap_committed_q_len_ = committed_q_len_;
+                    snap_mtp_committed_q_len_ = mtp_committed_q_len_;
                 }
             }
             int32_t best = 0;
@@ -7218,6 +7874,8 @@ void VkQwen4Model::draft_mtp_steps(
         snap_pos_ = pos_;
         snap_prev_tokens_[0] = prev_tokens_[0];
         snap_prev_tokens_[1] = prev_tokens_[1];
+        snap_committed_q_len_ = committed_q_len_;
+        snap_mtp_committed_q_len_ = mtp_committed_q_len_;
     }
 
     for (uint32_t k = 0; k < K; ++k) {
@@ -7258,6 +7916,7 @@ void VkQwen4Model::draft_mtp_steps(
                 }
             }
             snap_mtp_pos_ = mtp_pos_;
+            snap_mtp_committed_q_len_ = mtp_committed_q_len_;
         }
     }
 
@@ -7354,12 +8013,18 @@ void VkQwen4Model::catchup_mtp_batch(
     }
 
     const uint64_t pub_val = expert_cache_->publish_completed_transfers();
+    const bool is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+    if (is_int4 && restore_verify_row_idx < 0) {
+        flush_committed_int4_chunks_sync(true, true);
+    }
 
     const bool emit_ts = profile_timestamps_;
     TimestampQueryPool& tpool = cmd_state_->tpool;
     uint32_t pos_idx = 0;
     while (pos_idx < count) {
         const uint32_t chunk = std::min<uint32_t>(kSpecMaxRows, count - pos_idx);
+        const uint32_t expected_mtp_pos = (pos_idx == 0u && restore_verify_row_idx >= 0) ? snap_mtp_pos_ : mtp_pos_;
+        ensure_kv_capacity(std::max(pos_, expected_mtp_pos + chunk));
         VkCommandBuffer cmd = cmd_state_->cmd_a;
         uint32_t q_cur = 0;
         uint32_t qr0 = 0, qr1 = 0;
@@ -7391,12 +8056,56 @@ void VkQwen4Model::catchup_mtp_batch(
                 }
             }
             ctx_->cmd_barrier_transfer_to_compute(cmd);
-            if (emit_ts) { qr1 = q_cur++; tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qr1); }
             pos_ = snap_pos_ + row_idx + 1u;
             prev_tokens_[0] = verify_prev_tokens_[row_idx][0];
             prev_tokens_[1] = verify_prev_tokens_[row_idx][1];
             mtp_pos_ = snap_mtp_pos_;
             pf_last_rows_ = row_idx + 1u;
+            if (is_int4) {
+                committed_q_len_ = snap_committed_q_len_;
+                mtp_committed_q_len_ = snap_mtp_committed_q_len_;
+                if (kv_offload_) {
+                    for (uint32_t li = 0; li < cfg_.n_trunk_layers; ++li) {
+                        if (!layers_[li].is_recurrent) cmd_invalidate_int4_hot(cmd, states_[li], committed_q_len_ >> 2u);
+                    }
+                    cmd_invalidate_int4_hot(cmd, states_[mtp_layer_index_], mtp_committed_q_len_ >> 2u);
+                    ctx_->cmd_barrier_compute_to_compute(cmd);
+                }
+                if (pos_ >= committed_q_len_ + kInt4ChunkTokens) {
+                    const uint32_t tn = (pos_ - committed_q_len_) / kInt4ChunkTokens;
+                    const uint32_t tch0 = committed_q_len_ / kInt4ChunkTokens;
+                    for (uint32_t li = 0; li < cfg_.n_trunk_layers; ++li) {
+                        if (!layers_[li].is_recurrent) cmd_encode_int4_chunks(cmd, states_[li], tch0, tn);
+                    }
+                    committed_q_len_ += tn * kInt4ChunkTokens;
+                }
+                if (mtp_pos_ >= mtp_committed_q_len_ + kInt4ChunkTokens) {
+                    const uint32_t mn = (mtp_pos_ - mtp_committed_q_len_) / kInt4ChunkTokens;
+                    cmd_encode_int4_chunks(cmd, states_[mtp_layer_index_],
+                                           mtp_committed_q_len_ / kInt4ChunkTokens, mn);
+                    mtp_committed_q_len_ += mn * kInt4ChunkTokens;
+                }
+            } else if (kv_offload_) {
+                const uint32_t min_blk = pos_ >> 2u;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+                for (uint32_t li = 0; li < states_.size(); ++li) {
+                    const auto& st = states_[li];
+                    if (st.rb_kv_hot_desc.addr == 0ull) continue;
+                    KvPromotePC pp{};
+                    pp.hot_desc_ptr = st.rb_kv_hot_desc.addr;
+                    pp.max_blocks   = kv_hot_max_blocks_;
+                    pp.min_block    = (li >= cfg_.n_trunk_layers) ? (mtp_pos_ >> 2u) : min_blk;
+                    pp.mode         = 1u;
+                    pp.hot_blocks   = kv_hot_blocks_;
+                    vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                    vkCmdDispatch(cmd, 1, 1, 1);
+                }
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+            }
+            if (emit_ts) { qr1 = q_cur++; tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qr1); }
+        }
+        if (is_int4) {
+            assert_int4_tail_bound(mtp_pos_, mtp_committed_q_len_, chunk, "catchup_mtp_batch");
         }
         for (uint32_t i = 0; i < chunk; ++i) {
             record_mtp_step_body(cmd, i, 0ull, static_cast<uint32_t>(token_ids[pos_idx + i]),
@@ -7404,6 +8113,12 @@ void VkQwen4Model::catchup_mtp_batch(
                                  /*use_draft_vocab=*/false, /*gpu_moe=*/true, i,
                                  emit_ts ? &tpool : nullptr, emit_ts ? &q_cur : nullptr,
                                  &qt0[i], &qm0[i], &qm1[i], nullptr, &qend[i]);
+        }
+        if (is_int4 && mtp_pos_ >= mtp_committed_q_len_ + kInt4ChunkTokens) {
+            const uint32_t mn = (mtp_pos_ - mtp_committed_q_len_) / kInt4ChunkTokens;
+            cmd_encode_int4_chunks(cmd, states_[mtp_layer_index_],
+                                   mtp_committed_q_len_ / kInt4ChunkTokens, mn);
+            mtp_committed_q_len_ += mn * kInt4ChunkTokens;
         }
         {
             VkMemoryBarrier2 mb{};
@@ -7468,6 +8183,21 @@ void VkQwen4Model::restore_mtp_snapshot() {
     }
     if (!any) {
         mtp_pos_ = snap_mtp_pos_;
+        if (kv_mode_ != KvCacheMode::Int8G8) {
+            mtp_committed_q_len_ = snap_mtp_committed_q_len_;
+            if (kv_offload_ && mtp_available()) {
+                VkCommandBuffer cmd = cmd_state_->cmd_a;
+                vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(restore_mtp_inv)");
+                VkCommandBufferBeginInfo cbbi{};
+                cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(restore_mtp_inv)");
+                cmd_invalidate_int4_hot(cmd, states_[mtp_layer_index_], mtp_pos_ >> 2u);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+                vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore_mtp_inv)");
+                ctx_->submit_and_wait(cmd);
+            }
+        }
         return;
     }
     VkCommandBuffer cmd = cmd_state_->cmd_a;
@@ -7487,15 +8217,29 @@ void VkQwen4Model::restore_mtp_snapshot() {
         vkCmdCopyBuffer(cmd, d_snap_.buffer, r.src->buffer, 1, &c);
     }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
+    mtp_pos_ = snap_mtp_pos_;
+    if (kv_mode_ != KvCacheMode::Int8G8) {
+        mtp_committed_q_len_ = snap_mtp_committed_q_len_;
+        if (kv_offload_ && mtp_available()) {
+            cmd_invalidate_int4_hot(cmd, states_[mtp_layer_index_], mtp_committed_q_len_ >> 2u);
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+    }
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore_mtp_snapshot)");
     ctx_->submit_and_wait(cmd);
-    mtp_pos_ = snap_mtp_pos_;
 }
 
 void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr,
                                     bool compute_logits, std::vector<float>* logits_out,
                                     VkForwardTimings* timings_out) {
     if (!mtp_available()) throw std::runtime_error("VkQwen4Model: MTP head is not loaded");
+    if (kv_mode_ != KvCacheMode::Int8G8) {
+        if (!compute_logits && mtp_pos_ >= mtp_committed_q_len_ + kInt4ChunkTokens) {
+            flush_committed_int4_chunks_sync(false, true);
+        }
+        assert_int4_tail_bound(mtp_pos_, mtp_committed_q_len_, 1u, "forward_mtp_token");
+    }
+    ensure_kv_capacity(std::max(pos_, mtp_pos_ + 1u));
     using clk = std::chrono::steady_clock;
     const auto t_total0 = clk::now();
 
@@ -7568,7 +8312,7 @@ void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr
     cmd_hc_read(cmd, d_R_.addr, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
                 true, d_mixed_dev_.addr);
     ctx_->cmd_barrier_compute_to_compute(cmd);
-    record_qsa_block(cmd, lw, st, pos);
+    record_qsa_block(cmd, lw, st, pos, /*is_mtp=*/true, /*allow_int4_flush=*/!compute_logits);
     ctx_->cmd_barrier_compute_to_compute(cmd);
     cmd_hc_write_rms_norm(cmd, d_R_.addr, d_block_out_.addr, inject_addr,
                           lw.hc_ffn_norm.addr, d_xn_.addr, 0u);
@@ -7711,6 +8455,9 @@ void VkQwen4Model::forward_mtp_token(int32_t token_id, VkDeviceAddress seed_addr
         timings_out->gpu_wall_ms = timings_out->total_ms;
     }
     ++mtp_pos_;
+    if (kv_mode_ != KvCacheMode::Int8G8 && !compute_logits && (mtp_pos_ & (kInt4ChunkTokens - 1u)) == 0u) {
+        mtp_committed_q_len_ = mtp_pos_;
+    }
 }
 
 void VkQwen4Model::copy_prefill_row_to_seed(uint32_t row) {
@@ -7971,6 +8718,8 @@ void VkQwen4Model::snapshot_mtp_state() {
     snap_prev_tokens_[0] = prev_tokens_[0];
     snap_prev_tokens_[1] = prev_tokens_[1];
     snap_mtp_pos_ = mtp_pos_;
+    snap_committed_q_len_ = committed_q_len_;
+    snap_mtp_committed_q_len_ = mtp_committed_q_len_;
 }
 
 void VkQwen4Model::snapshot_state() {
@@ -8009,6 +8758,8 @@ void VkQwen4Model::snapshot_state() {
     snap_prev_tokens_[0] = prev_tokens_[0];
     snap_prev_tokens_[1] = prev_tokens_[1];
     snap_mtp_pos_ = mtp_pos_;
+    snap_committed_q_len_ = committed_q_len_;
+    snap_mtp_committed_q_len_ = mtp_committed_q_len_;
 }
 
 void VkQwen4Model::restore_state() {
@@ -8029,17 +8780,30 @@ void VkQwen4Model::restore_state() {
         vkCmdCopyBuffer(cmd, d_snap_.buffer, r.src->buffer, 1, &c);
     }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
-    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore)");
-    ctx_->submit_and_wait(cmd);
     pos_ = snap_pos_;
     prev_tokens_[0] = snap_prev_tokens_[0];
     prev_tokens_[1] = snap_prev_tokens_[1];
     mtp_pos_ = snap_mtp_pos_;
+    if (kv_mode_ != KvCacheMode::Int8G8) {
+        committed_q_len_ = snap_committed_q_len_;
+        mtp_committed_q_len_ = snap_mtp_committed_q_len_;
+        if (kv_offload_) {
+            for (uint32_t li = 0; li < states_.size(); ++li) {
+                if (layers_[li].is_recurrent) continue;
+                const uint32_t mb = (li >= cfg_.n_trunk_layers) ? (mtp_committed_q_len_ >> 2u) : (committed_q_len_ >> 2u);
+                cmd_invalidate_int4_hot(cmd, states_[li], mb);
+            }
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+    }
+    vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore)");
+    ctx_->submit_and_wait(cmd);
 }
 
 void VkQwen4Model::reset_mtp_state() {
     if (!mtp_available()) {
         mtp_pos_ = 0;
+        mtp_committed_q_len_ = 0;
         return;
     }
     const auto& st = states_[mtp_layer_index_];
@@ -8055,10 +8819,21 @@ void VkQwen4Model::reset_mtp_state() {
     if (st.qsa_idx_dead.buffer != VK_NULL_HANDLE) {
         vkCmdFillBuffer(cmd, st.qsa_idx_dead.buffer, st.qsa_idx_dead.buffer_offset, st.qsa_idx_dead.bytes, 0);
     }
+    if (st.k_tail.buffer != VK_NULL_HANDLE) {
+        vkCmdFillBuffer(cmd, st.k_tail.buffer, st.k_tail.buffer_offset, st.k_tail.bytes, 0);
+    }
+    if (st.v_tail.buffer != VK_NULL_HANDLE) {
+        vkCmdFillBuffer(cmd, st.v_tail.buffer, st.v_tail.buffer_offset, st.v_tail.bytes, 0);
+    }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
+    if (kv_offload_ && kv_mode_ != KvCacheMode::Int8G8) {
+        cmd_invalidate_int4_hot(cmd, st, 0u);
+        ctx_->cmd_barrier_compute_to_compute(cmd);
+    }
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(reset_mtp_state)");
     ctx_->submit_and_wait(cmd);
     mtp_pos_ = 0;
+    mtp_committed_q_len_ = 0;
 }
 
 void VkQwen4Model::save_state_to_host(HostCheckpoint& out) {
@@ -8068,8 +8843,13 @@ void VkQwen4Model::save_state_to_host(HostCheckpoint& out) {
         std::max(std::max(pf_half_compute_val_[0], pf_half_compute_val_[1]),
                  std::max(pf_half_compute_val_[2], pf_half_compute_val_[3])));
     if (max_pending > 0) ctx_->wait_compute(max_pending);
+    const bool is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+    if (is_int4) {
+        flush_committed_int4_chunks_sync(true, true);
+    }
+    const uint64_t needed_bytes = snap_total_bytes_ + int4_tail_total_bytes_;
     if (hc_host_snap_.buffer == VK_NULL_HANDLE) {
-        hc_host_snap_ = alloc_->alloc(MemoryPoolKind::HostCached, snap_total_bytes_, GgmlType::I8);
+        hc_host_snap_ = alloc_->alloc(MemoryPoolKind::HostCached, needed_bytes, GgmlType::I8);
     }
     VkCommandBuffer cmd = cmd_state_->cmd_a;
     vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(save_state_to_host)");
@@ -8097,6 +8877,18 @@ void VkQwen4Model::save_state_to_host(HostCheckpoint& out) {
         c.size = r.bytes;
         vkCmdCopyBuffer(cmd, r.src->buffer, hc_host_snap_.buffer, 1, &c);
     }
+    if (is_int4) {
+        uint64_t toff = snap_total_bytes_;
+        for (const auto& st : states_) {
+            if (st.k_tail.buffer == VK_NULL_HANDLE) continue;
+            VkBufferCopy ck{st.k_tail.buffer_offset, hc_host_snap_.buffer_offset + toff, st.k_tail.bytes};
+            vkCmdCopyBuffer(cmd, st.k_tail.buffer, hc_host_snap_.buffer, 1, &ck);
+            toff += st.k_tail.bytes;
+            VkBufferCopy cv{st.v_tail.buffer_offset, hc_host_snap_.buffer_offset + toff, st.v_tail.bytes};
+            vkCmdCopyBuffer(cmd, st.v_tail.buffer, hc_host_snap_.buffer, 1, &cv);
+            toff += st.v_tail.bytes;
+        }
+    }
     {
         VkMemoryBarrier2 mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -8115,14 +8907,26 @@ void VkQwen4Model::save_state_to_host(HostCheckpoint& out) {
 
     out.data.resize(static_cast<size_t>(snap_total_bytes_));
     std::memcpy(out.data.data(), hc_host_snap_.mapped, static_cast<size_t>(snap_total_bytes_));
+    if (is_int4 && int4_tail_total_bytes_ > 0) {
+        out.int4_tail_data.resize(static_cast<size_t>(int4_tail_total_bytes_));
+        std::memcpy(out.int4_tail_data.data(),
+                    static_cast<const uint8_t*>(hc_host_snap_.mapped) + snap_total_bytes_,
+                    static_cast<size_t>(int4_tail_total_bytes_));
+    } else {
+        out.int4_tail_data.clear();
+    }
     out.pos = pos_;
     out.mtp_pos = mtp_pos_;
+    out.committed_q_len = committed_q_len_;
+    out.mtp_committed_q_len = mtp_committed_q_len_;
     out.prev_tokens[0] = prev_tokens_[0];
     out.prev_tokens[1] = prev_tokens_[1];
 }
 
 void VkQwen4Model::load_state_from_host(const HostCheckpoint& cp) {
-    if (!cp.valid() || snap_regions_.empty() || cp.data.size() != snap_total_bytes_) {
+    const bool is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+    if (!cp.valid() || snap_regions_.empty() || cp.data.size() != snap_total_bytes_ ||
+        (is_int4 && cp.int4_tail_data.size() != int4_tail_total_bytes_)) {
         throw std::runtime_error("VkQwen4Model::load_state_from_host: invalid checkpoint");
     }
     const uint64_t max_pending = std::max(
@@ -8131,10 +8935,15 @@ void VkQwen4Model::load_state_from_host(const HostCheckpoint& cp) {
                  std::max(pf_half_compute_val_[2], pf_half_compute_val_[3])));
     if (max_pending > 0) ctx_->wait_compute(max_pending);
     if (cp.pos > 0) ensure_kv_capacity(cp.pos);
+    const uint64_t needed_bytes = snap_total_bytes_ + int4_tail_total_bytes_;
     if (hc_host_snap_.buffer == VK_NULL_HANDLE) {
-        hc_host_snap_ = alloc_->alloc(MemoryPoolKind::HostCached, snap_total_bytes_, GgmlType::I8);
+        hc_host_snap_ = alloc_->alloc(MemoryPoolKind::HostCached, needed_bytes, GgmlType::I8);
     }
     std::memcpy(hc_host_snap_.mapped, cp.data.data(), static_cast<size_t>(snap_total_bytes_));
+    if (is_int4 && int4_tail_total_bytes_ > 0) {
+        std::memcpy(static_cast<uint8_t*>(hc_host_snap_.mapped) + snap_total_bytes_,
+                    cp.int4_tail_data.data(), static_cast<size_t>(int4_tail_total_bytes_));
+    }
 
     VkCommandBuffer cmd = cmd_state_->cmd_a;
     vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(load_state_from_host)");
@@ -8162,28 +8971,51 @@ void VkQwen4Model::load_state_from_host(const HostCheckpoint& cp) {
         c.size = r.bytes;
         vkCmdCopyBuffer(cmd, hc_host_snap_.buffer, r.src->buffer, 1, &c);
     }
+    if (is_int4) {
+        uint64_t toff = snap_total_bytes_;
+        for (const auto& st : states_) {
+            if (st.k_tail.buffer == VK_NULL_HANDLE) continue;
+            VkBufferCopy ck{hc_host_snap_.buffer_offset + toff, st.k_tail.buffer_offset, st.k_tail.bytes};
+            vkCmdCopyBuffer(cmd, hc_host_snap_.buffer, st.k_tail.buffer, 1, &ck);
+            toff += st.k_tail.bytes;
+            VkBufferCopy cv{hc_host_snap_.buffer_offset + toff, st.v_tail.buffer_offset, st.v_tail.bytes};
+            vkCmdCopyBuffer(cmd, hc_host_snap_.buffer, st.v_tail.buffer, 1, &cv);
+            toff += st.v_tail.bytes;
+        }
+    }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
     if (kv_offload_) {
-        const uint32_t min_blk = cp.pos >> 2u;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
-        for (const auto& st : states_) {
-            if (st.rb_kv_hot_desc.addr == 0ull) continue;
-            KvPromotePC pp{};
-            pp.hot_desc_ptr = st.rb_kv_hot_desc.addr;
-            pp.max_blocks   = kv_hot_max_blocks_;
-            pp.min_block    = min_blk;
-            pp.mode         = 1u;
-            pp.hot_blocks   = kv_hot_blocks_;
-            vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
-            vkCmdDispatch(cmd, 1, 1, 1);
+        if (!is_int4) {
+            const uint32_t min_blk = cp.pos >> 2u;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
+            for (const auto& st : states_) {
+                if (st.rb_kv_hot_desc.addr == 0ull) continue;
+                KvPromotePC pp{};
+                pp.hot_desc_ptr = st.rb_kv_hot_desc.addr;
+                pp.max_blocks   = kv_hot_max_blocks_;
+                pp.min_block    = min_blk;
+                pp.mode         = 1u;
+                pp.hot_blocks   = kv_hot_blocks_;
+                vkCmdPushConstants(cmd, pipes_.kv_promote.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                vkCmdDispatch(cmd, 1, 1, 1);
+            }
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        } else {
+            for (uint32_t li = 0; li < states_.size(); ++li) {
+                if (layers_[li].is_recurrent) continue;
+                const uint32_t mb = (li >= cfg_.n_trunk_layers) ? (cp.mtp_committed_q_len >> 2u) : (cp.committed_q_len >> 2u);
+                cmd_invalidate_int4_hot(cmd, states_[li], mb);
+            }
+            ctx_->cmd_barrier_compute_to_compute(cmd);
         }
-        ctx_->cmd_barrier_compute_to_compute(cmd);
     }
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(load_state_from_host)");
     ctx_->submit_and_wait(cmd);
 
     pos_ = cp.pos;
     mtp_pos_ = cp.mtp_pos;
+    committed_q_len_ = cp.committed_q_len;
+    mtp_committed_q_len_ = cp.mtp_committed_q_len;
     prev_tokens_[0] = cp.prev_tokens[0];
     prev_tokens_[1] = cp.prev_tokens[1];
 }
@@ -8217,8 +9049,38 @@ bool VkQwen4Model::restore_verify_row(uint32_t row_idx, bool restore_mtp) {
         }
     }
     ctx_->cmd_barrier_transfer_to_compute(cmd);
-    if (kv_offload_) {
-        const uint32_t min_blk = (snap_pos_ + row_idx + 1u) >> 2u;
+    const uint32_t new_pos = snap_pos_ + row_idx + 1u;
+    const bool is_int4 = (kv_mode_ != KvCacheMode::Int8G8);
+    if (is_int4) {
+        committed_q_len_ = snap_committed_q_len_;
+        if (restore_mtp) {
+            mtp_committed_q_len_ = snap_mtp_committed_q_len_;
+        }
+        if (kv_offload_) {
+            for (uint32_t li = 0; li < states_.size(); ++li) {
+                if (layers_[li].is_recurrent) continue;
+                if (li >= cfg_.n_trunk_layers && !restore_mtp) continue;
+                const uint32_t mb = (li >= cfg_.n_trunk_layers) ? (mtp_committed_q_len_ >> 2u) : (committed_q_len_ >> 2u);
+                cmd_invalidate_int4_hot(cmd, states_[li], mb);
+            }
+            ctx_->cmd_barrier_compute_to_compute(cmd);
+        }
+        if (new_pos >= committed_q_len_ + kInt4ChunkTokens) {
+            const uint32_t tn = (new_pos - committed_q_len_) / kInt4ChunkTokens;
+            const uint32_t tch0 = committed_q_len_ / kInt4ChunkTokens;
+            for (uint32_t li = 0; li < cfg_.n_trunk_layers; ++li) {
+                if (!layers_[li].is_recurrent) cmd_encode_int4_chunks(cmd, states_[li], tch0, tn);
+            }
+            committed_q_len_ += tn * kInt4ChunkTokens;
+        }
+        if (restore_mtp && snap_mtp_pos_ >= mtp_committed_q_len_ + kInt4ChunkTokens) {
+            const uint32_t mn = (snap_mtp_pos_ - mtp_committed_q_len_) / kInt4ChunkTokens;
+            cmd_encode_int4_chunks(cmd, states_[mtp_layer_index_],
+                                   mtp_committed_q_len_ / kInt4ChunkTokens, mn);
+            mtp_committed_q_len_ += mn * kInt4ChunkTokens;
+        }
+    } else if (kv_offload_) {
+        const uint32_t min_blk = new_pos >> 2u;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote.pipeline);
         for (const auto& st : states_) {
             if (st.rb_kv_hot_desc.addr == 0ull) continue;
@@ -8235,7 +9097,7 @@ bool VkQwen4Model::restore_verify_row(uint32_t row_idx, bool restore_mtp) {
     }
     vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(restore_verify_row)");
     ctx_->submit_and_wait(cmd);
-    pos_ = snap_pos_ + row_idx + 1u;
+    pos_ = new_pos;
     prev_tokens_[0] = verify_prev_tokens_[row_idx][0];
     prev_tokens_[1] = verify_prev_tokens_[row_idx][1];
     if (restore_mtp) {
@@ -8243,6 +9105,503 @@ bool VkQwen4Model::restore_verify_row(uint32_t row_idx, bool restore_mtp) {
     }
     pf_last_rows_ = row_idx + 1u;
     return true;
+}
+
+bool VkQwen4Model::verify_int4_kv_single_layer(bool trace) {
+    if (kv_mode_ == KvCacheMode::Int8G8) {
+        throw std::runtime_error("verify_int4_kv_single_layer requires --kv-cache int4_c64 or int4_kc64_vc32");
+    }
+    bool all_ok = true;
+    const uint32_t v_csz = (kv_mode_ == KvCacheMode::Int4Kc64Vc32) ? 32u : 64u;
+    const uint32_t NKV = cfg_.n_head_kv; // 2
+    const uint32_t NH  = cfg_.n_head;    // 16
+    const uint32_t HD  = cfg_.head_dim;  // 256
+
+    // 1. Pipeline stats (VGPRs <= 80, scratch == 0)
+    PipelineExecStats st_d{}, st_s{};
+    int4_decode_pipeline_stats(st_d, st_s);
+    if (st_d.valid) {
+        const bool ok_d = (st_d.vgprs <= 80u) && (st_d.scratch_bytes == 0u);
+        std::printf("  [int4-stats] qsa_decode_int4_dense  : VGPRs=%llu SGPRs=%llu LDS=%llu B scratch=%llu B -> %s\n",
+                    (unsigned long long)st_d.vgprs, (unsigned long long)st_d.sgprs,
+                    (unsigned long long)st_d.lds_bytes, (unsigned long long)st_d.scratch_bytes,
+                    ok_d ? "PASS" : "FAIL");
+        all_ok = all_ok && ok_d;
+    } else {
+        std::printf("  [int4-stats] qsa_decode_int4_dense  : unavailable (extension off)\n");
+    }
+    if (st_s.valid) {
+        const bool ok_s = (st_s.vgprs <= 80u) && (st_s.scratch_bytes == 0u);
+        std::printf("  [int4-stats] qsa_decode_int4_sparse : VGPRs=%llu SGPRs=%llu LDS=%llu B scratch=%llu B -> %s\n",
+                    (unsigned long long)st_s.vgprs, (unsigned long long)st_s.sgprs,
+                    (unsigned long long)st_s.lds_bytes, (unsigned long long)st_s.scratch_bytes,
+                    ok_s ? "PASS" : "FAIL");
+        all_ok = all_ok && ok_s;
+    } else {
+        std::printf("  [int4-stats] qsa_decode_int4_sparse : unavailable (extension off)\n");
+    }
+
+    uint32_t qsa_layer = UINT32_MAX;
+    for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
+        if (!layers_[l].is_recurrent) { qsa_layer = l; break; }
+    }
+    if (qsa_layer == UINT32_MAX) return false;
+    const VkLayerState& st = states_[qsa_layer];
+    const auto* pt = static_cast<const KvPageTable*>(st.rb_kv_page_table.mapped);
+
+    // Deterministic RNG (Box-Muller Gaussian + 6 outlier K channels + DC bias + heavy-tailed V)
+    auto run_case = [&](const char* label, uint32_t S, uint32_t committed_len, bool use_sparse, uint32_t n_splits) -> bool {
+        if (S > max_seq_len_) {
+            std::printf("  [int4-equiv %-20s] SKIP (S=%u > max_seq=%u)\n", label, S, max_seq_len_);
+            return true;
+        }
+        reset_state();
+        ensure_kv_capacity(S);
+        const uint32_t test_pos = S - 1u;
+        const uint32_t tail_len = S - committed_len;
+        const uint32_t n_pages = div_ceil(S, kKvPageTokens);
+
+        uint32_t rng = 0x9E3779B9u ^ S;
+        auto urand = [&]() -> float {
+            rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+            return (static_cast<float>(rng >> 8) * (1.0f / 16777216.0f));
+        };
+        auto grand = [&]() -> float {
+            float u1 = std::max(1e-6f, urand());
+            float u2 = urand();
+            return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.2831853f * u2);
+        };
+        std::vector<float> k_bias(NKV * HD, 0.0f);
+        std::vector<float> k_scale(NKV * HD, 1.0f);
+        for (uint32_t h = 0; h < NKV; ++h) {
+            for (uint32_t d = 0; d < HD; ++d) {
+                k_bias[h * HD + d] = (urand() * 5.0f) - 2.5f;
+                if (d < 6u) k_scale[h * HD + d] = 10.0f + urand() * 10.0f;
+            }
+        }
+
+        const uint32_t n_chunks_k = committed_len / 64u;
+        const uint32_t n_chunks_v = committed_len / v_csz;
+        std::vector<float> k_raw(static_cast<size_t>(S) * NKV * HD);
+        std::vector<float> v_raw(static_cast<size_t>(S) * NKV * HD);
+        for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t h = 0; h < NKV; ++h) {
+                for (uint32_t d = 0; d < HD; ++d) {
+                    const size_t idx = (static_cast<size_t>(t) * NKV + h) * HD + d;
+                    k_raw[idx] = grand() * k_scale[h * HD + d] + k_bias[h * HD + d];
+                    float vv = grand();
+                    if ((t % 19u) == 0u && d < 8u) vv *= 6.0f;
+                    v_raw[idx] = vv;
+                }
+            }
+        }
+
+        // Encode int4 on CPU (for committed pages) & FP16 tail, also keep decoded int4 + int8-g8 references
+        std::vector<float> k_dec_i4(k_raw.size(), 0.0f), v_dec_i4(v_raw.size(), 0.0f);
+        std::vector<float> k_dec_i8(k_raw.size(), 0.0f), v_dec_i8(v_raw.size(), 0.0f);
+        for (uint32_t pg = 0; pg < n_pages; ++pg) {
+            const uint32_t pg_t0 = pg * kKvPageTokens;
+            const uint32_t pg_t1 = std::min(committed_len, pg_t0 + kKvPageTokens);
+            if (pg_t1 <= pg_t0) continue;
+            std::vector<uint16_t> h_kq(1024ull * NKV * HD, 0);
+            std::vector<uint16_t> h_vq(1024ull * NKV * HD, 0);
+            std::vector<uint32_t> h_ks(64ull * NKV * HD, 0);
+            std::vector<uint32_t> h_vs((kKvPageTokens / v_csz) * NKV * HD, 0);
+
+            auto enc_plane = [&](bool is_v, uint32_t csz, std::vector<uint16_t>& q_dst,
+                                 std::vector<uint32_t>& s_dst, std::vector<float>& dec_out) {
+                const std::vector<float>& src = is_v ? v_raw : k_raw;
+                const uint32_t n_c_pg = (pg_t1 - pg_t0) / csz;
+                for (uint32_t c = 0; c < n_c_pg; ++c) {
+                    const uint32_t t0 = pg_t0 + c * csz;
+                    const uint32_t blk_base = (c * csz) >> 2u;
+                    for (uint32_t h = 0; h < NKV; ++h) {
+                        for (uint32_t d = 0; d < HD; ++d) {
+                            float vmin = src[(static_cast<size_t>(t0) * NKV + h) * HD + d];
+                            float vmax = vmin;
+                            for (uint32_t i = 1; i < csz; ++i) {
+                                float x = src[(static_cast<size_t>(t0 + i) * NKV + h) * HD + d];
+                                vmin = std::min(vmin, x);
+                                vmax = std::max(vmax, x);
+                            }
+                            const float range = std::clamp(vmax - vmin, 0.0f, 65504.0f * 15.0f);
+                            const uint16_t s16 = fp32_to_fp16((vmax > vmin) ? std::min(range * (1.0f / 15.0f), 65504.0f) : 0.0f);
+                            const uint16_t z16 = fp32_to_fp16(std::clamp(vmin, -65504.0f, 65504.0f));
+                            s_dst[(static_cast<size_t>(c) * NKV + h) * HD + d] = uint32_t(s16) | (uint32_t(z16) << 16u);
+                            const float sf = fp16_to_fp32(s16);
+                            const float zf = fp16_to_fp32(z16);
+                            const float inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                            for (uint32_t q = 0; q < (csz >> 2u); ++q) {
+                                uint32_t word = 0u;
+                                for (uint32_t j = 0; j < 4u; ++j) {
+                                    const uint32_t tg = t0 + q * 4u + j;
+                                    const float x = src[(static_cast<size_t>(tg) * NKV + h) * HD + d];
+                                    const uint32_t qi = static_cast<uint32_t>(
+                                        std::clamp(static_cast<int>(std::rint((x - zf) * inv_s)), 0, 15));
+                                    word |= (qi << (j * 4u));
+                                    dec_out[(static_cast<size_t>(tg) * NKV + h) * HD + d] = zf + sf * static_cast<float>(qi);
+                                }
+                                q_dst[(static_cast<size_t>(blk_base + q) * NKV + h) * HD + d] = static_cast<uint16_t>(word);
+                            }
+                        }
+                    }
+                }
+            };
+            enc_plane(false, 64u, h_kq, h_ks, k_dec_i4);
+            enc_plane(true, v_csz, h_vq, h_vs, v_dec_i4);
+
+            // Upload page (supports both host-RAM offload and direct DeviceLocal!)
+            auto upload_addr = [&](uint64_t dst_addr, uint32_t slab_idx, uint64_t bytes, const void* data) {
+                if (kv_offload_) {
+                    const uint64_t off = dst_addr - kv_host_page_slabs_[slab_idx].addr;
+                    std::memcpy(static_cast<uint8_t*>(kv_host_page_slabs_[slab_idx].mapped) + off, data, static_cast<size_t>(bytes));
+                } else {
+                    GpuTensor tv{};
+                    tv.addr = dst_addr;
+                    tv.bytes = bytes;
+                    tv.buffer = kv_page_slabs_[slab_idx].buffer;
+                    tv.buffer_offset = dst_addr - kv_page_slabs_[slab_idx].addr;
+                    tv.pool = MemoryPoolKind::DeviceLocal;
+                    alloc_->upload_to_device(tv, data, bytes);
+                }
+            };
+            upload_addr(pt->k_q[pg], pg, h_kq.size() * 2ull, h_kq.data());
+            upload_addr(pt->v_q[pg], pg, h_vq.size() * 2ull, h_vq.data());
+            upload_addr(pt->k_s[pg], pg, h_ks.size() * 4ull, h_ks.data());
+            upload_addr(pt->v_s[pg], pg, h_vs.size() * 4ull, h_vs.data());
+        }
+
+        // Upload FP16 ring tail for [committed_len .. S-1]
+        std::vector<uint16_t> h_kt(static_cast<size_t>(kInt4TailCap) * NKV * HD, 0);
+        std::vector<uint16_t> h_vt(static_cast<size_t>(kInt4TailCap) * NKV * HD, 0);
+        for (uint32_t t = committed_len; t < S; ++t) {
+            const uint32_t slot = t & 127u;
+            for (uint32_t h = 0; h < NKV; ++h) {
+                for (uint32_t d = 0; d < HD; ++d) {
+                    const size_t si = (static_cast<size_t>(t) * NKV + h) * HD + d;
+                    const size_t di = (static_cast<size_t>(slot) * NKV + h) * HD + d;
+                    const uint16_t kh = fp32_to_fp16(std::clamp(k_raw[si], -65504.0f, 65504.0f));
+                    const uint16_t vh = fp32_to_fp16(std::clamp(v_raw[si], -65504.0f, 65504.0f));
+                    h_kt[di] = kh; h_vt[di] = vh;
+                    k_dec_i4[si] = fp16_to_fp32(kh);
+                    v_dec_i4[si] = fp16_to_fp32(vh);
+                }
+            }
+        }
+        alloc_->upload_to_device(st.k_tail, h_kt.data(), h_kt.size() * sizeof(uint16_t));
+        alloc_->upload_to_device(st.v_tail, h_vt.data(), h_vt.size() * sizeof(uint16_t));
+
+        // Build int8-g8 decoded reference on the same K/V tensor
+        for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t h = 0; h < NKV; ++h) {
+                for (uint32_t g = 0; g < HD / 8u; ++g) {
+                    float ak = 0.0f, av = 0.0f;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        const size_t idx = (static_cast<size_t>(t) * NKV + h) * HD + g * 8u + i;
+                        ak = std::max(ak, std::fabs(k_raw[idx]));
+                        av = std::max(av, std::fabs(v_raw[idx]));
+                    }
+                    const float sk = fp16_to_fp32(fp32_to_fp16(std::min(ak, 65504.0f))) * (1.0f / 127.0f);
+                    const float sv = fp16_to_fp32(fp32_to_fp16(std::min(av, 65504.0f))) * (1.0f / 127.0f);
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        const size_t idx = (static_cast<size_t>(t) * NKV + h) * HD + g * 8u + i;
+                        k_dec_i8[idx] = (sk > 0.0f) ? (std::clamp(std::nearbyint(k_raw[idx] / sk), -127.0f, 127.0f) * sk) : 0.0f;
+                        v_dec_i8[idx] = (sv > 0.0f) ? (std::clamp(std::nearbyint(v_raw[idx] / sv), -127.0f, 127.0f) * sv) : 0.0f;
+                    }
+                }
+            }
+        }
+
+        // Verify GPU encoder bit-exactness on chunk 0 when S >= 64 and committed_len == 64 (or S == 65)
+        if (std::strcmp(label, "dense_65_tail1") == 0) {
+            // Re-upload chunk 0 into k_tail[0..63]/v_tail[0..63], encode via GPU, and rebuild CPU reference
+            // for tokens 0..63 from the EXACT same FP16-rounded tail inputs that the GPU encoder reads.
+            std::vector<uint16_t> kt0(static_cast<size_t>(kInt4TailCap) * NKV * HD, 0);
+            std::vector<uint16_t> vt0(static_cast<size_t>(kInt4TailCap) * NKV * HD, 0);
+            for (uint32_t t = 0; t < 64u; ++t) {
+                for (uint32_t h = 0; h < NKV; ++h) {
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        const size_t si = (static_cast<size_t>(t) * NKV + h) * HD + d;
+                        kt0[si] = fp32_to_fp16(std::clamp(k_raw[si], -65504.0f, 65504.0f));
+                        vt0[si] = fp32_to_fp16(std::clamp(v_raw[si], -65504.0f, 65504.0f));
+                    }
+                }
+            }
+            alloc_->upload_to_device(st.k_tail, kt0.data(), kt0.size() * 2ull);
+            alloc_->upload_to_device(st.v_tail, vt0.data(), vt0.size() * 2ull);
+            VkCommandBuffer ecmd = cmd_state_->cmd_a;
+            vk_check(vkResetCommandBuffer(ecmd, 0), "vkResetCommandBuffer(enc_test)");
+            VkCommandBufferBeginInfo ebi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            ebi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(ecmd, &ebi), "vkBeginCommandBuffer(enc_test)");
+            cmd_encode_int4_chunks(ecmd, st, 0u, 1u);
+            vk_check(vkEndCommandBuffer(ecmd), "vkEndCommandBuffer(enc_test)");
+            ctx_->submit_and_wait(ecmd);
+            // Restore original k_tail/v_tail (token 64)
+            alloc_->upload_to_device(st.k_tail, h_kt.data(), h_kt.size() * 2ull);
+            alloc_->upload_to_device(st.v_tail, h_vt.data(), h_vt.size() * 2ull);
+
+            auto ref_enc_f16 = [&](bool is_v, uint32_t csz, const std::vector<uint16_t>& src16, std::vector<float>& dec_out) {
+                for (uint32_t c = 0; c < 64u / csz; ++c) {
+                    const uint32_t t0 = c * csz;
+                    for (uint32_t h = 0; h < NKV; ++h) {
+                        for (uint32_t d = 0; d < HD; ++d) {
+                            float vmin = fp16_to_fp32(src16[(static_cast<size_t>(t0) * NKV + h) * HD + d]);
+                            float vmax = vmin;
+                            for (uint32_t i = 1; i < csz; ++i) {
+                                float x = fp16_to_fp32(src16[(static_cast<size_t>(t0 + i) * NKV + h) * HD + d]);
+                                vmin = std::min(vmin, x);
+                                vmax = std::max(vmax, x);
+                            }
+                            const float range = std::clamp(vmax - vmin, 0.0f, 65504.0f * 15.0f);
+                            const uint16_t s16 = fp32_to_fp16((vmax > vmin) ? std::min(range * (1.0f / 15.0f), 65504.0f) : 0.0f);
+                            const uint16_t z16 = fp32_to_fp16(std::clamp(vmin, -65504.0f, 65504.0f));
+                            const float sf = fp16_to_fp32(s16);
+                            const float zf = fp16_to_fp32(z16);
+                            const float inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                            for (uint32_t i = 0; i < csz; ++i) {
+                                const size_t si = (static_cast<size_t>(t0 + i) * NKV + h) * HD + d;
+                                const float x = fp16_to_fp32(src16[si]);
+                                const uint32_t qi = static_cast<uint32_t>(
+                                    std::clamp(static_cast<int>(std::rint((x - zf) * inv_s)), 0, 15));
+                                dec_out[si] = zf + sf * static_cast<float>(qi);
+                            }
+                        }
+                    }
+                }
+                (void)is_v;
+            };
+            ref_enc_f16(false, 64u, kt0, k_dec_i4);
+            ref_enc_f16(true, v_csz, vt0, v_dec_i4);
+        }
+
+        // Queries & gate
+        std::vector<float> q_cur(static_cast<size_t>(NH) * HD);
+        std::vector<float> q_full(static_cast<size_t>(NH) * 2u * HD, 0.0f);
+        for (uint32_t i = 0; i < q_cur.size(); ++i) q_cur[i] = grand() * 0.25f;
+        for (uint32_t h = 0; h < NH; ++h) {
+            for (uint32_t d = 0; d < HD; ++d) {
+                q_full[static_cast<size_t>(h) * 2u * HD + HD + d] = grand() * 0.5f;
+            }
+        }
+        alloc_->upload_to_device(d_qsa_q_cur_, q_cur.data(), q_cur.size() * sizeof(float));
+        alloc_->upload_to_device(d_qsa_q_full_, q_full.data(), q_full.size() * sizeof(float));
+
+        // Deterministic sorted top-512 block IDs (including last 16 blocks so committed/tail boundary is hit!)
+        const uint32_t n_bid = S >> 2u;
+        std::vector<uint32_t> sel_blocks;
+        if (use_sparse) {
+            sel_blocks.reserve(kMaxSparseBlocks);
+            for (uint32_t i = 0; i < 496u; ++i) {
+                const uint32_t b = (i * (n_bid - 16u)) / 496u;
+                sel_blocks.push_back(b);
+            }
+            for (uint32_t i = 0; i < 16u; ++i) sel_blocks.push_back(n_bid - 16u + i);
+            std::sort(sel_blocks.begin(), sel_blocks.end());
+            alloc_->upload_to_device(d_idx_sel_blocks_, sel_blocks.data(), sel_blocks.size() * sizeof(uint32_t));
+        }
+
+        // Dispatch GPU (with hot-cache promotion if kv_offload_ && use_sparse)
+        auto record_attn = [&](VkCommandBuffer cmd, bool with_promote) {
+            if (with_promote && use_sparse && kv_offload_) {
+                KvPromoteInt4PC pp{};
+                pp.page_table_ptr   = st.rb_kv_page_table.addr;
+                pp.hot_desc_ptr     = st.rb_kv_int4_hot_desc.addr;
+                pp.sel_blocks_ptr   = d_idx_sel_blocks_.addr;
+                pp.b_miss_list_ptr  = d_kv_miss_list_.addr;
+                pp.c_miss_list_ptr  = d_kv_cmiss_list_.addr;
+                pp.n_sel            = kMaxSparseBlocks;
+                pp.committed_blocks = committed_len >> 2u;
+                pp.max_blocks       = kv_hot_max_blocks_;
+                pp.max_chunks       = kv_hot_max_chunks_;
+                pp.mode             = 0u;
+                pp.hot_blocks       = kv_hot_blocks_;
+                pp.hot_chunks       = kv_hot_chunks_;
+                pp.v_chunk_size     = v_csz;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.kv_promote_int4.pipeline);
+                vkCmdPushConstants(cmd, pipes_.kv_promote_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                vkCmdDispatch(cmd, 1u, 1u, 1u);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+                pp.mode = 2u;
+                vkCmdPushConstants(cmd, pipes_.kv_promote_int4.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp), &pp);
+                vkCmdDispatch(cmd, kv_promote_wgs_, 1u, 1u);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+            }
+            QsaDecodeInt4PC dp{};
+            dp.q_full_ptr        = d_qsa_q_full_.addr;
+            dp.q_cur_ptr         = d_qsa_q_cur_.addr;
+            dp.page_table_ptr    = st.rb_kv_page_table.addr;
+            dp.k_tail_ptr        = st.k_tail.addr;
+            dp.v_tail_ptr        = st.v_tail.addr;
+            dp.sel_blocks_ptr    = d_idx_sel_blocks_.addr;
+            dp.attn_out_ptr      = d_qsa_attn_out_.addr;
+            dp.hot_ptr           = (use_sparse && kv_offload_) ? st.rb_kv_int4_hot_desc.addr : 0ull;
+            dp.split_scratch_ptr = d_qsa_split_scratch_.addr;
+            dp.pos               = test_pos;
+            dp.committed_q_len   = committed_len;
+            dp.hot_max_blocks    = kv_offload_ ? kv_hot_max_blocks_ : 0u;
+            dp.hot_max_chunks    = kv_offload_ ? kv_hot_max_chunks_ : 0u;
+            dp.n_splits          = n_splits;
+            const ComputePipeline& dpipe = use_sparse ? pipes_.qsa_decode_int4_sparse : pipes_.qsa_decode_int4_dense;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dpipe.pipeline);
+            vkCmdPushConstants(cmd, dpipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dp), &dp);
+            vkCmdDispatch(cmd, NKV, n_splits, 1u);
+            if (n_splits > 1u) {
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+                QsaDecodeInt4AuxPC ap{};
+                ap.q_full_ptr        = d_qsa_q_full_.addr;
+                ap.attn_out_ptr      = d_qsa_attn_out_.addr;
+                ap.split_scratch_ptr = d_qsa_split_scratch_.addr;
+                ap.pos               = test_pos;
+                ap.mode              = 2u;
+                ap.n_splits          = n_splits;
+                ap.eps               = cfg_.rms_eps;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.qsa_decode_int4_aux.pipeline);
+                vkCmdPushConstants(cmd, pipes_.qsa_decode_int4_aux.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ap), &ap);
+                vkCmdDispatch(cmd, NH, 1u, 1u);
+            }
+        };
+
+        // First dispatch (with promote) + readback
+        VkCommandBuffer cmd = cmd_state_->cmd_a;
+        vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(int4_equiv)");
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(int4_equiv)");
+        record_attn(cmd, true);
+        {
+            VkMemoryBarrier2 mb{};
+            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1; dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        }
+        VkBufferCopy c_att{d_qsa_attn_out_.buffer_offset, hc_logits_.buffer_offset, static_cast<uint64_t>(NH) * HD * sizeof(float)};
+        vkCmdCopyBuffer(cmd, d_qsa_attn_out_.buffer, hc_logits_.buffer, 1, &c_att);
+        ctx_->cmd_barrier_transfer_to_host(cmd);
+        vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(int4_equiv)");
+        ctx_->submit_and_wait(cmd);
+
+        std::vector<float> gpu_out(static_cast<size_t>(NH) * HD);
+        std::memcpy(gpu_out.data(), hc_logits_.mapped, gpu_out.size() * sizeof(float));
+
+        // Time 30 iterations (10 warmup) for steady-state us/layer
+        std::vector<double> us_samples;
+        TimestampQueryPool& tpool = cmd_state_->tpool;
+        for (int it = 0; it < 40; ++it) {
+            vk_check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(int4_ts)");
+            vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(int4_ts)");
+            tpool.reset(cmd, 0, 2);
+            tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+            record_attn(cmd, false);
+            tpool.write(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 1);
+            vk_check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(int4_ts)");
+            ctx_->submit_and_wait(cmd);
+            if (it >= 10) {
+                auto tk = tpool.read_ticks(0, 2);
+                if (tk[1] >= tk[0]) us_samples.push_back(tpool.ticks_to_ms(tk[1] - tk[0]) * 1000.0);
+            }
+        }
+        std::sort(us_samples.begin(), us_samples.end());
+        const double med_us = us_samples.empty() ? 0.0 : us_samples[us_samples.size() / 2];
+
+        // CPU FP64 reference attention
+        auto cpu_ref = [&](const std::vector<float>& kd, const std::vector<float>& vd) -> std::vector<float> {
+            std::vector<float> out(static_cast<size_t>(NH) * HD, 0.0f);
+            std::vector<uint32_t> toks;
+            if (use_sparse) {
+                for (uint32_t b : sel_blocks) {
+                    for (uint32_t s = 0; s < 4u; ++s) toks.push_back(b * 4u + s);
+                }
+                for (uint32_t t = n_bid * 4u; t < S; ++t) toks.push_back(t);
+            } else {
+                toks.resize(S);
+                for (uint32_t t = 0; t < S; ++t) toks[t] = t;
+            }
+            for (uint32_t qh = 0; qh < NH; ++qh) {
+                const uint32_t kh = qh >> 3u;
+                std::vector<double> sc(toks.size());
+                double mx = -1e300;
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    const uint32_t t = toks[i];
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        dot += double(q_cur[qh * HD + d]) * double(kd[(static_cast<size_t>(t) * NKV + kh) * HD + d]);
+                    }
+                    sc[i] = dot * 0.0625;
+                    mx = std::max(mx, sc[i]);
+                }
+                double sum = 0.0;
+                for (size_t i = 0; i < toks.size(); ++i) { sc[i] = std::exp(sc[i] - mx); sum += sc[i]; }
+                std::vector<double> acc(HD, 0.0);
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    const double w = sc[i] / sum;
+                    const uint32_t t = toks[i];
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        acc[d] += w * double(vd[(static_cast<size_t>(t) * NKV + kh) * HD + d]);
+                    }
+                }
+                for (uint32_t d = 0; d < HD; ++d) {
+                    const double g = 1.0 / (1.0 + std::exp(-double(q_full[qh * 2u * HD + HD + d])));
+                    out[qh * HD + d] = static_cast<float>(acc[d] * g);
+                }
+            }
+            return out;
+        };
+
+        auto rel_l2_cos = [&](const std::vector<float>& a, const std::vector<float>& b, double& rel, double& cos_v) {
+            double num = 0.0, den = 0.0, na = 0.0, nb = 0.0, ab = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                double diff = double(a[i]) - double(b[i]);
+                num += diff * diff; den += double(b[i]) * double(b[i]);
+                na += double(a[i]) * double(a[i]); nb += double(b[i]) * double(b[i]);
+                ab += double(a[i]) * double(b[i]);
+            }
+            rel = std::sqrt(num / std::max(den, 1e-30));
+            cos_v = ab / std::max(std::sqrt(na * nb), 1e-30);
+        };
+
+        const auto ref_i4 = cpu_ref(k_dec_i4, v_dec_i4);
+        const auto ref_i8 = cpu_ref(k_dec_i8, v_dec_i8);
+        double rel_i4 = 0, cos_i4 = 0, rel_i4_f16 = 0, cos_i4_f16 = 0, rel_vs_i8 = 0, cos_vs_i8 = 0;
+        rel_l2_cos(gpu_out, ref_i4, rel_i4, cos_i4);
+        rel_l2_cos(gpu_out, ref_i8, rel_vs_i8, cos_vs_i8);
+        double gate_rel = rel_i4;
+        if (use_sparse) {
+            std::vector<float> kd16(k_dec_i4.size()), vd16(v_dec_i4.size());
+            for (size_t i = 0; i < k_dec_i4.size(); ++i) {
+                kd16[i] = fp16_to_fp32(fp32_to_fp16(std::clamp(k_dec_i4[i], -65504.0f, 65504.0f)));
+                vd16[i] = fp16_to_fp32(fp32_to_fp16(std::clamp(v_dec_i4[i], -65504.0f, 65504.0f)));
+            }
+            const auto ref_i4_f16 = cpu_ref(kd16, vd16);
+            rel_l2_cos(gpu_out, ref_i4_f16, rel_i4_f16, cos_i4_f16);
+            gate_rel = rel_i4_f16;
+        }
+        const bool ok = (gate_rel < 1e-4);
+        if (use_sparse) {
+            std::printf("  [int4-equiv %-20s] S=%-5u comm=%-5u tail=%-2u sp=%u splits=%-2u | vs_fp64_f16lds=%.3e (fp32deq=%.3e) | vs_int8_relL2=%.4f cos=%.5f | med=%.1f us/layer -> %s\n",
+                        label, S, committed_len, tail_len, 1u, n_splits,
+                        rel_i4_f16, rel_i4, rel_vs_i8, cos_vs_i8, med_us, ok ? "PASS" : "FAIL");
+        } else {
+            std::printf("  [int4-equiv %-20s] S=%-5u comm=%-5u tail=%-2u sp=%u splits=%-2u | vs_fp64_relL2=%.3e | vs_int8_relL2=%.4f cos=%.5f | med=%.1f us/layer -> %s\n",
+                        label, S, committed_len, tail_len, 0u, n_splits,
+                        rel_i4, rel_vs_i8, cos_vs_i8, med_us, ok ? "PASS" : "FAIL");
+        }
+        (void)trace; (void)n_chunks_k; (void)n_chunks_v;
+        return ok;
+    };
+
+    all_ok = run_case("dense_65_tail1",    65u,    64u,    false, 1u)  && all_ok;
+    all_ok = run_case("dense_2048_t64",    2048u,  1984u,  false, 8u)  && all_ok;
+    all_ok = run_case("sparse_4096_t64",   4096u,  4032u,  true,  16u) && all_ok;
+    all_ok = run_case("sparse_32768_t64",  32768u, 32704u, true,  16u) && all_ok;
+
+    reset_state();
+    return all_ok;
 }
 
 } // namespace qwen4

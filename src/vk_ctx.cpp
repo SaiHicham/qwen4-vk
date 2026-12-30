@@ -301,6 +301,7 @@ VkContext::VkContext(const VkContextConfig& cfg) {
         bool has_mem_budget = false;
         bool has_cm_ext = false;
         bool has_ext_host = false;
+        bool has_pep_ext = false;
         for (const auto& e : dev_exts) {
             if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
                 has_mem_budget = true;
@@ -311,17 +312,24 @@ VkContext::VkContext(const VkContextConfig& cfg) {
             if (std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0) {
                 has_ext_host = true;
             }
+            if (std::strcmp(e.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) == 0) {
+                has_pep_ext = true;
+            }
         }
         if (!has_mem_budget) {
             throw std::runtime_error("Required device extension VK_EXT_memory_budget not available");
         }
 
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR avail_pep{};
+        avail_pep.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR avail_cm{};
         avail_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        avail_cm.pNext = has_pep_ext ? &avail_pep : nullptr;
 
         VkPhysicalDeviceVulkan13Features avail13{};
         avail13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        avail13.pNext = has_cm_ext ? &avail_cm : nullptr;
+        avail13.pNext = has_cm_ext ? &avail_cm : (has_pep_ext ? static_cast<void*>(&avail_pep) : nullptr);
 
         VkPhysicalDeviceVulkan12Features avail12{};
         avail12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -366,13 +374,21 @@ VkContext::VkContext(const VkContextConfig& cfg) {
             avail12.vulkanMemoryModelDeviceScope == VK_TRUE;
         has_coop_matrix_ = use_coop_matrix;
 
+        const bool use_pep = has_pep_ext && (avail_pep.pipelineExecutableInfo == VK_TRUE);
+        has_pipeline_exec_props_ = use_pep;
+
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR en_pep{};
+        en_pep.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+        en_pep.pipelineExecutableInfo = VK_TRUE;
+
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm{};
         en_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
         en_cm.cooperativeMatrix = VK_TRUE;
+        en_cm.pNext = use_pep ? &en_pep : nullptr;
 
         VkPhysicalDeviceVulkan13Features en13{};
         en13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-        en13.pNext = use_coop_matrix ? &en_cm : nullptr;
+        en13.pNext = use_coop_matrix ? static_cast<void*>(&en_cm) : (use_pep ? static_cast<void*>(&en_pep) : nullptr);
         en13.subgroupSizeControl = VK_TRUE;
         en13.computeFullSubgroups = VK_TRUE;
         en13.synchronization2 = VK_TRUE;
@@ -494,6 +510,9 @@ VkContext::VkContext(const VkContextConfig& cfg) {
         if (has_ext_host) {
             enabled_dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
         }
+        if (use_pep) {
+            enabled_dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+        }
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &en2;
@@ -593,7 +612,8 @@ TimestampQueryPool VkContext::create_timestamp_pool(uint32_t count) const {
 ComputePipeline VkContext::create_compute_pipeline(
     const std::string& spv_path,
     uint32_t push_constant_size,
-    const VkSpecializationInfo* spec_info) const {
+    const VkSpecializationInfo* spec_info,
+    bool capture_stats) const {
     if (push_constant_size == 0 || push_constant_size > max_push_constants_size_) {
         throw std::runtime_error("Invalid push_constant_size: " + std::to_string(push_constant_size));
     }
@@ -639,6 +659,9 @@ ComputePipeline VkContext::create_compute_pipeline(
 
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.flags = (capture_stats && has_pipeline_exec_props_)
+                         ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
+                         : 0u;
         cpci.stage = stage;
         cpci.layout = out.layout;
 
@@ -653,6 +676,63 @@ ComputePipeline VkContext::create_compute_pipeline(
 
     vkDestroyShaderModule(device_, shader, nullptr);
     return out;
+}
+
+PipelineExecStats VkContext::query_pipeline_stats(VkPipeline pipeline) const {
+    PipelineExecStats res;
+    if (!has_pipeline_exec_props_ || pipeline == VK_NULL_HANDLE) return res;
+    auto fn_exec = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutablePropertiesKHR"));
+    auto fn_stat = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableStatisticsKHR"));
+    if (!fn_exec || !fn_stat) return res;
+
+    VkPipelineInfoKHR pi{};
+    pi.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
+    pi.pipeline = pipeline;
+    uint32_t ec = 0;
+    if (fn_exec(device_, &pi, &ec, nullptr) != VK_SUCCESS || ec == 0) return res;
+    std::vector<VkPipelineExecutablePropertiesKHR> eps(ec);
+    for (auto& e : eps) e.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+    if (fn_exec(device_, &pi, &ec, eps.data()) != VK_SUCCESS) return res;
+
+    VkPipelineExecutableInfoKHR ei{};
+    ei.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
+    ei.pipeline = pipeline;
+    ei.executableIndex = 0;
+    uint32_t sc = 0;
+    if (fn_stat(device_, &ei, &sc, nullptr) != VK_SUCCESS || sc == 0) return res;
+    std::vector<VkPipelineExecutableStatisticKHR> stats(sc);
+    for (auto& s : stats) s.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+    if (fn_stat(device_, &ei, &sc, stats.data()) != VK_SUCCESS) return res;
+
+    res.valid = true;
+    bool got_vgpr = false, got_sgpr = false, got_lds = false, got_scratch = false;
+    for (const auto& s : stats) {
+        uint64_t num = 0;
+        if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) {
+            if (s.value.i64 < 0) continue;
+            num = static_cast<uint64_t>(s.value.i64);
+        } else if (s.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) {
+            num = s.value.u64;
+        } else {
+            continue;
+        }
+        std::string low = s.name;
+        for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if ((low.find("vgpr") != std::string::npos || low.find("vector register") != std::string::npos) && !got_vgpr) {
+            res.vgprs = num; got_vgpr = true;
+        } else if ((low.find("sgpr") != std::string::npos || low.find("scalar register") != std::string::npos) && !got_sgpr) {
+            res.sgprs = num; got_sgpr = true;
+        } else if (low == "ldsusagesizeinbytes") {
+            res.lds_bytes = num; got_lds = true;
+        } else if ((low.find("lds") != std::string::npos || low.find("shared") != std::string::npos) && !got_lds) {
+            res.lds_bytes = num; got_lds = true;
+        } else if (low.find("scratch") != std::string::npos && !got_scratch) {
+            res.scratch_bytes = num; got_scratch = true;
+        }
+    }
+    return res;
 }
 
 bool VkContext::import_host_buffer(

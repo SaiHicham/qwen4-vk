@@ -6,9 +6,11 @@
 #include "qwen4/vk_model.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -83,6 +85,15 @@ const char* moe_mode_name(MoeExecMode m) {
     return "Unknown";
 }
 
+KvCacheMode parse_kv_mode(const std::string& raw) {
+    std::string s = raw;
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "int8" || s == "int8-g8" || s == "int8_g8") return KvCacheMode::Int8G8;
+    if (s == "int4" || s == "int4_c64" || s == "int4-c64" || s == "c64") return KvCacheMode::Int4C64;
+    if (s == "int4_kc64_vc32" || s == "int4-kc64-vc32" || s == "kc64_vc32") return KvCacheMode::Int4Kc64Vc32;
+    throw std::runtime_error("Unknown --kv-cache mode: " + raw + " (expected int8|int4_c64|int4_kc64_vc32)");
+}
+
 void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << "  --model <shard1>     Main GGUF shard path\n"
@@ -109,6 +120,12 @@ void print_usage(const char* argv0) {
               << "  --mtp-check          Verify token-for-token greedy parity across spec=0,2,3\n"
               << "  --warmup             Run one warmup pass before timed --spec run\n"
               << "  --verify-parity      Check multi-row verify parity against forward_token\n"
+              << "  --kv-cache <mode>    KV cache format: int8 (default) | int4_c64 | int4_kc64_vc32\n"
+              << "  --int4-kv-check      Run Gate 2 int4 stats, FP64 parity, boundary & rollback tests\n"
+              << "  --niah <len>         Run offline NIAH exact-match test at target sequence length\n"
+              << "  --ppl-file <path>    Evaluate offline NLL/PPL on local text/code file slice\n"
+              << "  --ppl-tokens <N>     Token count for --ppl-file (default: 512)\n"
+              << "  --kv-bench <len>     Run Gate 4 prefill + 128-tok decode benchmark at target length\n"
               << "  --validation         Enable VK_LAYER_KHRONOS_validation\n"
               << "  --trace              Print per-layer trace summary\n"
               << "  --profile-timestamps Enable per-layer GPU timestamp queries\n"
@@ -759,6 +776,7 @@ SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
                           const std::vector<int32_t>* draft_vocab, uint32_t window,
                           bool exact_rows = false, bool use_ngram = false,
                           float spec_min_p = 0.0f, bool trace = false) {
+    (void)tok;
     using clk = std::chrono::steady_clock;
     vk_model.reset_state();
     vk_model.reset_expert_cache_stats();
@@ -1209,6 +1227,291 @@ std::vector<int32_t> load_draft_vocab_file(const std::string& path) {
     return ids;
 }
 
+std::vector<int32_t> build_repo_token_stream(const Tokenizer& tok, size_t target_len) {
+    namespace fs = std::filesystem;
+    fs::path repo_root = fs::current_path();
+    if (!fs::exists(repo_root / "include" / "qwen4" / "vk_ctx.hpp")) {
+        const fs::path alt = fs::path(QWEN4_DEFAULT_SHADER_DIR).parent_path().parent_path();
+        if (fs::exists(alt / "include" / "qwen4" / "vk_ctx.hpp")) {
+            repo_root = alt;
+        } else {
+            const fs::path alt2 = "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\qwen4-vk";
+            if (fs::exists(alt2 / "include" / "qwen4" / "vk_ctx.hpp")) repo_root = alt2;
+        }
+    }
+    const std::vector<const char*> rel_files = {
+        "include/qwen4/vk_ctx.hpp",
+        "include/qwen4/vk_alloc.hpp",
+        "include/qwen4/vk_expert_cache.hpp",
+        "include/qwen4/vk_model.hpp",
+        "src/vk_ctx.cpp",
+        "src/vk_alloc.cpp",
+        "src/vk_expert_cache.cpp",
+        "src/cpu_moe_pool.cpp",
+        "src/gguf.cpp",
+        "src/tokenizer.cpp",
+        "SPEC_INT4_KV.md",
+    };
+    std::vector<int32_t> base_ids;
+    for (const char* rel : rel_files) {
+        std::ifstream ifs(repo_root / rel, std::ios::binary);
+        if (!ifs) continue;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string chunk = "// File: " + std::string(rel) + "\n" + ss.str() + "\n";
+        const auto ids = tok.encode(chunk, base_ids.empty());
+        base_ids.insert(base_ids.end(), ids.begin(), ids.end());
+        if (base_ids.size() >= std::max<size_t>(target_len, 4096u)) break;
+    }
+    if (base_ids.empty()) {
+        throw std::runtime_error("build_repo_token_stream: no local repo source files found");
+    }
+    std::vector<int32_t> out;
+    out.reserve(target_len);
+    while (out.size() < target_len) {
+        const size_t need = target_len - out.size();
+        const size_t take = std::min(need, base_ids.size());
+        out.insert(out.end(), base_ids.begin(), base_ids.begin() + static_cast<std::ptrdiff_t>(take));
+    }
+    return out;
+}
+
+double dev_local_usage_mib(const VkQwen4Model& vk_model) {
+    const auto s = vk_model.memory_budget();
+    uint64_t dev = 0;
+    for (const auto& hh : s.heaps) {
+        if ((hh.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) dev += hh.usage_bytes;
+    }
+    return static_cast<double>(dev) / (1024.0 * 1024.0);
+}
+
+std::pair<double, uint32_t> max_abs_diff_vec(const std::vector<float>& a, const std::vector<float>& b) {
+    double md = 0.0;
+    uint32_t mi = 0;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        if (d > md) { md = d; mi = static_cast<uint32_t>(i); }
+    }
+    return {md, mi};
+}
+
+bool run_chunk_boundary_rollback_tests(VkQwen4Model& vk_model, const Tokenizer& tok,
+                                       const std::vector<int32_t>* draft_vocab, bool trace) {
+    bool ok = true;
+    const auto stream = build_repo_token_stream(tok, 160);
+    std::cout << "\n=== Gate 2b: Chunk-Boundary (63->64->65, 127->128->129) & Rollback Stress ===\n";
+
+    auto test_boundary = [&](uint32_t start_pos, const char* label) -> bool {
+        bool bok = true;
+        std::vector<int32_t> prefix(stream.begin(), stream.begin() + start_pos);
+        const int32_t t0 = stream[start_pos];
+        const int32_t t1 = stream[start_pos + 1];
+        const int32_t t2 = stream[start_pos + 2];
+        const int32_t t1_bad = (t1 + 17) % static_cast<int32_t>(vk_model.config().vocab_size);
+        const int32_t t2_bad = (t2 + 31) % static_cast<int32_t>(vk_model.config().vocab_size);
+
+        vk_model.reset_state();
+        std::vector<float> l_pre;
+        vk_model.forward_prefill(prefix, true, &l_pre, nullptr, false);
+        const uint32_t pos_pre = vk_model.pos();
+        const uint32_t comm_pre = vk_model.committed_q_len();
+        vk_model.snapshot_state();
+
+        // Baseline: sequential forward_token across boundary
+        std::vector<float> base_l0, base_l1, base_l2;
+        vk_model.forward_token(t0, true, &base_l0, nullptr, false);
+        vk_model.forward_token(t1, true, &base_l1, nullptr, false);
+        vk_model.forward_token(t2, true, &base_l2, nullptr, false);
+
+        // Test A: Full restore_state() after multi-row verify crosses boundary
+        vk_model.restore_state();
+        {
+            std::vector<std::vector<float>> rl;
+            std::vector<float> last;
+            vk_model.forward_prefill_rows({t0, t1_bad, t2_bad}, &rl, &last, nullptr, nullptr, trace);
+        }
+        vk_model.restore_state();
+        std::vector<float> aft_l0, aft_l1, aft_l2;
+        vk_model.forward_token(t0, true, &aft_l0, nullptr, false);
+        vk_model.forward_token(t1, true, &aft_l1, nullptr, false);
+        vk_model.forward_token(t2, true, &aft_l2, nullptr, false);
+        const auto [d0, i0] = max_abs_diff_vec(base_l0, aft_l0);
+        const auto [d1, i1] = max_abs_diff_vec(base_l1, aft_l1);
+        const auto [d2, i2] = max_abs_diff_vec(base_l2, aft_l2);
+        const bool same_top = (argmax_restricted(base_l0, nullptr) == argmax_restricted(aft_l0, nullptr)) &&
+                              (argmax_restricted(base_l1, nullptr) == argmax_restricted(aft_l1, nullptr)) &&
+                              (argmax_restricted(base_l2, nullptr) == argmax_restricted(aft_l2, nullptr));
+        const bool ok_a = (d0 < 1e-4) && (d1 < 1e-4) && (d2 < 1e-4) && same_top;
+        std::printf("  [boundary-%s] restore_state (pos=%u comm=%u): max|dlogit|=(%.3e, %.3e, %.3e) top1=%s -> %s\n",
+                    label, pos_pre, comm_pre, d0, d1, d2, same_top ? "MATCH" : "DIFF", ok_a ? "PASS" : "FAIL");
+        if (!ok_a) {
+            std::printf("    (max idx: %u, %u, %u)\n", i0, i1, i2);
+            bok = false;
+        }
+
+        // Test B: Verify row-0 rollback (restore_verify_row(0)) after batch crosses boundary
+        if (vk_model.has_verify_row_snap()) {
+            vk_model.restore_state();
+            std::vector<std::vector<float>> rl;
+            std::vector<float> last;
+            vk_model.forward_prefill_rows({t0, t1_bad, t2_bad}, &rl, &last, nullptr, nullptr, false);
+            const bool r_ok = vk_model.restore_verify_row(0u, false);
+            std::vector<float> rb_l1, rb_l2;
+            if (r_ok) {
+                vk_model.forward_token(t1, true, &rb_l1, nullptr, false);
+                vk_model.forward_token(t2, true, &rb_l2, nullptr, false);
+            }
+            const auto [rd1, ri1] = max_abs_diff_vec(base_l1, rb_l1);
+            const auto [rd2, ri2] = max_abs_diff_vec(base_l2, rb_l2);
+            const bool rb_top = r_ok &&
+                                (argmax_restricted(base_l1, nullptr) == argmax_restricted(rb_l1, nullptr)) &&
+                                (argmax_restricted(base_l2, nullptr) == argmax_restricted(rb_l2, nullptr));
+            const bool ok_b = r_ok && (rd1 < 1e-4 || (rb_top && rd1 < 5e-2)) && (rd2 < 1e-4 || (rb_top && rd2 < 5e-2)) && rb_top;
+            (void)ri1; (void)ri2;
+            std::printf("  [boundary-%s] restore_verify_row(0): pos=%u comm=%u max|dlogit|=(%.3e, %.3e) top1=%s -> %s\n",
+                        label, vk_model.pos(), vk_model.committed_q_len(), rd1, rd2, rb_top ? "MATCH" : "DIFF",
+                        ok_b ? "PASS" : "FAIL");
+            if (!ok_b) bok = false;
+        }
+
+        // Test C: Host checkpoint save/load across committed boundary (pos = start_pos + 2)
+        vk_model.restore_state();
+        vk_model.forward_token(t0, false, nullptr);
+        vk_model.forward_token(t1, false, nullptr);
+        VkQwen4Model::HostCheckpoint cp;
+        vk_model.save_state_to_host(cp);
+        std::vector<float> cp_ref;
+        vk_model.forward_token(t2, true, &cp_ref);
+        vk_model.forward_token(stream[start_pos + 3], false, nullptr);
+        vk_model.load_state_from_host(cp);
+        std::vector<float> cp_got;
+        vk_model.forward_token(t2, true, &cp_got);
+        const auto [cd, ci] = max_abs_diff_vec(cp_ref, cp_got);
+        const bool ok_c = (cd < 1e-4) && (argmax_restricted(cp_ref, nullptr) == argmax_restricted(cp_got, nullptr));
+        (void)ci;
+        std::printf("  [boundary-%s] host_checkpoint (save@%u): max|dlogit|=%.3e -> %s\n",
+                    label, cp.pos, cd, ok_c ? "PASS" : "FAIL");
+        if (!ok_c) bok = false;
+
+        return bok;
+    };
+
+    ok = test_boundary(63u, "63->64->65") && ok;
+    ok = test_boundary(127u, "127->128->129") && ok;
+
+    // Test D: MTP=on (spec=2) vs MTP=off (spec=0) across both 63->64->65 and 127->128->129
+    if (vk_model.mtp_available()) {
+        std::vector<int32_t> pr(stream.begin(), stream.begin() + 60);
+        // Warm expert cache once so prefill MoE paths are identical
+        vk_model.reset_state();
+        vk_model.forward_prefill(pr, false, nullptr, nullptr);
+        const auto base = run_spec_pass(vk_model, tok, pr, 0, 80, draft_vocab, 128, false, false, 0.0f, false);
+        const auto mtp2 = run_spec_pass(vk_model, tok, pr, 2, 80, draft_vocab, 128, false, false, 0.0f, false);
+        const bool same = (base.tokens == mtp2.tokens);
+        std::printf("  [boundary-mtp] 60->140 tok (spec=0 vs spec=2): accepted=%llu/%llu identical=%s -> %s\n",
+                    static_cast<unsigned long long>(mtp2.accepted),
+                    static_cast<unsigned long long>(mtp2.drafts),
+                    same ? "YES" : "NO", same ? "PASS" : "FAIL");
+        if (!same) ok = false;
+    } else {
+        std::printf("  [boundary-mtp] SKIP (MTP disabled)\n");
+    }
+    // Test E (B1 regression): forward_mtp_token(..., compute_logits=true) crossing 62->63->64->65
+    // must NOT flush unverified draft tokens mid-draft.
+    if (vk_model.mtp_available()) {
+        std::vector<int32_t> pr63(stream.begin(), stream.begin() + 63);
+        vk_model.reset_state();
+        vk_model.forward_prefill(pr63, true, nullptr, nullptr, false);
+        std::vector<int32_t> wu_ids(stream.begin() + 1, stream.begin() + 63);
+        std::vector<VkDeviceAddress> wu_seeds;
+        wu_seeds.reserve(wu_ids.size());
+        for (uint32_t j = 0u; j < wu_ids.size(); ++j) {
+            wu_seeds.push_back(vk_model.prefill_row_addr(j));
+        }
+        vk_model.catchup_mtp_batch(wu_ids.data(), wu_seeds.data(), static_cast<uint32_t>(wu_ids.size()), false);
+        const uint32_t mtp_pos0 = vk_model.mtp_pos();
+        const uint32_t mtp_comm0 = vk_model.mtp_committed_q_len();
+        vk_model.copy_prefill_row_to_seed(62u);
+        vk_model.snapshot_state();
+
+        std::vector<float> base_mtp_l, tmp_l, aft_mtp_l;
+        vk_model.forward_mtp_token(stream[63], vk_model.mtp_seed_addr(), true, &base_mtp_l, nullptr);
+        vk_model.restore_state();
+
+        const int32_t vmod = static_cast<int32_t>(vk_model.config().vocab_size);
+        const int32_t bad1 = (stream[64] + 17) % vmod;
+        const int32_t bad2 = (stream[65] + 31) % vmod;
+        bool comm_stay0 = (mtp_pos0 == 62u) && (mtp_comm0 == 0u);
+        vk_model.forward_mtp_token(stream[63], vk_model.mtp_seed_addr(), true, &tmp_l, nullptr);
+        comm_stay0 = comm_stay0 && (vk_model.mtp_committed_q_len() == 0u);
+        vk_model.forward_mtp_token(bad1, vk_model.scratch_R_addr(), true, &tmp_l, nullptr);
+        comm_stay0 = comm_stay0 && (vk_model.mtp_committed_q_len() == 0u);
+        vk_model.forward_mtp_token(bad2, vk_model.scratch_R_addr(), true, &tmp_l, nullptr);
+        comm_stay0 = comm_stay0 && (vk_model.mtp_committed_q_len() == 0u) && (vk_model.mtp_pos() == 65u);
+
+        vk_model.restore_state();
+        vk_model.forward_mtp_token(stream[63], vk_model.mtp_seed_addr(), true, &aft_mtp_l, nullptr);
+        const auto [md, mi] = max_abs_diff_vec(base_mtp_l, aft_mtp_l);
+        (void)mi;
+        const bool ok_e = comm_stay0 && (md < 1e-6);
+        std::printf("  [boundary-b1-mtp-draft] 62->65: mtp_comm_stay0=%s max|dlogit|=%.3e -> %s\n",
+                    comm_stay0 ? "YES" : "NO", md, ok_e ? "PASS" : "FAIL");
+        if (!ok_e) ok = false;
+    } else {
+        std::printf("  [boundary-b1-mtp-draft] SKIP (MTP disabled)\n");
+    }
+
+    // Test F (B2 regression): forward_prefill_rows fallback (B=5, row_logits==nullptr, row_argmax_out!=nullptr)
+    // crossing 62->67 must keep committed_q_len==0 and populate row_argmax_out[0..4].
+    {
+        std::vector<int32_t> pr62(stream.begin(), stream.begin() + 62);
+        vk_model.reset_state();
+        vk_model.forward_prefill(pr62, true, nullptr, nullptr, false);
+        const bool pre_ok = (vk_model.pos() == 62u) && (vk_model.committed_q_len() == 0u);
+        vk_model.snapshot_state();
+
+        std::vector<float> base_l0, base_l1, base_l2;
+        vk_model.forward_token(stream[62], true, &base_l0, nullptr, false);
+        vk_model.forward_token(stream[63], true, &base_l1, nullptr, false);
+        vk_model.forward_token(stream[64], true, &base_l2, nullptr, false);
+
+        vk_model.restore_state();
+        const int32_t vmod = static_cast<int32_t>(vk_model.config().vocab_size);
+        std::vector<int32_t> verify5 = {
+            stream[62],
+            (stream[63] + 17) % vmod,
+            (stream[64] + 31) % vmod,
+            (stream[65] + 47) % vmod,
+            (stream[66] + 61) % vmod,
+        };
+        std::vector<int32_t> argmax_out;
+        vk_model.forward_prefill_rows(verify5, nullptr, nullptr, nullptr, &argmax_out, false);
+        const bool comm_stay0 = pre_ok && (vk_model.pos() == 67u) && (vk_model.committed_q_len() == 0u);
+        const bool row0_top1 = (!argmax_out.empty()) && (argmax_out[0] == argmax_restricted(base_l0, nullptr));
+
+        vk_model.restore_state();
+        std::vector<float> aft_l0, aft_l1, aft_l2;
+        vk_model.forward_token(stream[62], true, &aft_l0, nullptr, false);
+        vk_model.forward_token(stream[63], true, &aft_l1, nullptr, false);
+        vk_model.forward_token(stream[64], true, &aft_l2, nullptr, false);
+        const auto [d0, i0] = max_abs_diff_vec(base_l0, aft_l0);
+        const auto [d1, i1] = max_abs_diff_vec(base_l1, aft_l1);
+        const auto [d2, i2] = max_abs_diff_vec(base_l2, aft_l2);
+        (void)i0; (void)i1; (void)i2;
+        const bool same_top = (argmax_restricted(base_l0, nullptr) == argmax_restricted(aft_l0, nullptr)) &&
+                              (argmax_restricted(base_l1, nullptr) == argmax_restricted(aft_l1, nullptr)) &&
+                              (argmax_restricted(base_l2, nullptr) == argmax_restricted(aft_l2, nullptr));
+        const bool ok_f = comm_stay0 && (argmax_out.size() == 5u) && row0_top1 &&
+                          (d0 < 1e-4) && (d1 < 1e-4) && (d2 < 1e-4) && same_top;
+        std::printf("  [boundary-b2-pf-rows-b5] 62->67: comm_stay0=%s argmax_sz=%zu row0_top1=%s max|dlogit|=(%.3e, %.3e, %.3e) -> %s\n",
+                    comm_stay0 ? "YES" : "NO", argmax_out.size(), row0_top1 ? "MATCH" : "DIFF",
+                    d0, d1, d2, ok_f ? "PASS" : "FAIL");
+        if (!ok_f) ok = false;
+    }
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1251,6 +1554,15 @@ int main(int argc, char** argv) {
         bool use_ngram = false;
         bool gemv_parity = false;
         bool graphics_queue = (std::getenv("QWEN4_VK_GRAPHICS_QUEUE") != nullptr);
+        KvCacheMode kv_mode = KvCacheMode::Int8G8;
+        if (const char* env_kv = std::getenv("QWEN4_KV_CACHE")) {
+            if (*env_kv) kv_mode = parse_kv_mode(env_kv);
+        }
+        bool int4_kv_check = false;
+        uint32_t niah_len = 0;
+        std::string ppl_file;
+        uint32_t ppl_tokens = 512;
+        uint32_t kv_bench_len = 0;
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -1324,6 +1636,18 @@ int main(int argc, char** argv) {
                 gemv_parity = true;
             } else if (arg == "--graphics-queue") {
                 graphics_queue = true;
+            } else if (arg == "--kv-cache" && i + 1 < argc) {
+                kv_mode = parse_kv_mode(argv[++i]);
+            } else if (arg == "--int4-kv-check") {
+                int4_kv_check = true;
+            } else if (arg == "--niah" && i + 1 < argc) {
+                niah_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--ppl-file" && i + 1 < argc) {
+                ppl_file = argv[++i];
+            } else if (arg == "--ppl-tokens" && i + 1 < argc) {
+                ppl_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--kv-bench" && i + 1 < argc) {
+                kv_bench_len = static_cast<uint32_t>(std::stoul(argv[++i]));
             } else if (arg == "-h" || arg == "--help") {
                 print_usage(argv[0]);
                 return 0;
@@ -1351,14 +1675,14 @@ int main(int argc, char** argv) {
         const double gguf_open_ms = std::chrono::duration<double, std::milli>(t_open1 - t_open0).count();
 
         const float resolved_spec_min_p = (spec_min_p >= 0.0f) ? spec_min_p : (spec >= 3 ? 0.5f : 0.0f);
-        const bool enable_mtp = (spec > 0 || mtp_check || verify_parity);
+        const bool enable_mtp = (spec > 0 || mtp_check || verify_parity || int4_kv_check);
 
         VkContextConfig vcfg;
         vcfg.enable_validation = validation;
         vcfg.prefer_dedicated_compute = !graphics_queue;
         VkContext ctx(vcfg);
 
-        VkQwen4Model vk_model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp);
+        VkQwen4Model vk_model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp, kv_mode);
         vk_model.set_moe_exec_mode(moe_mode);
         vk_model.set_profile_timestamps(profile_timestamps);
 
@@ -1376,6 +1700,12 @@ int main(int argc, char** argv) {
         std::cout << "CoopMatrix 16x16   : " << (ctx.has_cooperative_matrix() ? "YES (F16*F16->F32)" : "NO") << "\n";
         std::cout << "CPU Worker Pool    : " << vk_model.cpu_worker_threads() << " threads (AVX2 + FMA3)\n";
         std::cout << "MoE Exec Mode      : " << moe_mode_name(moe_mode) << "\n";
+        std::cout << "KV Cache           : mode=" << kv_cache_mode_name(vk_model.kv_cache_mode())
+                  << " offload=" << (vk_model.kv_offload_enabled() ? "ON" : "OFF")
+                  << " vram_fixed=" << fmt_mib(vk_model.kv_vram_fixed_bytes())
+                  << " vram_res=" << fmt_mib(vk_model.kv_reserve_bytes())
+                  << " host=" << fmt_mib(vk_model.kv_host_bytes())
+                  << " pages=" << vk_model.allocated_kv_pages() << "/" << vk_model.max_kv_pages() << "\n";
         std::cout << "Validation Layer   : " << (ctx.validation_enabled() ? "ON" : "OFF") << "\n";
         std::cout << "GGUF Mmap + Init   : " << std::fixed << std::setprecision(1) << gguf_open_ms << " ms\n";
         std::cout << "VRAM Dense+LUTs    : " << vk_model.dense_tensor_count() << " tensors, "
@@ -1387,6 +1717,246 @@ int main(int argc, char** argv) {
                   << " slots of 10240, " << std::setprecision(1)
                   << (100.0 * cs.total_slots / 10240.0) << "%)\n";
         print_budget("VRAM Budget (WDDM Guardrail < 6.60 GiB)", snap);
+
+        if (int4_kv_check) {
+            std::vector<int32_t> vocab;
+            if (!draft_vocab_path.empty()) {
+                vocab = load_draft_vocab_file(draft_vocab_path);
+                vk_model.set_draft_vocab(vocab);
+            }
+            std::cout << "\n=== Gate 2: int4_asym KV Check (mode=" << kv_cache_mode_name(vk_model.kv_cache_mode())
+                      << ", offload=" << (vk_model.kv_offload_enabled() ? "ON" : "OFF") << ") ===\n";
+            bool ok = vk_model.verify_int4_kv_single_layer(trace);
+            ok = run_chunk_boundary_rollback_tests(vk_model, tok, vocab.empty() ? nullptr : &vocab, trace) && ok;
+            if (validation) {
+                const uint64_t verr = ctx.validation_errors();
+                const uint64_t vwarn = ctx.validation_warnings();
+                std::printf("[validation] errors=%llu warnings=%llu\n",
+                            static_cast<unsigned long long>(verr),
+                            static_cast<unsigned long long>(vwarn));
+                ok = ok && (verr == 0) && (vwarn == 0);
+            }
+            std::printf("[int4-kv-check] %s\n", ok ? "PASS" : "FAIL");
+            return ok ? 0 : 1;
+        }
+
+        if (niah_len > 0) {
+            const std::string needle = "7391548";
+            const std::string needle_txt = "\nThe secret passkey is " + needle + ". Remember the passkey " + needle + ".\n";
+            const std::string q_txt = "\nQuestion: What is the 7-digit secret passkey mentioned above?\nAnswer: The secret passkey is";
+            const auto needle_ids = tok.encode(needle_txt, false);
+            const auto q_ids = tok.encode(q_txt, false);
+            if (niah_len <= needle_ids.size() + q_ids.size() + 16u) {
+                throw std::runtime_error("--niah length too small");
+            }
+            const size_t hay_len = niah_len - needle_ids.size() - q_ids.size();
+            const auto hay = build_repo_token_stream(tok, hay_len);
+            std::vector<int32_t> prompt;
+            prompt.reserve(niah_len);
+            const size_t ins = hay_len / 2u;
+            prompt.insert(prompt.end(), hay.begin(), hay.begin() + static_cast<std::ptrdiff_t>(ins));
+            prompt.insert(prompt.end(), needle_ids.begin(), needle_ids.end());
+            prompt.insert(prompt.end(), hay.begin() + static_cast<std::ptrdiff_t>(ins), hay.end());
+            prompt.insert(prompt.end(), q_ids.begin(), q_ids.end());
+
+            vk_model.reset_state();
+            vk_model.reset_expert_cache_stats();
+            std::vector<float> logits;
+            VkPrefillTimings pft{};
+            const auto tp0 = clk::now();
+            vk_model.forward_prefill(prompt, true, &logits, &pft, false);
+            const double pf_ms = std::chrono::duration<double, std::milli>(clk::now() - tp0).count();
+
+            const uint32_t gen_n = (decode_tokens > 0) ? decode_tokens : 24u;
+            std::string gen;
+            double dec_ms = 0.0;
+            uint64_t dh = 0, dm = 0;
+            const auto ecs0 = vk_model.expert_cache_stats();
+            vk_model.set_profile_timestamps(true);
+            vk_model.reset_qsa_timing_accum();
+            for (uint32_t d = 0; d < gen_n; ++d) {
+                const int32_t nid = argmax_restricted(logits, nullptr);
+                gen += tok.decode_token(nid);
+                if (d + 1 < gen_n) {
+                    VkForwardTimings ft{};
+                    const auto td0 = clk::now();
+                    vk_model.forward_token(nid, true, &logits, &ft, false);
+                    dec_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+                    dh += ft.moe_hits;
+                    dm += ft.moe_misses;
+                }
+            }
+            const double qsa_us = vk_model.last_qsa_attn_us_per_layer();
+            const bool found = (gen.find(needle) != std::string::npos);
+            const double pf_tps = pf_ms > 0.0 ? (1000.0 * prompt.size() / pf_ms) : 0.0;
+            const double dec_tps = (gen_n > 1 && dec_ms > 0.0) ? (1000.0 * (gen_n - 1) / dec_ms) : 0.0;
+            const double hit_pct = (dh + dm) ? (100.0 * static_cast<double>(dh) / static_cast<double>(dh + dm)) : 0.0;
+            std::printf("[niah] len=%zu kv=%s offload=%d exact_match=%s needle=%s\n",
+                        prompt.size(), kv_cache_mode_name(vk_model.kv_cache_mode()),
+                        vk_model.kv_offload_enabled() ? 1 : 0, found ? "PASS" : "FAIL", needle.c_str());
+            std::printf("       prefill=%.1f ms (%.2f tok/s) decode=%.2f tok/s qsa_attn=%.2f us/layer "
+                        "hit=%.1f%% ec_budget=%.2f MiB (%u slots/l) DEVICE_LOCAL=%.2f MiB kv_vram=%.2f MiB kv_host=%.2f MiB\n",
+                        pf_ms, pf_tps, dec_tps, qsa_us, hit_pct,
+                        static_cast<double>(ecs0.cache_bytes_reserved) / (1024.0 * 1024.0), ecs0.slots_per_layer,
+                        dev_local_usage_mib(vk_model),
+                        static_cast<double>(vk_model.kv_vram_fixed_bytes()) / (1024.0 * 1024.0),
+                        static_cast<double>(vk_model.kv_host_bytes()) / (1024.0 * 1024.0));
+            std::printf("       output=\"%s\"\n", escape_printable(gen).c_str());
+            if (validation) {
+                std::printf("[validation] errors=%llu warnings=%llu\n",
+                            (unsigned long long)ctx.validation_errors(),
+                            (unsigned long long)ctx.validation_warnings());
+                if (ctx.validation_errors() || ctx.validation_warnings()) return 1;
+            }
+            return found ? 0 : 1;
+        }
+
+        if (!ppl_file.empty()) {
+            std::ifstream ifs(ppl_file, std::ios::binary);
+            if (!ifs) throw std::runtime_error("Failed to open --ppl-file: " + ppl_file);
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            auto ids = tok.encode(ss.str(), true);
+            if (ids.size() < 4u) throw std::runtime_error("--ppl-file yielded < 4 tokens");
+            if (ids.size() > ppl_tokens) ids.resize(ppl_tokens);
+
+            vk_model.reset_state();
+            vk_model.reset_expert_cache_stats();
+            std::vector<float> logits;
+            double nll_sum = 0.0;
+            size_t n_pred = 0;
+            double tot_ms = 0.0;
+            for (size_t i = 0; i + 1 < ids.size(); ++i) {
+                VkForwardTimings ft{};
+                vk_model.forward_token(ids[i], true, &logits, &ft, false);
+                tot_ms += ft.total_ms;
+                const int32_t target = ids[i + 1];
+                float mx = logits[0];
+                for (float v : logits) if (v > mx) mx = v;
+                double ex = 0.0;
+                for (float v : logits) ex += std::exp(static_cast<double>(v - mx));
+                const double log_p = static_cast<double>(logits[static_cast<size_t>(target)] - mx) - std::log(ex);
+                nll_sum -= log_p;
+                ++n_pred;
+            }
+            const double mean_nll = nll_sum / static_cast<double>(n_pred);
+            const double ppl = std::exp(mean_nll);
+            std::string cont;
+            for (int d = 0; d < 48; ++d) {
+                const int32_t nid = argmax_restricted(logits, nullptr);
+                cont += tok.decode_token(nid);
+                if (d + 1 < 48) vk_model.forward_token(nid, true, &logits, nullptr, false);
+            }
+            std::printf("[ppl] file=%s tokens=%zu kv=%s mean_nll=%.6f ppl=%.4f eval_ms=%.1f\n",
+                        ppl_file.c_str(), ids.size(), kv_cache_mode_name(vk_model.kv_cache_mode()),
+                        mean_nll, ppl, tot_ms);
+            std::printf("      cont=\"%s\"\n", escape_printable(cont).c_str());
+            return 0;
+        }
+
+        if (kv_bench_len > 0) {
+            std::vector<int32_t> vocab;
+            if (!draft_vocab_path.empty()) {
+                vocab = load_draft_vocab_file(draft_vocab_path);
+                vk_model.set_draft_vocab(vocab);
+            }
+            const std::vector<int32_t>* vocab_p = vocab.empty() ? nullptr : &vocab;
+            const uint32_t gen_n = (decode_tokens > 0) ? decode_tokens : 128u;
+            const auto prompt = build_repo_token_stream(tok, kv_bench_len);
+
+            // Warm cache lightly only on spec=0/on? Run clean single cold+prefill -> 128 tok decode matching server behavior
+            if (spec == 0) {
+                vk_model.reset_state();
+                vk_model.reset_expert_cache_stats();
+                vk_model.set_profile_timestamps(false);
+                std::vector<float> logits;
+                VkPrefillTimings pft{};
+                const auto tp0 = clk::now();
+                vk_model.forward_prefill(prompt, true, &logits, &pft, false);
+                const double pf_ms = std::chrono::duration<double, std::milli>(clk::now() - tp0).count();
+
+                std::vector<double> step_ms;
+                step_ms.reserve(gen_n);
+                uint64_t dh = 0, dm = 0;
+                double dec_ms_tot = 0.0;
+                const uint32_t prof_start = (gen_n > 8u) ? (gen_n - 8u) : 0u;
+                for (uint32_t d = 0; d < gen_n; ++d) {
+                    if (d == prof_start) {
+                        vk_model.reset_qsa_timing_accum();
+                        vk_model.set_profile_timestamps(true);
+                    }
+                    const int32_t nid = argmax_restricted(logits, nullptr);
+                    VkForwardTimings ft{};
+                    const auto td0 = clk::now();
+                    vk_model.forward_token(nid, true, &logits, &ft, false);
+                    const double dt = std::chrono::duration<double, std::milli>(clk::now() - td0).count();
+                    if (d < prof_start) step_ms.push_back(dt);
+                    dec_ms_tot += dt;
+                    dh += ft.moe_hits;
+                    dm += ft.moe_misses;
+                }
+                const double qsa_us = vk_model.last_qsa_attn_us_per_layer();
+                vk_model.set_profile_timestamps(false);
+                std::sort(step_ms.begin(), step_ms.end());
+                const double med_ms = step_ms.empty() ? (dec_ms_tot / gen_n) : step_ms[step_ms.size() / 2u];
+                const double med_tps = med_ms > 0.0 ? (1000.0 / med_ms) : 0.0;
+                const double avg_tps = dec_ms_tot > 0.0 ? (1000.0 * gen_n / dec_ms_tot) : 0.0;
+                const double pf_tps = pf_ms > 0.0 ? (1000.0 * prompt.size() / pf_ms) : 0.0;
+                const double hit_pct = (dh + dm) ? (100.0 * static_cast<double>(dh) / static_cast<double>(dh + dm)) : 0.0;
+                const auto ecs_now = vk_model.expert_cache_stats();
+                std::printf("[kv-bench] len=%u kv=%s offload=%d spec=0 gen=%u pf_tok_s=%.2f pf_ms=%.1f "
+                            "dec_med_tok_s=%.2f dec_avg_tok_s=%.2f qsa_attn_us=%.2f mtp_acc=n/a "
+                            "ec_hit=%.2f%% ec_mib=%.2f ec_slots=%u/l "
+                            "DEVICE_LOCAL=%.2f MiB kv_vram=%.2f MiB kv_host=%.2f MiB kv_pages=%u/%u\n",
+                            kv_bench_len, kv_cache_mode_name(vk_model.kv_cache_mode()),
+                            vk_model.kv_offload_enabled() ? 1 : 0, gen_n, pf_tps, pf_ms,
+                            med_tps, avg_tps, qsa_us, hit_pct,
+                            static_cast<double>(ecs_now.cache_bytes_reserved) / (1024.0 * 1024.0),
+                            ecs_now.slots_per_layer,
+                            dev_local_usage_mib(vk_model),
+                            static_cast<double>(vk_model.kv_vram_fixed_bytes()) / (1024.0 * 1024.0),
+                            static_cast<double>(vk_model.kv_host_bytes()) / (1024.0 * 1024.0),
+                            vk_model.allocated_kv_pages(), vk_model.max_kv_pages());
+            } else {
+                vk_model.set_profile_timestamps(false);
+                const auto sm = run_spec_pass(vk_model, tok, prompt, spec, gen_n, vocab_p, mtp_window,
+                                              false, false, resolved_spec_min_p, false);
+                const double pf_tps = sm.prefill_ms > 0.0 ? (1000.0 * prompt.size() / sm.prefill_ms) : 0.0;
+                const double dec_tps = sm.decode_ms > 0.0 ? (1000.0 * sm.tokens.size() / sm.decode_ms) : 0.0;
+                const double acc_pct = sm.drafts ? (100.0 * static_cast<double>(sm.accepted) / static_cast<double>(sm.drafts)) : 0.0;
+                const double hit_pct = (sm.hits + sm.misses) ? (100.0 * static_cast<double>(sm.hits) / static_cast<double>(sm.hits + sm.misses)) : 0.0;
+                const auto ecs_now = vk_model.expert_cache_stats();
+                // Single traced forward_token after decode for QSA_Dec attention µs/layer
+                vk_model.reset_qsa_timing_accum();
+                vk_model.set_profile_timestamps(true);
+                vk_model.forward_token(sm.tokens.back(), false, nullptr, nullptr, false);
+                const double qsa_us = vk_model.last_qsa_attn_us_per_layer();
+                vk_model.set_profile_timestamps(false);
+                std::printf("[kv-bench] len=%u kv=%s offload=%d spec=%d gen=%zu pf_tok_s=%.2f pf_ms=%.1f "
+                            "dec_med_tok_s=%.2f dec_avg_tok_s=%.2f qsa_attn_us=%.2f mtp_acc=%.2f%% (%llu/%llu) "
+                            "ec_hit=%.2f%% ec_mib=%.2f ec_slots=%u/l "
+                            "DEVICE_LOCAL=%.2f MiB kv_vram=%.2f MiB kv_host=%.2f MiB kv_pages=%u/%u\n",
+                            kv_bench_len, kv_cache_mode_name(vk_model.kv_cache_mode()),
+                            vk_model.kv_offload_enabled() ? 1 : 0, spec, sm.tokens.size(), pf_tps, sm.prefill_ms,
+                            dec_tps, dec_tps, qsa_us, acc_pct,
+                            static_cast<unsigned long long>(sm.accepted),
+                            static_cast<unsigned long long>(sm.drafts),
+                            hit_pct,
+                            static_cast<double>(ecs_now.cache_bytes_reserved) / (1024.0 * 1024.0),
+                            ecs_now.slots_per_layer,
+                            dev_local_usage_mib(vk_model),
+                            static_cast<double>(vk_model.kv_vram_fixed_bytes()) / (1024.0 * 1024.0),
+                            static_cast<double>(vk_model.kv_host_bytes()) / (1024.0 * 1024.0),
+                            vk_model.allocated_kv_pages(), vk_model.max_kv_pages());
+            }
+            if (validation) {
+                std::printf("[validation] errors=%llu warnings=%llu\n",
+                            (unsigned long long)ctx.validation_errors(),
+                            (unsigned long long)ctx.validation_warnings());
+                if (ctx.validation_errors() || ctx.validation_warnings()) return 1;
+            }
+            return 0;
+        }
 
         if (gemv_parity) {
             const bool ok = vk_model.verify_multrow_gemv(true);
@@ -1496,11 +2066,11 @@ int main(int argc, char** argv) {
 
             bool ok = true;
             if (mtp_check) {
-                const std::vector<std::pair<std::string, std::string>> prompts = {
+                const std::vector<std::pair<std::string, std::string>> mtp_prompts = {
                     {"short", "The capital of France is"},
                     {"coding", default_coding_prompt()},
                 };
-                for (const auto& [name, pr] : prompts) {
+                for (const auto& [name, pr] : mtp_prompts) {
                     // Warm expert cache once on the prompt so forward_prefill executes identical
                     // GPU/CPU MoE paths across spec=0, spec=2, and spec=3.
                     {

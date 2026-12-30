@@ -1,0 +1,109 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Direct-BDA paged channel-wise asymmetric int4 encoder for QSA 4-token-block layout.
+// Dispatch(2, n_chunks, 4), local_size = (64, 1, 1):
+//   kh = wg.x (0..1), ch = chunk_start + wg.y, d = wg.z * 64 + lid.x (0..255).
+// Page layout (4096 tokens = 64 chunks = 1024 4-token QSA blocks):
+//   k_q[pg], v_q[pg]: [1024 blk4][H_kv=2][D=256] uint16_t (4 LSB-first nibbles/dim)
+//   k_s[pg]:          [64 chunks][H_kv=2][D=256] f16vec2(scale, zmin)
+//   v_s[pg]:          [64 chunks] (vc64) or [128 sub-chunks] (vc32) of f16vec2(scale, zmin)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer U16OutRef { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F16Vec2OutRef { f16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
+    uint64_t k_q[32];
+    uint64_t v_q[32];
+    uint64_t k_s[32];
+    uint64_t v_s[32];
+    uint64_t idx_p[32];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t k_tail_ptr;     // [128][2][256] F16 ring buffer (slot = t & 127)
+    uint64_t v_tail_ptr;     // [128][2][256] F16 ring buffer
+    uint64_t k_batch_ptr;    // [batch_len][2][256] F32 post-RoPE K (optional, 0 if unused)
+    uint64_t v_batch_ptr;    // [batch_len][2][256] F32 V (optional, 0 if unused)
+    uint64_t page_table_ptr; // KvPageTable
+    uint     chunk_start;    // first global 64-token chunk index
+    uint     n_chunks;       // number of 64-token chunks to encode
+    uint     pos_batch;      // global token position of batch[0]
+    uint     batch_len;      // 0 when reading purely from ring tail
+    uint     v_chunk_size;   // 64 or 32
+    uint     _pad;
+} pc;
+
+float load_val(bool is_v, uint t, uint kh, uint d) {
+    if (pc.batch_len > 0u && t >= pc.pos_batch) {
+        uint64_t bp = is_v ? pc.v_batch_ptr : pc.k_batch_ptr;
+        return F32Ref(bp).v[((t - pc.pos_batch) * 2u + kh) * 256u + d];
+    }
+    uint64_t tp = is_v ? pc.v_tail_ptr : pc.k_tail_ptr;
+    return float(F16Ref(tp).v[((t & 127u) * 2u + kh) * 256u + d]);
+}
+
+void encode_subchunk(bool is_v, uint64_t q_pg_ptr, uint64_t s_pg_ptr,
+                     uint blk_base_pg, uint s_idx_pg, uint t_start, uint sub_len,
+                     uint kh, uint d) {
+    float vals[64];
+    float vmin = load_val(is_v, t_start, kh, d);
+    float vmax = vmin;
+    vals[0] = vmin;
+    for (uint i = 1u; i < sub_len; ++i) {
+        float x = load_val(is_v, t_start + i, kh, d);
+        vals[i] = x;
+        vmin = min(vmin, x);
+        vmax = max(vmax, x);
+    }
+
+    float range = clamp(vmax - vmin, 0.0, 65504.0 * 15.0);
+    float16_t s16 = float16_t((vmax > vmin) ? min(range * (1.0 / 15.0), 65504.0) : 0.0);
+    float16_t z16 = float16_t(clamp(vmin, -65504.0, 65504.0));
+    F16Vec2OutRef(s_pg_ptr).v[(s_idx_pg * 2u + kh) * 256u + d] = f16vec2(s16, z16);
+
+    float s = float(s16);
+    float z = float(z16);
+    float inv_s = (s > 0.0) ? (1.0 / s) : 0.0;
+
+    U16OutRef q_out = U16OutRef(q_pg_ptr);
+    uint n_quads = sub_len >> 2u;
+    for (uint q = 0u; q < n_quads; ++q) {
+        uint tb = q << 2u;
+        uint q0 = uint(clamp(roundEven((vals[tb + 0u] - z) * inv_s), 0.0, 15.0));
+        uint q1 = uint(clamp(roundEven((vals[tb + 1u] - z) * inv_s), 0.0, 15.0));
+        uint q2 = uint(clamp(roundEven((vals[tb + 2u] - z) * inv_s), 0.0, 15.0));
+        uint q3 = uint(clamp(roundEven((vals[tb + 3u] - z) * inv_s), 0.0, 15.0));
+        uint word = q0 | (q1 << 4u) | (q2 << 8u) | (q3 << 12u);
+        q_out.v[((blk_base_pg + q) * 2u + kh) * 256u + d] = uint16_t(word);
+    }
+}
+
+void main() {
+    uint kh = gl_WorkGroupID.x;
+    uint ch_rel = gl_WorkGroupID.y;
+    uint d = gl_WorkGroupID.z * 64u + gl_LocalInvocationID.x;
+    if (d >= 256u || kh >= 2u || ch_rel >= pc.n_chunks) return;
+
+    uint ch = pc.chunk_start + ch_rel;
+    uint pg = ch >> 6u;     // 64 chunks per 4096-token page
+    uint ch_p = ch & 63u;
+    uint t0 = ch * 64u;
+    uint blk_base_pg = ch_p * 16u;
+
+    KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+    encode_subchunk(false, pt.k_q[pg], pt.k_s[pg], blk_base_pg, ch_p, t0, 64u, kh, d);
+    if (pc.v_chunk_size == 32u) {
+        encode_subchunk(true, pt.v_q[pg], pt.v_s[pg], blk_base_pg + 0u, ch_p * 2u + 0u, t0 +  0u, 32u, kh, d);
+        encode_subchunk(true, pt.v_q[pg], pt.v_s[pg], blk_base_pg + 8u, ch_p * 2u + 1u, t0 + 32u, 32u, kh, d);
+    } else {
+        encode_subchunk(true, pt.v_q[pg], pt.v_s[pg], blk_base_pg, ch_p, t0, 64u, kh, d);
+    }
+}

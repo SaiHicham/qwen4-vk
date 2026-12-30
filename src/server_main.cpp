@@ -20,9 +20,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -1381,6 +1383,8 @@ private:
         j["prefix_cached_tokens"] = prefix_cached_tokens_;
         j["prefix_cache_entries"] = prefix_cache_.size();
         j["requests"] = requests_.load();
+        j["kv_cache"] = kv_cache_mode_name(model_.kv_cache_mode());
+        j["kv_offload"] = model_.kv_offload_enabled();
         return j;
     }
 
@@ -1667,8 +1671,18 @@ private:
 void print_usage(const char* argv0) {
     std::printf("Usage: %s [--model <shard1>] [--ple <shard2>] [--shards <p1> <p2>] [--port N]\n"
                 "          [--max-seq M] [--cache-mib N] [--shader-dir <dir>] [--reasoning-effort none|low|high]\n"
-                "          [--spec K] [--spec-min-p P] [--draft-vocab <path|full>] [--validation]\n",
+                "          [--spec K] [--spec-min-p P] [--draft-vocab <path|full>] [--kv-cache int8|int4_c64|int4_kc64_vc32]\n"
+                "          [--validation]\n",
                 argv0);
+}
+
+KvCacheMode parse_kv_mode(const std::string& raw) {
+    std::string s = raw;
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "int8" || s == "int8-g8" || s == "int8_g8") return KvCacheMode::Int8G8;
+    if (s == "int4" || s == "int4_c64" || s == "int4-c64" || s == "c64") return KvCacheMode::Int4C64;
+    if (s == "int4_kc64_vc32" || s == "int4-kc64-vc32" || s == "kc64_vc32") return KvCacheMode::Int4Kc64Vc32;
+    throw std::runtime_error("Unknown --kv-cache mode: " + raw + " (expected int8|int4_c64|int4_kc64_vc32)");
 }
 
 } // namespace
@@ -1690,6 +1704,10 @@ int main(int argc, char** argv) {
         float spec_min_p = -1.0f;
         std::string draft_vocab_path;
         bool validation = false;
+        KvCacheMode kv_mode = KvCacheMode::Int8G8;
+        if (const char* env_kv = std::getenv("QWEN4_KV_CACHE")) {
+            if (*env_kv) kv_mode = parse_kv_mode(env_kv);
+        }
 
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -1706,6 +1724,7 @@ int main(int argc, char** argv) {
             else if (arg == "--spec" && i + 1 < argc) spec = std::stoi(argv[++i]);
             else if (arg == "--spec-min-p" && i + 1 < argc) spec_min_p = std::stof(argv[++i]);
             else if (arg == "--draft-vocab" && i + 1 < argc) draft_vocab_path = argv[++i];
+            else if (arg == "--kv-cache" && i + 1 < argc) kv_mode = parse_kv_mode(argv[++i]);
             else if (arg == "--validation") validation = true;
             else if (arg == "-h" || arg == "--help") { print_usage(argv[0]); return 0; }
             else { std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str()); print_usage(argv[0]); return 2; }
@@ -1721,7 +1740,7 @@ int main(int argc, char** argv) {
         vcfg.enable_validation = validation;
         vcfg.prefer_dedicated_compute = true;
         VkContext ctx(vcfg);
-        VkQwen4Model model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp);
+        VkQwen4Model model = VkQwen4Model::load(ctx, arch, shader_dir, max_seq, cache_mib, enable_mtp, kv_mode);
         const uint64_t released_mmap = model.release_redundant_shard_mappings(arch);
         if (released_mmap > 0) {
             std::printf("[server] released redundant shard mmap: %.2f GiB\n",
@@ -1768,11 +1787,15 @@ int main(int argc, char** argv) {
         const auto ecs = model.expert_cache_stats();
         const char* pc_env = std::getenv("QWEN4_PREFIX_CACHE");
         const size_t pc_slots = (pc_env && *pc_env && pc_env[0] == '0') ? 0u : 8u;
-        std::printf("[server] DEVICE_LOCAL: %.2f MiB | slots/layer=%u total_slots=%u | kv_reserve=%.2f MiB (%u pages)\n",
+        std::printf("[server] DEVICE_LOCAL: %.2f MiB | slots/layer=%u total_slots=%u | kv=%s offload=%d kv_vram_fixed=%.2f MiB kv_res=%.2f MiB kv_host=%.2f MiB (%u/%u pages)\n",
                     static_cast<double>(dev) / (1024.0 * 1024.0),
                     ecs.slots_per_layer, ecs.total_slots,
+                    kv_cache_mode_name(model.kv_cache_mode()),
+                    model.kv_offload_enabled() ? 1 : 0,
+                    static_cast<double>(model.kv_vram_fixed_bytes()) / (1024.0 * 1024.0),
                     static_cast<double>(model.kv_reserve_bytes()) / (1024.0 * 1024.0),
-                    model.max_kv_pages());
+                    static_cast<double>(model.kv_host_bytes()) / (1024.0 * 1024.0),
+                    model.allocated_kv_pages(), model.max_kv_pages());
         std::printf("[server] prefix_cache: %zu slots (%.2f MiB/ckpt)\n",
                     pc_slots, static_cast<double>(model.host_checkpoint_bytes()) / (1024.0 * 1024.0));
         std::fflush(stdout);

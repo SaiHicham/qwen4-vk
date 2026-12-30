@@ -1,0 +1,437 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Integrated Wave32 int4_asym KV decode kernel (port of Phase 3 locked attn_int4_asym_p3_l3.comp).
+//   local_size = (32, 8, 1) -> 1 WG = (1 kvHead, 1 split), 8 Q-heads/WG (GQA=8:1, D=256).
+//   IS_SPARSE == 0 (dense, pos <= 2050): full chunk hoisting (qS, biasK, sV) on raw 0..15 f16vec4 LDS.
+//   IS_SPARSE == 1 (sparse top-512, pos >= 2051): cooperative dequant u4*s+z -> real FP16 f16vec4 LDS
+//                                                  (mixed committed int4 + uncommitted FP16 tail),
+//                                                  no chunk hoisting, raw q directly.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint IS_SPARSE = 0u;
+layout(constant_id = 1) const uint CHUNK_SIZE_V = 64u;
+
+const uint HEAD_DIM = 256u;
+const uint N_BLK = 8u;
+const uint V_TILES = CHUNK_SIZE_V / 16u; // 4 for vc64, 2 for vc32
+const uint MAX_SPLITS = 32u;
+const uint SPLIT_ML_OFF_BYTES = 16u * MAX_SPLITS * 256u * 4u; // 524288 B
+const float ATTN_SCALE = 0.0625;
+const float LOG2E = 1.4426950408889634;
+const float LN2   = 0.6931471805599453;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16Ref { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F16Vec2Ref { f16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer F32OutRef { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer Vec2OutRef { vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
+    uint64_t k_q[32];
+    uint64_t v_q[32];
+    uint64_t k_s[32];
+    uint64_t v_s[32];
+    uint64_t idx_p[32];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvInt4HotDescRef {
+    uint64_t hot_k_q;
+    uint64_t hot_v_q;
+    uint64_t hot_k_s;
+    uint64_t hot_v_s;
+    uint64_t block_slot_ptr;
+    uint64_t slot_block_ptr;
+    uint64_t slot_last_gen_ptr;
+    uint64_t meta_ptr;
+    uint64_t chunk_slot_ptr;
+    uint64_t cslot_chunk_ptr;
+    uint64_t cslot_last_gen_ptr;
+    uint64_t cmeta_ptr;
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t q_full_ptr;        // [16 * 512] F32 (gate half for n_splits == 1 fast path)
+    uint64_t q_cur_ptr;         // [16 * 256] F32
+    uint64_t page_table_ptr;    // KvPageTable
+    uint64_t k_tail_ptr;        // [128][2][256] F16
+    uint64_t v_tail_ptr;        // [128][2][256] F16
+    uint64_t sel_blocks_ptr;    // [512] uint32 sorted block IDs
+    uint64_t attn_out_ptr;      // [16 * 256] F32
+    uint64_t hot_ptr;           // 0 or KvInt4HotDesc
+    uint64_t split_scratch_ptr; // [16 * 32 * 256 F32 | 16 * 32 vec2(m, l)]
+    uint     pos;
+    uint     committed_q_len;   // multiple of 64
+    uint     hot_max_blocks;
+    uint     hot_max_chunks;
+    uint     n_splits;          // 1..32
+    uint     _pad;
+} pc;
+
+// 16,384 B LDS: 4 quads x 256 dims x f16vec4 (16 tokens x 256 dims K & V).
+shared f16vec4 s_kf[4][HEAD_DIM];
+shared f16vec4 s_vf[4][HEAD_DIM];
+
+f16vec4 unpack_u4_quad_raw(uint word) {
+    return f16vec4(
+        float16_t((word >>  0u) & 0xFu),
+        float16_t((word >>  4u) & 0xFu),
+        float16_t((word >>  8u) & 0xFu),
+        float16_t((word >> 12u) & 0xFu)
+    );
+}
+
+f16vec4 dequant_u4_quad_f16(uint word, vec2 sz) {
+    float x0 = fma(float((word >>  0u) & 0xFu), sz.x, sz.y);
+    float x1 = fma(float((word >>  4u) & 0xFu), sz.x, sz.y);
+    float x2 = fma(float((word >>  8u) & 0xFu), sz.x, sz.y);
+    float x3 = fma(float((word >> 12u) & 0xFu), sz.x, sz.y);
+    return f16vec4(
+        float16_t(clamp(x0, -65504.0, 65504.0)),
+        float16_t(clamp(x1, -65504.0, 65504.0)),
+        float16_t(clamp(x2, -65504.0, 65504.0)),
+        float16_t(clamp(x3, -65504.0, 65504.0))
+    );
+}
+
+vec4 broadcast_w4(float w_lane, uint q) {
+    switch (q) {
+        case 0u: return vec4(subgroupBroadcast(w_lane,  0u), subgroupBroadcast(w_lane,  1u),
+                             subgroupBroadcast(w_lane,  2u), subgroupBroadcast(w_lane,  3u));
+        case 1u: return vec4(subgroupBroadcast(w_lane,  4u), subgroupBroadcast(w_lane,  5u),
+                             subgroupBroadcast(w_lane,  6u), subgroupBroadcast(w_lane,  7u));
+        case 2u: return vec4(subgroupBroadcast(w_lane,  8u), subgroupBroadcast(w_lane,  9u),
+                             subgroupBroadcast(w_lane, 10u), subgroupBroadcast(w_lane, 11u));
+        default: return vec4(subgroupBroadcast(w_lane, 12u), subgroupBroadcast(w_lane, 13u),
+                             subgroupBroadcast(w_lane, 14u), subgroupBroadcast(w_lane, 15u));
+    }
+}
+
+void write_epilogue(uint qh, uint sp, uint lane, bool is_first_g, float m_g, float l_g, float o_g[N_BLK]) {
+    if (pc.n_splits == 1u) {
+        float inv_l = (l_g > 0.0) ? (1.0 / l_g) : 0.0;
+        F32Ref gate = F32Ref(pc.q_full_ptr + uint64_t(qh) * 2048ul + 1024ul);
+        F32OutRef out_b = F32OutRef(pc.attn_out_ptr + uint64_t(qh) * 1024ul);
+        for (uint k = 0u; k < N_BLK; ++k) {
+            uint d = k * 32u + lane;
+            float g = 1.0 / (1.0 + exp(-gate.v[d]));
+            out_b.v[d] = (o_g[k] * inv_l) * g;
+        }
+    } else {
+        uint idx = qh * MAX_SPLITS + sp;
+        Vec2OutRef part_ml = Vec2OutRef(pc.split_scratch_ptr + uint64_t(SPLIT_ML_OFF_BYTES));
+        if (lane == 0u) {
+            float m_out = is_first_g ? -3.402823466e38 : (m_g * LN2);
+            part_ml.v[idx] = vec2(m_out, l_g);
+        }
+        F32OutRef part_o = F32OutRef(pc.split_scratch_ptr);
+        uint out_base = idx * HEAD_DIM;
+        for (uint k = 0u; k < N_BLK; ++k) {
+            part_o.v[out_base + k * 32u + lane] = o_g[k];
+        }
+    }
+}
+
+void process_tail_tokens(uint t_start, uint t_end, uint kh, uint q_base, uint lane,
+                         float scale_l2, inout float m_g, inout float l_g,
+                         inout bool is_first_g, inout float o_g[N_BLK]) {
+    if (t_start > t_end) return;
+    F32Ref q_buf = F32Ref(pc.q_cur_ptr);
+    float q_raw[N_BLK];
+    for (uint k = 0u; k < N_BLK; ++k) {
+        q_raw[k] = q_buf.v[q_base + k * 32u + lane];
+    }
+    F16Ref kt = F16Ref(pc.k_tail_ptr);
+    F16Ref vt = F16Ref(pc.v_tail_ptr);
+    [[dont_unroll]] for (uint t = t_start; t <= t_end; ++t) {
+        uint row = ((t & 127u) * 2u + kh) * HEAD_DIM;
+        float dot_p = 0.0;
+        for (uint k = 0u; k < N_BLK; ++k) {
+            dot_p = fma(q_raw[k], float(kt.v[row + k * 32u + lane]), dot_p);
+        }
+        float score = subgroupAdd(dot_p) * scale_l2;
+        float m_new = max(m_g, score);
+        float alpha = is_first_g ? 0.0 : exp2(m_g - m_new);
+        float p = exp2(score - m_new);
+        l_g = fma(l_g, alpha, p);
+        for (uint k = 0u; k < N_BLK; ++k) {
+            o_g[k] = fma(o_g[k], alpha, p * float(vt.v[row + k * 32u + lane]));
+        }
+        m_g = m_new;
+        is_first_g = false;
+    }
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint w_id = gl_LocalInvocationID.y;
+    const uint tid = w_id * 32u + lane; // 0..255 == HEAD_DIM
+    const uint kh = gl_WorkGroupID.x;
+    const uint sp = gl_WorkGroupID.y;
+    const uint qh = kh * 8u + w_id;
+    const uint q_base = qh * HEAD_DIM;
+    const float scale_l2 = ATTN_SCALE * LOG2E;
+
+    KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+    F32Ref q_buf = F32Ref(pc.q_cur_ptr);
+
+    float o_g[N_BLK];
+    for (uint k = 0u; k < N_BLK; ++k) o_g[k] = 0.0;
+    float m_g = -3.402823466e38;
+    float l_g = 0.0;
+    bool is_first_g = true;
+
+    if (IS_SPARSE == 0u) {
+        // Dense mode (pos <= 2050): full chunk hoisting (qS, biasK, sV) matching Phase 3 p3_l3.
+        float qS[N_BLK];
+        float o_c[N_BLK];
+        for (uint k = 0u; k < N_BLK; ++k) {
+            qS[k] = 0.0;
+            o_c[k] = 0.0;
+        }
+        float m_c = -3.402823466e38;
+        float l_c = 0.0;
+        bool is_first_c = true;
+        float biasK = 0.0;
+
+        uint n_tiles16 = pc.committed_q_len >> 4u;
+        uint n_splits = max(pc.n_splits, 1u);
+        uint tiles_per_split = (n_tiles16 + n_splits - 1u) / n_splits;
+        uint b0 = sp * tiles_per_split;
+        uint b1 = min(b0 + tiles_per_split, n_tiles16);
+
+        [[dont_unroll]] for (uint b = b0; b < b1; ++b) {
+            uint pg = b >> 8u;       // 256 tiles16 per 4096-token page
+            uint tb_pg = b & 255u;
+            uint ch_p = tb_pg >> 2u; // 4 tiles16 per 64-token chunk
+
+            if ((b == b0) || ((b & 3u) == 0u)) {
+                F16Vec2Ref k_par = F16Vec2Ref(pt.k_s[pg] + (uint64_t(ch_p) * 2ul + uint64_t(kh)) * 1024ul);
+                float bk_part = 0.0;
+                for (uint k = 0u; k < N_BLK; ++k) {
+                    uint d = k * 32u + lane;
+                    float q_raw = q_buf.v[q_base + d];
+                    vec2 sz = vec2(k_par.v[d]);
+                    qS[k] = q_raw * sz.x;
+                    bk_part = fma(q_raw, sz.y, bk_part);
+                }
+                biasK = subgroupAdd(bk_part);
+            }
+
+            if ((b == b0) || ((b % V_TILES) == 0u)) {
+                m_c = -3.402823466e38;
+                l_c = 0.0;
+                is_first_c = true;
+                for (uint k = 0u; k < N_BLK; ++k) o_c[k] = 0.0;
+            }
+
+            uint blk_base_pg = tb_pg << 2u;
+            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint64_t qoff = (uint64_t(blk_base_pg + q) * 2ul + uint64_t(kh)) * 512ul;
+                uint kw = uint(U16Ref(pt.k_q[pg] + qoff).v[tid]);
+                uint vw = uint(U16Ref(pt.v_q[pg] + qoff).v[tid]);
+                s_kf[q][tid] = unpack_u4_quad_raw(kw);
+                s_vf[q][tid] = unpack_u4_quad_raw(vw);
+            }
+            barrier();
+
+            float m_tile = -3.402823466e38;
+            float s_lane = -3.402823466e38;
+            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+                float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                for (uint k = 0u; k < N_BLK; ++k) {
+                    f16vec4 kv = s_kf[q][k * 32u + lane];
+                    float qs = qS[k];
+                    d0 = fma(qs, float(kv.x), d0);
+                    d1 = fma(qs, float(kv.y), d1);
+                    d2 = fma(qs, float(kv.z), d2);
+                    d3 = fma(qs, float(kv.w), d3);
+                }
+                float s0 = (subgroupAdd(d0) + biasK) * scale_l2;
+                float s1 = (subgroupAdd(d1) + biasK) * scale_l2;
+                float s2 = (subgroupAdd(d2) + biasK) * scale_l2;
+                float s3 = (subgroupAdd(d3) + biasK) * scale_l2;
+                m_tile = max(m_tile, max(max(s0, s1), max(s2, s3)));
+                uint bq = q << 2u;
+                if (lane == bq + 0u) s_lane = s0;
+                if (lane == bq + 1u) s_lane = s1;
+                if (lane == bq + 2u) s_lane = s2;
+                if (lane == bq + 3u) s_lane = s3;
+            }
+
+            float m_new = max(m_c, m_tile);
+            float alpha = is_first_c ? 0.0 : exp2(m_c - m_new);
+            l_c *= alpha;
+            for (uint k = 0u; k < N_BLK; ++k) o_c[k] *= alpha;
+            float w_lane = (lane < 16u) ? exp2(s_lane - m_new) : 0.0;
+            l_c += subgroupAdd(w_lane);
+            m_c = m_new;
+            is_first_c = false;
+
+            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+                vec4 w4 = broadcast_w4(w_lane, q);
+                for (uint k = 0u; k < N_BLK; ++k) {
+                    f16vec4 vv = s_vf[q][k * 32u + lane];
+                    o_c[k] = fma(w4.x, float(vv.x), fma(w4.y, float(vv.y), fma(w4.z, float(vv.z), fma(w4.w, float(vv.w), o_c[k]))));
+                }
+            }
+            barrier();
+
+            if ((b + 1u == b1) || (((b + 1u) % V_TILES) == 0u)) {
+                uint cv_pg = tb_pg / V_TILES;
+                F16Vec2Ref v_par = F16Vec2Ref(pt.v_s[pg] + (uint64_t(cv_pg) * 2ul + uint64_t(kh)) * 1024ul);
+                float m_ng = max(m_g, m_c);
+                float a_g = is_first_g ? 0.0 : exp2(m_g - m_ng);
+                float a_c = exp2(m_c - m_ng);
+                l_g = fma(l_g, a_g, l_c * a_c);
+                for (uint k = 0u; k < N_BLK; ++k) {
+                    uint d = k * 32u + lane;
+                    vec2 vz = vec2(v_par.v[d]);
+                    float o_real = fma(o_c[k], vz.x, l_c * vz.y);
+                    o_g[k] = fma(o_g[k], a_g, o_real * a_c);
+                }
+                m_g = m_ng;
+                is_first_g = false;
+            }
+        }
+
+        if (sp + 1u == n_splits && pc.pos >= pc.committed_q_len) {
+            process_tail_tokens(pc.committed_q_len, pc.pos, kh, q_base, lane, scale_l2, m_g, l_g, is_first_g, o_g);
+        }
+    } else {
+        // Sparse top-512 mode (pos >= 2051): cooperative real-FP16 dequant u4*s+z, NO chunk hoisting.
+        float q_raw[N_BLK];
+        for (uint k = 0u; k < N_BLK; ++k) {
+            q_raw[k] = q_buf.v[q_base + k * 32u + lane];
+        }
+
+        uint n_splits = max(pc.n_splits, 1u);
+        uint tiles_per_split = (128u + n_splits - 1u) / n_splits;
+        uint b0 = sp * tiles_per_split;
+        uint b1 = min(b0 + tiles_per_split, 128u);
+        uint committed_blks = pc.committed_q_len >> 2u;
+
+        U32Ref sel = U32Ref(pc.sel_blocks_ptr);
+        F16Ref kt = F16Ref(pc.k_tail_ptr);
+        F16Ref vt = F16Ref(pc.v_tail_ptr);
+        bool use_hot = (pc.hot_ptr != 0ul);
+        KvInt4HotDescRef hd = KvInt4HotDescRef(pc.hot_ptr);
+
+        [[dont_unroll]] for (uint tile = b0; tile < b1; ++tile) {
+            uint bi0 = tile << 2u;
+            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+                uint blk = sel.v[bi0 + q];
+                if (blk < committed_blks) {
+                    uint pg = blk >> 10u;
+                    uint blk_pg = blk & 1023u;
+                    uint ch = blk >> 4u;
+                    uint ch_p = ch & 63u;
+                    uint hs = 0xFFFFu;
+                    uint cs = 0xFFFFu;
+                    if (use_hot && blk < pc.hot_max_blocks) {
+                        hs = uint(U16Ref(hd.block_slot_ptr).v[blk]);
+                    }
+                    if (use_hot && ch < pc.hot_max_chunks) {
+                        cs = uint(U16Ref(hd.chunk_slot_ptr).v[ch]);
+                    }
+
+                    // Load + dequant K first, then V so 64-bit addresses do not overlap in VGPRs.
+                    {
+                        uint64_t qa = (hs != 0xFFFFu)
+                            ? (hd.hot_k_q + (uint64_t(hs) * 2ul + uint64_t(kh)) * 512ul)
+                            : (pt.k_q[pg] + (uint64_t(blk_pg) * 2ul + uint64_t(kh)) * 512ul);
+                        uint64_t sa = (cs != 0xFFFFu)
+                            ? (hd.hot_k_s + (uint64_t(cs) * 2ul + uint64_t(kh)) * 1024ul)
+                            : (pt.k_s[pg] + (uint64_t(ch_p) * 2ul + uint64_t(kh)) * 1024ul);
+                        uint kw = uint(U16Ref(qa).v[tid]);
+                        vec2 ksz = vec2(F16Vec2Ref(sa).v[tid]);
+                        s_kf[q][tid] = dequant_u4_quad_f16(kw, ksz);
+                    }
+                    {
+                        uint sub_v = (blk >> 3u) & 1u;
+                        uint v_idx_p = (CHUNK_SIZE_V == 32u) ? (ch_p * 2u + sub_v) : ch_p;
+                        uint64_t qa = (hs != 0xFFFFu)
+                            ? (hd.hot_v_q + (uint64_t(hs) * 2ul + uint64_t(kh)) * 512ul)
+                            : (pt.v_q[pg] + (uint64_t(blk_pg) * 2ul + uint64_t(kh)) * 512ul);
+                        uint64_t sa = (cs != 0xFFFFu)
+                            ? (hd.hot_v_s + (uint64_t((CHUNK_SIZE_V == 32u) ? (cs * 2u + sub_v) : cs) * 2ul + uint64_t(kh)) * 1024ul)
+                            : (pt.v_s[pg] + (uint64_t(v_idx_p) * 2ul + uint64_t(kh)) * 1024ul);
+                        uint vw = uint(U16Ref(qa).v[tid]);
+                        vec2 vsz = vec2(F16Vec2Ref(sa).v[tid]);
+                        s_vf[q][tid] = dequant_u4_quad_f16(vw, vsz);
+                    }
+                } else {
+                    uint t0 = blk << 2u;
+                    uint r0 = (((t0 + 0u) & 127u) * 2u + kh) * HEAD_DIM + tid;
+                    uint r1 = (((t0 + 1u) & 127u) * 2u + kh) * HEAD_DIM + tid;
+                    uint r2 = (((t0 + 2u) & 127u) * 2u + kh) * HEAD_DIM + tid;
+                    uint r3 = (((t0 + 3u) & 127u) * 2u + kh) * HEAD_DIM + tid;
+                    s_kf[q][tid] = f16vec4(kt.v[r0], kt.v[r1], kt.v[r2], kt.v[r3]);
+                    s_vf[q][tid] = f16vec4(vt.v[r0], vt.v[r1], vt.v[r2], vt.v[r3]);
+                }
+            }
+            barrier();
+
+            float m_tile = -3.402823466e38;
+            float s_lane = -3.402823466e38;
+            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+                float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+                for (uint k = 0u; k < N_BLK; ++k) {
+                    f16vec4 kv = s_kf[q][k * 32u + lane];
+                    float qr = q_raw[k];
+                    d0 = fma(qr, float(kv.x), d0);
+                    d1 = fma(qr, float(kv.y), d1);
+                    d2 = fma(qr, float(kv.z), d2);
+                    d3 = fma(qr, float(kv.w), d3);
+                }
+                float s0 = subgroupAdd(d0) * scale_l2;
+                float s1 = subgroupAdd(d1) * scale_l2;
+                float s2 = subgroupAdd(d2) * scale_l2;
+                float s3 = subgroupAdd(d3) * scale_l2;
+                m_tile = max(m_tile, max(max(s0, s1), max(s2, s3)));
+                uint bq = q << 2u;
+                if (lane == bq + 0u) s_lane = s0;
+                if (lane == bq + 1u) s_lane = s1;
+                if (lane == bq + 2u) s_lane = s2;
+                if (lane == bq + 3u) s_lane = s3;
+            }
+
+            float m_new = max(m_g, m_tile);
+            float alpha = is_first_g ? 0.0 : exp2(m_g - m_new);
+            l_g *= alpha;
+            for (uint k = 0u; k < N_BLK; ++k) o_g[k] *= alpha;
+            float w_lane = (lane < 16u) ? exp2(s_lane - m_new) : 0.0;
+            l_g += subgroupAdd(w_lane);
+            m_g = m_new;
+            is_first_g = false;
+
+            [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
+                vec4 w4 = broadcast_w4(w_lane, q);
+                for (uint k = 0u; k < N_BLK; ++k) {
+                    f16vec4 vv = s_vf[q][k * 32u + lane];
+                    o_g[k] = fma(w4.x, float(vv.x), fma(w4.y, float(vv.y), fma(w4.z, float(vv.z), fma(w4.w, float(vv.w), o_g[k]))));
+                }
+            }
+            barrier();
+        }
+
+        if (sp + 1u == n_splits) {
+            uint tail_start = ((pc.pos + 1u) >> 2u) << 2u;
+            if (tail_start <= pc.pos) {
+                // committed_q_len is always a multiple of 64 (hence 4) and <= pos + 1,
+                // so tail_start >= committed_q_len holds unconditionally.
+                process_tail_tokens(tail_start, pc.pos, kh, q_base, lane, scale_l2, m_g, l_g, is_first_g, o_g);
+            }
+        }
+    }
+
+    write_epilogue(qh, sp, lane, is_first_g, m_g, l_g, o_g);
+}

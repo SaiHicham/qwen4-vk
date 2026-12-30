@@ -1,0 +1,138 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Auxiliary single-token QSA passes for int4_asym KV cache:
+//   mode == 0 (Dispatch 18, 1, 1): RMSNorm + partial NEOX RoPE (0..63), write q_cur (F32)
+//                                  and append FP16 K/V into [128][2][256] ring tail.
+//   mode == 2 (Dispatch 16, 1, 1): Split-K reduce + sigmoid(q_gate) epilogue.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec2Ref { vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef { float16_t v[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t q_full_ptr;        // [16 * 512] F32: [q(256) | q_gate(256)]
+    uint64_t k_cur_ptr;         // [2 * 256] F32
+    uint64_t v_cur_ptr;         // [2 * 256] F32
+    uint64_t q_norm_ptr;        // [256] F32
+    uint64_t k_norm_ptr;        // [256] F32
+    uint64_t q_cur_ptr;         // [16 * 256] F32
+    uint64_t k_tail_ptr;        // [128][2][256] F16
+    uint64_t v_tail_ptr;        // [128][2][256] F16
+    uint64_t rope_inv_freq_ptr; // [32] F32
+    uint64_t attn_out_ptr;      // [16 * 256] F32
+    uint64_t split_scratch_ptr; // [16 * 32 * 256 F32 | 16 * 32 vec2(m, l)]
+    uint     pos;
+    uint     mode;              // 0 = append, 2 = reduce + sigmoid(gate)
+    uint     n_splits;          // 1..32
+    float    eps;
+} pc;
+
+const uint MAX_SPLITS = 32u;
+const uint SPLIT_ML_OFF_BYTES = 16u * MAX_SPLITS * 256u * 4u; // 524288 B
+
+shared float s_sg[4];
+shared float s_vec[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0u) {
+        bool is_k = (wg >= 16u);
+        uint h = is_k ? (wg - 16u) : wg;
+
+        F32Ref src = is_k
+            ? F32Ref(pc.k_cur_ptr + uint64_t(h) * 1024ul)
+            : F32Ref(pc.q_full_ptr + uint64_t(h) * 2048ul);
+        F32Ref nw = F32Ref(is_k ? pc.k_norm_ptr : pc.q_norm_ptr);
+
+        float x0 = src.v[tid];
+        float x1 = src.v[tid + 128u];
+        float sg_sq = subgroupAdd(x0 * x0 + x1 * x1);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / 256.0 + pc.eps);
+
+        s_vec[tid]        = x0 * inv_rms * nw.v[tid];
+        s_vec[tid + 128u] = x1 * inv_rms * nw.v[tid + 128u];
+        barrier();
+
+        if (tid < 32u) {
+            float angle = float(pc.pos) * F32Ref(pc.rope_inv_freq_ptr).v[tid];
+            float c = cos(angle);
+            float s = sin(angle);
+            float a = s_vec[tid];
+            float b = s_vec[tid + 32u];
+            s_vec[tid]       = a * c - b * s;
+            s_vec[tid + 32u] = a * s + b * c;
+        }
+        barrier();
+
+        uint e0 = tid * 2u;
+        uint e1 = e0 + 1u;
+        if (!is_k) {
+            F32RWRef q_out = F32RWRef(pc.q_cur_ptr + uint64_t(h) * 1024ul);
+            q_out.v[e0] = s_vec[e0];
+            q_out.v[e1] = s_vec[e1];
+        } else {
+            uint slot = pc.pos & 127u;
+            uint base = (slot * 2u + h) * 256u;
+            F16OutRef kt = F16OutRef(pc.k_tail_ptr);
+            F16OutRef vt = F16OutRef(pc.v_tail_ptr);
+            F32Ref v_src = F32Ref(pc.v_cur_ptr + uint64_t(h) * 1024ul);
+            kt.v[base + e0] = float16_t(clamp(s_vec[e0], -65504.0, 65504.0));
+            kt.v[base + e1] = float16_t(clamp(s_vec[e1], -65504.0, 65504.0));
+            vt.v[base + e0] = float16_t(clamp(v_src.v[e0], -65504.0, 65504.0));
+            vt.v[base + e1] = float16_t(clamp(v_src.v[e1], -65504.0, 65504.0));
+        }
+    } else if (pc.mode == 2u) {
+        if (sg_id != 0u) return;
+        uint qh = wg;
+        uint n_splits = max(pc.n_splits, 1u);
+        F32Ref part_o = F32Ref(pc.split_scratch_ptr);
+        F32Vec2Ref part_ml = F32Vec2Ref(pc.split_scratch_ptr + uint64_t(SPLIT_ML_OFF_BYTES));
+        uint ml_base = qh * MAX_SPLITS;
+
+        float M = -3.402823466e38;
+        for (uint s = 0u; s < n_splits; ++s) {
+            vec2 ml = part_ml.v[ml_base + s];
+            if (ml.y > 0.0) M = max(M, ml.x);
+        }
+        float L = 0.0;
+        float acc[8];
+        for (uint k = 0u; k < 8u; ++k) acc[k] = 0.0;
+
+        for (uint s = 0u; s < n_splits; ++s) {
+            vec2 ml = part_ml.v[ml_base + s];
+            if (ml.y > 0.0) {
+                float w = exp(ml.x - M);
+                L += ml.y * w;
+                uint o_base = (ml_base + s) * 256u;
+                for (uint k = 0u; k < 8u; ++k) {
+                    acc[k] = fma(w, part_o.v[o_base + k * 32u + lane], acc[k]);
+                }
+            }
+        }
+        float inv_l = (L > 0.0) ? (1.0 / L) : 0.0;
+        F32Ref gate = F32Ref(pc.q_full_ptr + uint64_t(qh) * 2048ul + 1024ul);
+        F32RWRef out_b = F32RWRef(pc.attn_out_ptr + uint64_t(qh) * 1024ul);
+        for (uint k = 0u; k < 8u; ++k) {
+            uint d = k * 32u + lane;
+            float g = 1.0 / (1.0 + exp(-gate.v[d]));
+            out_b.v[d] = (acc[k] * inv_l) * g;
+        }
+    }
+}

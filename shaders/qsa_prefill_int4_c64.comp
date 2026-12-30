@@ -1,0 +1,326 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched QSA prefill / multi-token verify shader for int4_asym KV cache.
+//   mode == 0 (Dispatch 18, B, 1): norm + partial NEOX RoPE, write q_cur (F32),
+//                                  overwrite k_cur with post-RoPE F32, optionally append
+//                                  tokens >= write_tail_start into FP16 ring tail.
+//   mode == 3 (Dispatch  2, R, 1): copy tail tokens [write_tail_start .. pos+n_tok-1]
+//                                  from post-RoPE F32 k_cur/v_cur to FP16 ring tail.
+//   mode == 1 (Dispatch 16, B, 1): causal GQA 8:1 attention over committed int4 pages
+//                                  (t < committed_q_len) + FP16 ring tail (t >= committed_q_len).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32RWRef { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32Vec4RWRef { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Uvec2Ref { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Uvec4Ref { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16OutRef { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
+    uint64_t k_q[32];
+    uint64_t v_q[32];
+    uint64_t k_s[32];
+    uint64_t v_s[32];
+    uint64_t idx_p[32];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint64_t q_full_ptr;        // [B, 16 * 512] F32
+    uint64_t k_cur_ptr;         // [B, 2 * 256] F32
+    uint64_t v_cur_ptr;         // [B, 2 * 256] F32
+    uint64_t q_norm_ptr;        // [256] F32
+    uint64_t k_norm_ptr;        // [256] F32
+    uint64_t q_cur_ptr;         // [B, 16 * 256] F32
+    uint64_t page_table_ptr;    // KvPageTable
+    uint64_t k_tail_ptr;        // [128][2][256] F16
+    uint64_t v_tail_ptr;        // [128][2][256] F16
+    uint64_t rope_inv_freq_ptr; // [32] F32
+    uint64_t sel_blocks_ptr;    // [B, 512] uint32 sorted block IDs
+    uint64_t attn_out_ptr;      // [B, 16 * 256] F32
+    uint     pos;
+    uint     n_tok;
+    uint     committed_q_len;
+    uint     mode;              // 0, 1, 3
+    uint     use_sparse;
+    uint     v_chunk_size;      // 64 or 32
+    uint     write_tail_start;  // 0xFFFFFFFF = skip tail write
+    float    eps;
+} pc;
+
+shared float s_sg[4];
+shared float s_vec[256];
+shared float s_m[4];
+shared float s_l[4];
+shared vec4  s_acc[4][64];
+
+void load_kv_vec8(uint t, uint kh, uint lane, KvPageTableRef pt,
+                  out vec4 k_lo, out vec4 k_hi, out vec4 v_lo, out vec4 v_hi) {
+    if (t >= pc.committed_q_len) {
+        uint64_t off = (uint64_t(t & 127u) * 2ul + uint64_t(kh)) * 512ul; // bytes
+        uvec2 k0 = Uvec2Ref(pc.k_tail_ptr + off).v[lane * 2u + 0u];
+        uvec2 k1 = Uvec2Ref(pc.k_tail_ptr + off).v[lane * 2u + 1u];
+        uvec2 v0 = Uvec2Ref(pc.v_tail_ptr + off).v[lane * 2u + 0u];
+        uvec2 v1 = Uvec2Ref(pc.v_tail_ptr + off).v[lane * 2u + 1u];
+        k_lo = vec4(unpackHalf2x16(k0.x), unpackHalf2x16(k0.y));
+        k_hi = vec4(unpackHalf2x16(k1.x), unpackHalf2x16(k1.y));
+        v_lo = vec4(unpackHalf2x16(v0.x), unpackHalf2x16(v0.y));
+        v_hi = vec4(unpackHalf2x16(v1.x), unpackHalf2x16(v1.y));
+        return;
+    }
+
+    uint pg = t >> 12u;
+    uint pi = t & 4095u;
+    uint blk_pg = pi >> 2u;
+    uint sub = (pi & 3u) << 2u;
+    uint ch_k = pi >> 6u;
+    uint ch_v = (pc.v_chunk_size == 32u) ? (pi >> 5u) : ch_k;
+
+    uint64_t q_off  = (uint64_t(blk_pg) * 2ul + uint64_t(kh)) * 512ul;
+    uint64_t ks_off = (uint64_t(ch_k)   * 2ul + uint64_t(kh)) * 1024ul;
+    uint64_t vs_off = (uint64_t(ch_v)   * 2ul + uint64_t(kh)) * 1024ul;
+
+    uvec2 kq = Uvec2Ref(pt.k_q[pg] + q_off).v[lane * 2u + 0u];
+    uvec2 kq2 = Uvec2Ref(pt.k_q[pg] + q_off).v[lane * 2u + 1u];
+    uvec2 vq = Uvec2Ref(pt.v_q[pg] + q_off).v[lane * 2u + 0u];
+    uvec2 vq2 = Uvec2Ref(pt.v_q[pg] + q_off).v[lane * 2u + 1u];
+
+    uvec4 ks0 = Uvec4Ref(pt.k_s[pg] + ks_off).v[lane * 2u + 0u];
+    uvec4 ks1 = Uvec4Ref(pt.k_s[pg] + ks_off).v[lane * 2u + 1u];
+    uvec4 vs0 = Uvec4Ref(pt.v_s[pg] + vs_off).v[lane * 2u + 0u];
+    uvec4 vs1 = Uvec4Ref(pt.v_s[pg] + vs_off).v[lane * 2u + 1u];
+
+    vec2 k0 = unpackHalf2x16(ks0.x), k1 = unpackHalf2x16(ks0.y);
+    vec2 k2 = unpackHalf2x16(ks0.z), k3 = unpackHalf2x16(ks0.w);
+    vec2 k4 = unpackHalf2x16(ks1.x), k5 = unpackHalf2x16(ks1.y);
+    vec2 k6 = unpackHalf2x16(ks1.z), k7 = unpackHalf2x16(ks1.w);
+
+    k_lo = vec4(
+        fma(float(((kq.x  >>  0u) >> sub) & 0xFu), k0.x, k0.y),
+        fma(float(((kq.x  >> 16u) >> sub) & 0xFu), k1.x, k1.y),
+        fma(float(((kq.y  >>  0u) >> sub) & 0xFu), k2.x, k2.y),
+        fma(float(((kq.y  >> 16u) >> sub) & 0xFu), k3.x, k3.y));
+    k_hi = vec4(
+        fma(float(((kq2.x >>  0u) >> sub) & 0xFu), k4.x, k4.y),
+        fma(float(((kq2.x >> 16u) >> sub) & 0xFu), k5.x, k5.y),
+        fma(float(((kq2.y >>  0u) >> sub) & 0xFu), k6.x, k6.y),
+        fma(float(((kq2.y >> 16u) >> sub) & 0xFu), k7.x, k7.y));
+
+    vec2 v0 = unpackHalf2x16(vs0.x), v1 = unpackHalf2x16(vs0.y);
+    vec2 v2 = unpackHalf2x16(vs0.z), v3 = unpackHalf2x16(vs0.w);
+    vec2 v4 = unpackHalf2x16(vs1.x), v5 = unpackHalf2x16(vs1.y);
+    vec2 v6 = unpackHalf2x16(vs1.z), v7 = unpackHalf2x16(vs1.w);
+
+    v_lo = vec4(
+        fma(float(((vq.x  >>  0u) >> sub) & 0xFu), v0.x, v0.y),
+        fma(float(((vq.x  >> 16u) >> sub) & 0xFu), v1.x, v1.y),
+        fma(float(((vq.y  >>  0u) >> sub) & 0xFu), v2.x, v2.y),
+        fma(float(((vq.y  >> 16u) >> sub) & 0xFu), v3.x, v3.y));
+    v_hi = vec4(
+        fma(float(((vq2.x >>  0u) >> sub) & 0xFu), v4.x, v4.y),
+        fma(float(((vq2.x >> 16u) >> sub) & 0xFu), v5.x, v5.y),
+        fma(float(((vq2.y >>  0u) >> sub) & 0xFu), v6.x, v6.y),
+        fma(float(((vq2.y >> 16u) >> sub) & 0xFu), v7.x, v7.y));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid = sg_id * 32u + lane;
+    uint wg = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+
+    if (pc.mode == 3u) {
+        // Dispatch(2, n_tail_to_copy, 1): copy post-RoPE k_cur/v_cur -> FP16 ring tail.
+        uint t_global = pc.write_tail_start + tok;
+        if (t_global >= pc.pos + pc.n_tok) return;
+        uint b_idx = t_global - pc.pos;
+        uint kh = wg;
+        uint e0 = tid * 2u;
+        uint e1 = e0 + 1u;
+        uint src_base = (b_idx * 2u + kh) * 256u;
+        uint dst_base = ((t_global & 127u) * 2u + kh) * 256u;
+        F32Ref kc = F32Ref(pc.k_cur_ptr);
+        F32Ref vc = F32Ref(pc.v_cur_ptr);
+        F16OutRef kt = F16OutRef(pc.k_tail_ptr);
+        F16OutRef vt = F16OutRef(pc.v_tail_ptr);
+        kt.v[dst_base + e0] = float16_t(clamp(kc.v[src_base + e0], -65504.0, 65504.0));
+        kt.v[dst_base + e1] = float16_t(clamp(kc.v[src_base + e1], -65504.0, 65504.0));
+        vt.v[dst_base + e0] = float16_t(clamp(vc.v[src_base + e0], -65504.0, 65504.0));
+        vt.v[dst_base + e1] = float16_t(clamp(vc.v[src_base + e1], -65504.0, 65504.0));
+        return;
+    }
+
+    if (tok >= pc.n_tok) return;
+    uint pos_q = pc.pos + tok;
+
+    if (pc.mode == 0u) {
+        // Dispatch(18, B, 1)
+        bool is_k = (wg >= 16u);
+        uint h = is_k ? (wg - 16u) : wg;
+
+        uint64_t k_tok_base = uint64_t(tok) * 2048ul;
+        uint64_t q_tok_base = uint64_t(tok) * 32768ul;
+        F32Ref src = is_k
+            ? F32Ref(pc.k_cur_ptr + k_tok_base + uint64_t(h) * 1024ul)
+            : F32Ref(pc.q_full_ptr + q_tok_base + uint64_t(h) * 2048ul);
+        F32Ref nw = F32Ref(is_k ? pc.k_norm_ptr : pc.q_norm_ptr);
+
+        float x0 = src.v[tid];
+        float x1 = src.v[tid + 128u];
+        float sg_sq = subgroupAdd(x0 * x0 + x1 * x1);
+        if (lane == 0u) s_sg[sg_id] = sg_sq;
+        barrier();
+
+        float total_sq = (s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]);
+        float inv_rms = inversesqrt(total_sq / 256.0 + pc.eps);
+
+        s_vec[tid]        = x0 * inv_rms * nw.v[tid];
+        s_vec[tid + 128u] = x1 * inv_rms * nw.v[tid + 128u];
+        barrier();
+
+        if (tid < 32u) {
+            float angle = float(pos_q) * F32Ref(pc.rope_inv_freq_ptr).v[tid];
+            float c = cos(angle);
+            float s = sin(angle);
+            float a = s_vec[tid];
+            float b = s_vec[tid + 32u];
+            s_vec[tid]       = a * c - b * s;
+            s_vec[tid + 32u] = a * s + b * c;
+        }
+        barrier();
+
+        uint e0 = tid * 2u;
+        uint e1 = e0 + 1u;
+        if (!is_k) {
+            F32RWRef q_out = F32RWRef(pc.q_cur_ptr + uint64_t(tok) * 16384ul + uint64_t(h) * 1024ul);
+            q_out.v[e0] = s_vec[e0];
+            q_out.v[e1] = s_vec[e1];
+        } else {
+            // Overwrite k_cur in-place with post-RoPE K so kv_int4_asym_encode / mode 3 read post-RoPE K.
+            F32RWRef k_out = F32RWRef(pc.k_cur_ptr + k_tok_base + uint64_t(h) * 1024ul);
+            k_out.v[e0] = s_vec[e0];
+            k_out.v[e1] = s_vec[e1];
+            if (pos_q >= pc.write_tail_start) {
+                uint dst_base = ((pos_q & 127u) * 2u + h) * 256u;
+                F32Ref v_src = F32Ref(pc.v_cur_ptr + k_tok_base + uint64_t(h) * 1024ul);
+                F16OutRef kt = F16OutRef(pc.k_tail_ptr);
+                F16OutRef vt = F16OutRef(pc.v_tail_ptr);
+                kt.v[dst_base + e0] = float16_t(clamp(s_vec[e0], -65504.0, 65504.0));
+                kt.v[dst_base + e1] = float16_t(clamp(s_vec[e1], -65504.0, 65504.0));
+                vt.v[dst_base + e0] = float16_t(clamp(v_src.v[e0], -65504.0, 65504.0));
+                vt.v[dst_base + e1] = float16_t(clamp(v_src.v[e1], -65504.0, 65504.0));
+            }
+        }
+    } else {
+        // mode == 1: Dispatch(16, B, 1) — 4 Wave32 subgroups per Q-head.
+        uint qh = wg;
+        uint kh = qh >> 3u;
+        const float attn_scale = 0.0625;
+        KvPageTableRef pt = KvPageTableRef(pc.page_table_ptr);
+
+        F32Vec4Ref q_in4 = F32Vec4Ref(pc.q_cur_ptr + uint64_t(tok) * 16384ul + uint64_t(qh) * 1024ul);
+        vec4 q_lo = q_in4.v[lane * 2u];
+        vec4 q_hi = q_in4.v[lane * 2u + 1u];
+
+        float m_i = -3.402823466e38;
+        float l_i = 0.0;
+        vec4 acc_lo = vec4(0.0);
+        vec4 acc_hi = vec4(0.0);
+        bool is_first = true;
+
+        uint n_bid = (pos_q + 1u) >> 2u;
+        bool tok_sparse = (pc.use_sparse != 0u) && (n_bid > 512u);
+
+        if (!tok_sparse) {
+            for (uint t = sg_id; t <= pos_q; t += 4u) {
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                load_kv_vec8(t, kh, lane, pt, k_lo, k_hi, v_lo, v_hi);
+                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
+                float new_m = max(m_i, score);
+                float alpha = is_first ? 0.0 : exp(m_i - new_m);
+                float p = exp(score - new_m);
+                l_i = l_i * alpha + p;
+                acc_lo = acc_lo * alpha + p * v_lo;
+                acc_hi = acc_hi * alpha + p * v_hi;
+                m_i = new_m;
+                is_first = false;
+            }
+        } else {
+            U32Ref sel = U32Ref(pc.sel_blocks_ptr + uint64_t(tok) * 2048ul);
+            for (uint bi = 0u; bi < 512u; ++bi) {
+                uint t = sel.v[bi] * 4u + sg_id;
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                load_kv_vec8(t, kh, lane, pt, k_lo, k_hi, v_lo, v_hi);
+                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
+                float new_m = max(m_i, score);
+                float alpha = is_first ? 0.0 : exp(m_i - new_m);
+                float p = exp(score - new_m);
+                l_i = l_i * alpha + p;
+                acc_lo = acc_lo * alpha + p * v_lo;
+                acc_hi = acc_hi * alpha + p * v_hi;
+                m_i = new_m;
+                is_first = false;
+            }
+            uint tail_start = n_bid * 4u;
+            uint t = tail_start + sg_id;
+            if (t <= pos_q) {
+                vec4 k_lo, k_hi, v_lo, v_hi;
+                load_kv_vec8(t, kh, lane, pt, k_lo, k_hi, v_lo, v_hi);
+                float score = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * attn_scale;
+                float new_m = max(m_i, score);
+                float alpha = is_first ? 0.0 : exp(m_i - new_m);
+                float p = exp(score - new_m);
+                l_i = l_i * alpha + p;
+                acc_lo = acc_lo * alpha + p * v_lo;
+                acc_hi = acc_hi * alpha + p * v_hi;
+                m_i = new_m;
+                is_first = false;
+            }
+        }
+
+        if (lane == 0u) {
+            s_m[sg_id] = m_i;
+            s_l[sg_id] = l_i;
+        }
+        s_acc[sg_id][lane * 2u]      = acc_lo;
+        s_acc[sg_id][lane * 2u + 1u] = acc_hi;
+        barrier();
+
+        if (sg_id == 0u) {
+            float M = -3.402823466e38;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (s_l[s] > 0.0) M = max(M, s_m[s]);
+            }
+            float L = 0.0;
+            vec4 sum_lo = vec4(0.0);
+            vec4 sum_hi = vec4(0.0);
+            for (uint s = 0u; s < 4u; ++s) {
+                float ls = s_l[s];
+                if (ls > 0.0) {
+                    float w = exp(s_m[s] - M);
+                    L += ls * w;
+                    sum_lo += w * s_acc[s][lane * 2u];
+                    sum_hi += w * s_acc[s][lane * 2u + 1u];
+                }
+            }
+            float inv_l = (L > 0.0) ? (1.0 / L) : 0.0;
+            F32Vec4Ref gate4 = F32Vec4Ref(pc.q_full_ptr + uint64_t(tok) * 32768ul + uint64_t(qh) * 2048ul + 1024ul);
+            vec4 g_lo = vec4(1.0) / (vec4(1.0) + exp(-gate4.v[lane * 2u]));
+            vec4 g_hi = vec4(1.0) / (vec4(1.0) + exp(-gate4.v[lane * 2u + 1u]));
+
+            F32Vec4RWRef out4 = F32Vec4RWRef(pc.attn_out_ptr + uint64_t(tok) * 16384ul + uint64_t(qh) * 1024ul);
+            out4.v[lane * 2u]      = (sum_lo * inv_l) * g_lo;
+            out4.v[lane * 2u + 1u] = (sum_hi * inv_l) * g_hi;
+        }
+    }
+}

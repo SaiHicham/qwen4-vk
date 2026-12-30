@@ -28,6 +28,14 @@ struct ComputePipeline {
     uint32_t push_constant_size = 0;
 };
 
+struct PipelineExecStats {
+    uint64_t vgprs = 0;
+    uint64_t sgprs = 0;
+    uint64_t lds_bytes = 0;
+    uint64_t scratch_bytes = 0;
+    bool valid = false;
+};
+
 class VkContext;
 
 class TimestampQueryPool {
@@ -83,6 +91,7 @@ public:
     bool has_dedicated_transfer_queue() const { return has_dedicated_transfer_; }
     bool has_cooperative_matrix() const { return has_coop_matrix_; }
     bool has_external_memory_host() const { return has_ext_mem_host_; }
+    bool has_pipeline_exec_props() const { return has_pipeline_exec_props_; }
     uint64_t min_imported_host_pointer_alignment() const { return min_host_ptr_align_; }
     bool import_host_buffer(const void* host_ptr, uint64_t size_bytes,
                             VkBuffer& out_buf, VkDeviceMemory& out_mem, VkDeviceAddress& out_addr) const;
@@ -108,7 +117,9 @@ public:
     ComputePipeline create_compute_pipeline(
         const std::string& spv_path,
         uint32_t push_constant_size,
-        const VkSpecializationInfo* spec_info = nullptr) const;
+        const VkSpecializationInfo* spec_info = nullptr,
+        bool capture_stats = false) const;
+    PipelineExecStats query_pipeline_stats(VkPipeline pipeline) const;
     void destroy_pipeline(ComputePipeline& p) const;
 
     VkCommandBuffer allocate_cmd_buffer() const;
@@ -162,6 +173,7 @@ private:
     bool has_dedicated_transfer_ = false;
     bool has_coop_matrix_ = false;
     bool has_ext_mem_host_ = false;
+    bool has_pipeline_exec_props_ = false;
     uint64_t min_host_ptr_align_ = 4096;
     uint32_t timestamp_valid_bits_ = 0;
     uint32_t device_api_version_ = 0;
