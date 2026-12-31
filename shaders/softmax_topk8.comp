@@ -6,7 +6,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+// Single-Wave32 zero-barrier, zero-LDS softmax + bit-exact Top-K8 router & pointer resolver.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
     float v[];
@@ -71,155 +72,212 @@ layout(push_constant) uniform PushConstants {
     uint     hidden_n;
     uint     flags;            // bit 0: batch mode, bit 1: force_copy_mixed, bit 2: resolve all via host BDA fallback
     uint     slot_base_idx;    // layer * slots_per_layer
-    uint     _pad0;
+    uint     gate_stride_u32;  // 0 -> load strides from layer_meta_ptr; else direct push-constant strides
+    uint     up_stride_u32;
+    uint     _pad1;
 } pc;
 
-shared float s_sg[4];
-shared float s_prob[256];
-shared uint  s_copy_mixed;
+// Branchless 8-way local argmax (tie-break: smaller expert index wins, since e0 < e1 < ... < e7).
+void find_local_best(float p0, float p1, float p2, float p3,
+                     float p4, float p5, float p6, float p7,
+                     uint  e0, uint  e1, uint  e2, uint  e3,
+                     uint  e4, uint  e5, uint  e6, uint  e7,
+                     out float best_p, out uint best_e) {
+    float a0 = (p1 > p0) ? p1 : p0; uint i0 = (p1 > p0) ? e1 : e0;
+    float a1 = (p3 > p2) ? p3 : p2; uint i1 = (p3 > p2) ? e3 : e2;
+    float a2 = (p5 > p4) ? p5 : p4; uint i2 = (p5 > p4) ? e5 : e4;
+    float a3 = (p7 > p6) ? p7 : p6; uint i3 = (p7 > p6) ? e7 : e6;
+
+    float b0 = (a1 > a0) ? a1 : a0; uint j0 = (a1 > a0) ? i1 : i0;
+    float b1 = (a3 > a2) ? a3 : a2; uint j1 = (a3 > a2) ? i3 : i2;
+
+    best_p = (b1 > b0) ? b1 : b0;
+    best_e = (b1 > b0) ? j1 : j0;
+}
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint sg_id = gl_LocalInvocationID.y;
-    uint tid = sg_id * 32u + lane;
-    uint tok = gl_WorkGroupID.x;
+    uint tok  = gl_WorkGroupID.x;
 
     F32Ref lg = F32Ref(pc.logits_ptr + uint64_t(tok) * uint64_t(pc.n_expert) * 4ul);
 
-    float lmax = -3.402823466e38;
-    for (uint i = tid; i < pc.n_expert; i += 128u) {
-        lmax = max(lmax, lg.v[i]);
+    // 8 fully coalesced 128 B Wave32 loads in exact 4-subgroup strided layout:
+    // lane l owns e_s = s*32 + l (s = 0..7), so (e0+e4, e1+e5, e2+e6, e3+e7) reproduces
+    // the exact 4-subgroup FP32 softmax reduction tree bit-for-bit (0 ULP drift!).
+    uint e0 = lane;
+    uint e1 = lane + 32u;
+    uint e2 = lane + 64u;
+    uint e3 = lane + 96u;
+    uint e4 = lane + 128u;
+    uint e5 = lane + 160u;
+    uint e6 = lane + 192u;
+    uint e7 = lane + 224u;
+
+    float x0, x1, x2, x3, x4, x5, x6, x7;
+    if (pc.n_expert == 256u) {
+        x0 = lg.v[e0]; x1 = lg.v[e1]; x2 = lg.v[e2]; x3 = lg.v[e3];
+        x4 = lg.v[e4]; x5 = lg.v[e5]; x6 = lg.v[e6]; x7 = lg.v[e7];
+    } else {
+        x0 = (e0 < pc.n_expert) ? lg.v[e0] : -3.402823466e38;
+        x1 = (e1 < pc.n_expert) ? lg.v[e1] : -3.402823466e38;
+        x2 = (e2 < pc.n_expert) ? lg.v[e2] : -3.402823466e38;
+        x3 = (e3 < pc.n_expert) ? lg.v[e3] : -3.402823466e38;
+        x4 = (e4 < pc.n_expert) ? lg.v[e4] : -3.402823466e38;
+        x5 = (e5 < pc.n_expert) ? lg.v[e5] : -3.402823466e38;
+        x6 = (e6 < pc.n_expert) ? lg.v[e6] : -3.402823466e38;
+        x7 = (e7 < pc.n_expert) ? lg.v[e7] : -3.402823466e38;
     }
-    float sg_m = subgroupMax(lmax);
-    if (lane == 0u) s_sg[sg_id] = sg_m;
-    barrier();
 
-    float r_max = max(max(s_sg[0], s_sg[1]), max(s_sg[2], s_sg[3]));
+    float lmax = max(max(max(x0, x4), max(x1, x5)), max(max(x2, x6), max(x3, x7)));
+    float r_max = subgroupMax(lmax);
 
-    float lsum = 0.0;
-    for (uint i = tid; i < pc.n_expert; i += 128u) {
-        float e = exp(lg.v[i] - r_max);
-        s_prob[i] = e;
-        lsum += e;
+    float p0 = (e0 < pc.n_expert) ? exp(x0 - r_max) : 0.0;
+    float p1 = (e1 < pc.n_expert) ? exp(x1 - r_max) : 0.0;
+    float p2 = (e2 < pc.n_expert) ? exp(x2 - r_max) : 0.0;
+    float p3 = (e3 < pc.n_expert) ? exp(x3 - r_max) : 0.0;
+    float p4 = (e4 < pc.n_expert) ? exp(x4 - r_max) : 0.0;
+    float p5 = (e5 < pc.n_expert) ? exp(x5 - r_max) : 0.0;
+    float p6 = (e6 < pc.n_expert) ? exp(x6 - r_max) : 0.0;
+    float p7 = (e7 < pc.n_expert) ? exp(x7 - r_max) : 0.0;
+
+    // Bit-exact 4-subgroup FP32 sum order: ((sg0 + sg1) + (sg2 + sg3))
+    float s0 = subgroupAdd(p0 + p4);
+    float s1 = subgroupAdd(p1 + p5);
+    float s2 = subgroupAdd(p2 + p6);
+    float s3 = subgroupAdd(p3 + p7);
+    float inv_sum = 1.0 / ((s0 + s1) + (s2 + s3));
+
+    p0 = (e0 < pc.n_expert) ? (p0 * inv_sum) : -3.402823466e38;
+    p1 = (e1 < pc.n_expert) ? (p1 * inv_sum) : -3.402823466e38;
+    p2 = (e2 < pc.n_expert) ? (p2 * inv_sum) : -3.402823466e38;
+    p3 = (e3 < pc.n_expert) ? (p3 * inv_sum) : -3.402823466e38;
+    p4 = (e4 < pc.n_expert) ? (p4 * inv_sum) : -3.402823466e38;
+    p5 = (e5 < pc.n_expert) ? (p5 * inv_sum) : -3.402823466e38;
+    p6 = (e6 < pc.n_expert) ? (p6 * inv_sum) : -3.402823466e38;
+    p7 = (e7 < pc.n_expert) ? (p7 * inv_sum) : -3.402823466e38;
+
+    float cur_p;
+    uint  cur_e;
+    find_local_best(p0, p1, p2, p3, p4, p5, p6, p7, e0, e1, e2, e3, e4, e5, e6, e7, cur_p, cur_e);
+
+    uint  my_eid   = 0u;
+    float my_raw_w = 0.0;
+    float top_sum  = 0.0;
+
+    for (uint k = 0u; k < pc.k_used; ++k) {
+        float gmax = subgroupMax(cur_p);
+        uint  tie  = subgroupBallot(cur_p == gmax).x;
+        uint  best_e;
+        float best_p = gmax;
+        bool  valid_pick = (tie != 0u) && (gmax >= 0.0);
+        if (valid_pick && (tie & (tie - 1u)) == 0u) {
+            best_e = subgroupBroadcast(cur_e, findLSB(tie));
+        } else if (valid_pick) {
+            best_e = subgroupMin((cur_p == gmax) ? cur_e : 0xFFFFFFFFu);
+        } else {
+            best_e = min(k, pc.n_expert - 1u);
+            best_p = 0.0;
+        }
+        if (lane == k) {
+            my_eid   = best_e;
+            my_raw_w = best_p;
+        }
+        top_sum += best_p;
+        if (k + 1u < pc.k_used && valid_pick && cur_e == best_e) {
+            if (e0 == best_e) p0 = -3.402823466e38;
+            if (e1 == best_e) p1 = -3.402823466e38;
+            if (e2 == best_e) p2 = -3.402823466e38;
+            if (e3 == best_e) p3 = -3.402823466e38;
+            if (e4 == best_e) p4 = -3.402823466e38;
+            if (e5 == best_e) p5 = -3.402823466e38;
+            if (e6 == best_e) p6 = -3.402823466e38;
+            if (e7 == best_e) p7 = -3.402823466e38;
+            find_local_best(p0, p1, p2, p3, p4, p5, p6, p7, e0, e1, e2, e3, e4, e5, e6, e7, cur_p, cur_e);
+        }
     }
-    float sg_s = subgroupAdd(lsum);
-    if (lane == 0u) s_sg[sg_id] = sg_s;
-    barrier();
 
-    float inv_sum = 1.0 / ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3]));
-    for (uint i = tid; i < pc.n_expert; i += 128u) {
-        s_prob[i] *= inv_sum;
+    float denom = max(top_sum, 1.0 / 16384.0);
+    float my_w  = (lane < pc.k_used) ? (my_raw_w / denom) : 0.0;
+
+    if (lane < pc.k_used && pc.chosen_out_ptr != 0ul) {
+        U32OutRef(pc.chosen_out_ptr).v[lane] = my_eid;
     }
-    barrier();
+    if (lane < pc.k_used && pc.router_out_ptr != 0ul) {
+        RouterOutRef out_r = RouterOutRef(pc.router_out_ptr + uint64_t(tok) * 72ul);
+        out_r.top_ids[lane]     = my_eid;
+        out_r.top_weights[lane] = my_w;
+    }
 
-    if (sg_id == 0u) {
-        // Wave32 subgroup parallel top-k selection for up to 256 experts (8 experts per lane).
-        float p_loc[8];
-        uint  i_loc[8];
-        for (uint m = 0u; m < 8u; ++m) {
-            uint e = lane * 8u + m;
-            i_loc[m] = e;
-            p_loc[m] = (e < pc.n_expert) ? s_prob[e] : -3.402823466e38;
-        }
+    bool resolve_all = ((pc.flags & 4u) != 0u) && (pc.host_bda_ptr != 0ul);
+    bool has_map     = (pc.cache_map_ptr != 0ul || resolve_all);
+    bool write_tbl   = has_map && ((pc.flags & 1u) == 0u) &&
+                       (pc.moe_table_ptr != 0ul) && (pc.layer_meta_ptr != 0ul);
 
-        uint  top_i[8];
-        float top_w[8];
-        float top_sum = 0.0;
-        for (uint k = 0u; k < pc.k_used; ++k) {
-            float lbest = -3.402823466e38;
-            uint  lidx  = 0u;
-            uint  lm    = 0u;
-            for (uint m = 0u; m < 8u; ++m) {
-                if (p_loc[m] > lbest) {
-                    lbest = p_loc[m];
-                    lidx  = i_loc[m];
-                    lm    = m;
-                }
-            }
-            float gmax = subgroupMax(lbest);
-            uvec4 tie_mask = subgroupBallot(lbest == gmax);
-            uint  win_lane = findLSB(tie_mask.x);
-            uint  best_e   = subgroupBroadcast(lidx, win_lane);
-            if (lane == win_lane) {
-                p_loc[lm] = -3.402823466e38;
-            }
-            top_i[k] = best_e;
-            top_w[k] = gmax;
-            top_sum += gmax;
-        }
-
-        float denom = max(top_sum, 1.0 / 16384.0);
-        uint  my_eid = (lane < pc.k_used) ? top_i[lane] : 0u;
-        float my_w   = (lane < pc.k_used) ? (top_w[lane] / denom) : 0.0;
-
-        if (lane < pc.k_used && pc.router_out_ptr != 0ul) {
-            RouterOutRef out_r = RouterOutRef(pc.router_out_ptr + uint64_t(tok) * 72ul);
-            out_r.top_ids[lane]     = my_eid;
-            out_r.top_weights[lane] = my_w;
-        }
-        if (lane < pc.k_used && pc.chosen_out_ptr != 0ul) {
-            U32OutRef cout = U32OutRef(pc.chosen_out_ptr);
-            cout.v[lane] = my_eid;
-        }
-
-        bool resolve_all = ((pc.flags & 4u) != 0u) && (pc.host_bda_ptr != 0ul);
-        bool has_map     = (pc.cache_map_ptr != 0ul || resolve_all);
-        int  slot = (has_map && lane < pc.k_used && pc.cache_map_ptr != 0ul)
-            ? I32Ref(pc.cache_map_ptr).v[my_eid]
-            : -1;
-        bool is_hit = has_map && (lane < pc.k_used) && (slot >= 0);
-
-        uvec4 hit_ballot = subgroupBallot(is_hit);
-        uint  hits   = has_map ? bitCount(hit_ballot.x) : 0u;
-        uint  misses = pc.k_used - hits;
-        uint  hit_rank = subgroupBallotExclusiveBitCount(hit_ballot);
-
-        bool write_tbl = has_map && ((pc.flags & 1u) == 0u) &&
-                         (pc.moe_table_ptr != 0ul) && (pc.layer_meta_ptr != 0ul);
-        if (write_tbl && lane < pc.k_used) {
+    // Use push-constant strides when provided + slot_bda_ptr != 0 (eliminates 40 cold ReBAR LayerCacheMeta loads!)
+    uint64_t m_base = 0ul, m_gstr = 0ul, m_ustr = 0ul, m_sstr = 0ul;
+    if (write_tbl) {
+        if (pc.slot_bda_ptr != 0ul && pc.gate_stride_u32 != 0u) {
+            m_gstr = uint64_t(pc.gate_stride_u32);
+            m_ustr = uint64_t(pc.up_stride_u32);
+        } else {
             LayerCacheMetaRef meta = LayerCacheMetaRef(pc.layer_meta_ptr);
-            MoeTableOutRef    tbl  = MoeTableOutRef(pc.moe_table_ptr);
-            if (is_hit) {
-                uint64_t s_base = (pc.slot_bda_ptr != 0ul)
-                    ? U64Ref(pc.slot_bda_ptr).v[pc.slot_base_idx + uint(slot)]
-                    : (meta.base_addr + uint64_t(uint(slot)) * meta.slot_stride);
-                uint idx = resolve_all ? lane : hit_rank;
-                tbl.gate_ptrs[idx] = s_base;
-                tbl.up_ptrs[idx]   = s_base + meta.gate_stride;
-                tbl.down_ptrs[idx] = s_base + meta.gate_stride + meta.up_stride;
-                tbl.weights[idx]   = my_w;
-            } else if (resolve_all) {
-                HostExpertBda hb = HostBdaRef(pc.host_bda_ptr).v[my_eid];
-                tbl.gate_ptrs[lane] = hb.gate;
-                tbl.up_ptrs[lane]   = hb.up;
-                tbl.down_ptrs[lane] = hb.down;
-                tbl.weights[lane]   = my_w;
-            }
-        }
-
-        if (lane == 0u) {
-            if (write_tbl) {
-                MoeTableOutRef tbl = MoeTableOutRef(pc.moe_table_ptr);
-                tbl.count = resolve_all ? pc.k_used : hits;
-                tbl._pad  = 0u;
-            }
-            if (pc.router_out_ptr != 0ul) {
-                RouterOutRef out_r = RouterOutRef(pc.router_out_ptr + uint64_t(tok) * 72ul);
-                out_r.hit_count  = hits;
-                out_r.miss_count = misses;
-            }
-            bool need_copy = (pc.mixed_hc_ptr != 0ul) && (misses > 0u || (pc.flags & 2u) != 0u);
-            s_copy_mixed = need_copy ? 1u : 0u;
+            m_base = meta.base_addr;
+            m_gstr = meta.gate_stride;
+            m_ustr = meta.up_stride;
+            m_sstr = meta.slot_stride;
         }
     }
-    barrier();
 
-    if (s_copy_mixed != 0u) {
+    int slot = (has_map && lane < pc.k_used && pc.cache_map_ptr != 0ul)
+        ? I32Ref(pc.cache_map_ptr).v[my_eid]
+        : -1;
+    bool is_hit = has_map && (lane < pc.k_used) && (slot >= 0);
+
+    uvec4 hit_ballot = subgroupBallot(is_hit);
+    uint  hits       = has_map ? bitCount(hit_ballot.x) : 0u;
+    uint  misses     = pc.k_used - hits;
+    uint  hit_rank   = subgroupBallotExclusiveBitCount(hit_ballot);
+
+    if (write_tbl && lane < pc.k_used) {
+        MoeTableOutRef tbl = MoeTableOutRef(pc.moe_table_ptr);
+        if (is_hit) {
+            uint64_t s_base = (pc.slot_bda_ptr != 0ul)
+                ? U64Ref(pc.slot_bda_ptr).v[pc.slot_base_idx + uint(slot)]
+                : (m_base + uint64_t(uint(slot)) * m_sstr);
+            uint idx = resolve_all ? lane : hit_rank;
+            tbl.gate_ptrs[idx] = s_base;
+            tbl.up_ptrs[idx]   = s_base + m_gstr;
+            tbl.down_ptrs[idx] = s_base + m_gstr + m_ustr;
+            tbl.weights[idx]   = my_w;
+        } else if (resolve_all) {
+            HostExpertBda hb = HostBdaRef(pc.host_bda_ptr).v[my_eid];
+            tbl.gate_ptrs[lane] = hb.gate;
+            tbl.up_ptrs[lane]   = hb.up;
+            tbl.down_ptrs[lane] = hb.down;
+            tbl.weights[lane]   = my_w;
+        }
+    }
+
+    if (lane == 0u) {
+        if (write_tbl) {
+            MoeTableOutRef tbl = MoeTableOutRef(pc.moe_table_ptr);
+            tbl.count = resolve_all ? pc.k_used : hits;
+            tbl._pad  = 0u;
+        }
+        if (pc.router_out_ptr != 0ul) {
+            RouterOutRef out_r = RouterOutRef(pc.router_out_ptr + uint64_t(tok) * 72ul);
+            out_r.hit_count  = hits;
+            out_r.miss_count = misses;
+        }
+    }
+
+    bool need_copy = (pc.mixed_hc_ptr != 0ul) && (misses > 0u || (pc.flags & 2u) != 0u);
+    if (need_copy) {
         uint n4 = pc.hidden_n >> 2u;
         uint64_t tok_off = uint64_t(tok) * uint64_t(pc.hidden_n) * 4ul;
         F32Vec4Ref src4 = F32Vec4Ref(pc.mixed_dev_ptr + tok_off);
         F32Vec4OutRef dst4 = F32Vec4OutRef(pc.mixed_hc_ptr + tok_off);
-        for (uint i = tid; i < n4; i += 128u) {
+        for (uint i = lane; i < n4; i += 32u) {
             dst4.v[i] = src4.v[i];
         }
     }

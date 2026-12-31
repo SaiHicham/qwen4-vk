@@ -4,14 +4,13 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 // VRAM hot-cache manager for host-RAM offloaded int4_asym KV pages.
-// Nibble block (4 tokens x 2 KV heads x 256 dims x uint16_t):
-//   k_q: 1024 B (64 uvec4), v_q: 1024 B (64 uvec4) -> 2048 B/slot (2048 slots = 4.0 MiB/layer).
-// Chunk param (64 tokens x 2 KV heads x 256 dims x f16vec2):
-//   k_s: 2048 B (128 uvec4), v_s: 2048 B (vc64) or 4096 B (vc32) -> 1024 slots = 4.0/6.0 MiB/layer.
 // Modes:
-//   0 = Phase 1+2 (Dispatch 1,1,1): pin hits, pick victims for BOTH nibble blocks & deduplicated chunks.
+//   0 = Phase 1+2 (Dispatch 1,1,1): Wave32-parallel hit pinning (LDS pin bitmaps, zero global slot_gen traffic)
+//       + deterministic compaction & parallel clock victim scan.
 //   1 = Invalidate all nibble slots >= min_block AND all chunk slots >= (min_block >> 4).
 //   2 = Phase 3 (Dispatch W,1,1): parallel multi-WG PCIe copy of missed blocks & chunk params.
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
@@ -20,6 +19,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32RWRef { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16RWRef { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Uvec4Ref { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Uvec4RWRef { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer Uvec4OutRef { uvec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KvPageTableRef {
     uint64_t k_q[32];
@@ -61,28 +61,31 @@ layout(push_constant) uniform PushConstants {
     uint     _pad;
 } pc;
 
-shared uint s_miss_cnt;
-shared uint s_hit_cnt;
 shared uint s_miss_blocks[512];
-shared uint s_cmiss_cnt;
-shared uint s_chit_cnt;
 shared uint s_miss_chunks[512];
+shared uint s_pinned[128];   // 4096-bit LDS pin bitmap for hot_blocks (<= 4096, default 2048)
+shared uint s_cpinned[64];   // 2048-bit LDS pin bitmap for hot_chunks (<= 2048, default 1024)
+shared uint s_sg_bm[4];
+shared uint s_sg_bh[4];
+shared uint s_sg_cm[4];
+shared uint s_sg_ch[4];
+shared uint s_sg_v[4];
 
 void main() {
-    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    uint lane  = gl_LocalInvocationID.x;
+    uint sg_id = gl_LocalInvocationID.y;
+    uint tid   = sg_id * 32u + lane;
+
     KvInt4HotDescRef hd = KvInt4HotDescRef(pc.hot_desc_ptr);
     U16RWRef block_slot = U16RWRef(hd.block_slot_ptr);
     U32RWRef slot_block = U32RWRef(hd.slot_block_ptr);
     U32RWRef slot_gen   = U32RWRef(hd.slot_last_gen_ptr);
-    U32RWRef meta       = U32RWRef(hd.meta_ptr);
 
     U16RWRef chunk_slot  = U16RWRef(hd.chunk_slot_ptr);
     U32RWRef cslot_chunk = U32RWRef(hd.cslot_chunk_ptr);
     U32RWRef cslot_gen   = U32RWRef(hd.cslot_last_gen_ptr);
-    U32RWRef cmeta       = U32RWRef(hd.cmeta_ptr);
 
     if (pc.mode == 1u) {
-        // Invalidate ALL nibble slots >= min_block AND ALL chunk slots >= (min_block >> 4).
         uint min_chunk = pc.min_block >> 4u;
         for (uint s = tid; s < pc.hot_blocks; s += 128u) {
             uint b = slot_block.v[s];
@@ -152,100 +155,201 @@ void main() {
         return;
     }
 
-    // mode == 0u: pin hits & pick victims for both nibble blocks and deduplicated chunk params.
-    if (tid == 0u) {
-        s_miss_cnt = 0u;
-        s_hit_cnt = 0u;
-        s_cmiss_cnt = 0u;
-        s_chit_cnt = 0u;
-    }
-    barrier();
+    // mode == 0u: LDS pin-bitmap path (eliminates ~5,000 global slot_gen/cslot_gen R/W + memoryBarrierBuffer!).
+    // Clear LDS pin bitmaps in parallel while launching uniform meta/sel/block_slot/chunk_slot loads!
+    s_pinned[tid] = 0u;
+    if (tid < 64u) s_cpinned[tid] = 0u;
 
-    uint cur_gen = meta.v[1] + 1u;
-    if (cur_gen == 0u) cur_gen = 1u;
-    uint cur_cgen = cmeta.v[1] + 1u;
-    if (cur_cgen == 0u) cur_cgen = 1u;
+    uvec4 m_vec  = Uvec4Ref(hd.meta_ptr).v[0];
+    uvec4 cm_vec = Uvec4Ref(hd.cmeta_ptr).v[0];
+    uint cur_gen  = m_vec.y + 1u;  if (cur_gen == 0u)  cur_gen  = 1u;
+    uint cur_cgen = cm_vec.y + 1u; if (cur_cgen == 0u) cur_cgen = 1u;
 
     uint n_sel = min(pc.n_sel, 512u);
+    uint i0 = tid * 4u;
     U32Ref sel = U32Ref(pc.sel_blocks_ptr);
+    uvec4 bv = uvec4(0xFFFFFFFFu);
+    if (i0 + 3u < n_sel) {
+        bv = Uvec4Ref(pc.sel_blocks_ptr).v[tid];
+    } else if (i0 < n_sel) {
+        bv.x = sel.v[i0];
+        if (i0 + 1u < n_sel) bv.y = sel.v[i0 + 1u];
+        if (i0 + 2u < n_sel) bv.z = sel.v[i0 + 2u];
+    }
+    uint prev_ch = (tid == 0u) ? 0xFFFFFFFFu : (sel.v[i0 - 1u] >> 4u);
 
-    for (uint i = tid; i < n_sel; i += 128u) {
-        uint b = sel.v[i];
-        if (b >= pc.committed_blocks || b >= pc.max_blocks) continue;
-        uint s = uint(block_slot.v[b]);
-        if (s != 0xFFFFu) {
-            slot_gen.v[s] = cur_gen;
-            atomicAdd(s_hit_cnt, 1u);
-        } else {
-            uint m = atomicAdd(s_miss_cnt, 1u);
-            if (m < 512u) s_miss_blocks[m] = b;
-        }
-        uint ch = b >> 4u;
-        if (ch < pc.max_chunks && (i == 0u || (sel.v[i - 1u] >> 4u) != ch)) {
-            uint cs = uint(chunk_slot.v[ch]);
-            if (cs != 0xFFFFu) {
-                cslot_gen.v[cs] = cur_cgen;
-                atomicAdd(s_chit_cnt, 1u);
-            } else {
-                uint cm = atomicAdd(s_cmiss_cnt, 1u);
-                if (cm < 512u) s_miss_chunks[cm] = ch;
+    uint b_lim = min(pc.committed_blocks, pc.max_blocks);
+    bool v0 = (i0 + 0u < n_sel) && (bv.x < b_lim);
+    bool v1 = (i0 + 1u < n_sel) && (bv.y < b_lim);
+    bool v2 = (i0 + 2u < n_sel) && (bv.z < b_lim);
+    bool v3 = (i0 + 3u < n_sel) && (bv.w < b_lim);
+
+    uint ch0 = bv.x >> 4u;
+    uint ch1 = bv.y >> 4u;
+    uint ch2 = bv.z >> 4u;
+    uint ch3 = bv.w >> 4u;
+
+    bool nc0 = v0 && (ch0 < pc.max_chunks) && (ch0 != prev_ch);
+    bool nc1 = v1 && (ch1 < pc.max_chunks) && (ch1 != ch0);
+    bool nc2 = v2 && (ch2 < pc.max_chunks) && (ch2 != ch1);
+    bool nc3 = v3 && (ch3 < pc.max_chunks) && (ch3 != ch2);
+
+    // Issue all 4 block_slot + deduplicated chunk_slot probes simultaneously (overlapped with LDS clear!).
+    uint s0 = v0 ? uint(block_slot.v[bv.x]) : 0xFFFEu;
+    uint s1 = v1 ? uint(block_slot.v[bv.y]) : 0xFFFEu;
+    uint s2 = v2 ? uint(block_slot.v[bv.z]) : 0xFFFEu;
+    uint s3 = v3 ? uint(block_slot.v[bv.w]) : 0xFFFEu;
+
+    uint cs0 = nc0 ? uint(chunk_slot.v[ch0]) : 0xFFFEu;
+    uint cs1 = nc1 ? uint(chunk_slot.v[ch1]) : 0xFFFEu;
+    uint cs2 = nc2 ? uint(chunk_slot.v[ch2]) : 0xFFFEu;
+    uint cs3 = nc3 ? uint(chunk_slot.v[ch3]) : 0xFFFEu;
+
+    // Ensure LDS bitmap zeroes are visible before atomicOr (already hidden behind probe latency!)
+    barrier(); // #1
+
+    bool bm0 = v0 && (s0 == 0xFFFFu);
+    bool bm1 = v1 && (s1 == 0xFFFFu);
+    bool bm2 = v2 && (s2 == 0xFFFFu);
+    bool bm3 = v3 && (s3 == 0xFFFFu);
+    uint local_bh = 0u;
+    if (v0 && !bm0) { atomicOr(s_pinned[s0 >> 5u], 1u << (s0 & 31u)); ++local_bh; }
+    if (v1 && !bm1) { atomicOr(s_pinned[s1 >> 5u], 1u << (s1 & 31u)); ++local_bh; }
+    if (v2 && !bm2) { atomicOr(s_pinned[s2 >> 5u], 1u << (s2 & 31u)); ++local_bh; }
+    if (v3 && !bm3) { atomicOr(s_pinned[s3 >> 5u], 1u << (s3 & 31u)); ++local_bh; }
+    uint local_bm = uint(bm0) + uint(bm1) + uint(bm2) + uint(bm3);
+
+    bool cm0 = nc0 && (cs0 == 0xFFFFu);
+    bool cm1 = nc1 && (cs1 == 0xFFFFu);
+    bool cm2 = nc2 && (cs2 == 0xFFFFu);
+    bool cm3 = nc3 && (cs3 == 0xFFFFu);
+    uint local_ch = 0u;
+    if (nc0 && !cm0) { atomicOr(s_cpinned[cs0 >> 5u], 1u << (cs0 & 31u)); ++local_ch; }
+    if (nc1 && !cm1) { atomicOr(s_cpinned[cs1 >> 5u], 1u << (cs1 & 31u)); ++local_ch; }
+    if (nc2 && !cm2) { atomicOr(s_cpinned[cs2 >> 5u], 1u << (cs2 & 31u)); ++local_ch; }
+    if (nc3 && !cm3) { atomicOr(s_cpinned[cs3 >> 5u], 1u << (cs3 & 31u)); ++local_ch; }
+    uint local_cm = uint(cm0) + uint(cm1) + uint(cm2) + uint(cm3);
+
+    uint bm_in_sg  = subgroupExclusiveAdd(local_bm);
+    uint bm_sg_tot = subgroupAdd(local_bm);
+    uint bh_sg_tot = subgroupAdd(local_bh);
+    uint cm_in_sg  = subgroupExclusiveAdd(local_cm);
+    uint cm_sg_tot = subgroupAdd(local_cm);
+    uint ch_sg_tot = subgroupAdd(local_ch);
+
+    if (lane == 0u) {
+        s_sg_bm[sg_id] = bm_sg_tot;
+        s_sg_bh[sg_id] = bh_sg_tot;
+        s_sg_cm[sg_id] = cm_sg_tot;
+        s_sg_ch[sg_id] = ch_sg_tot;
+    }
+    barrier(); // #2: publishes LDS s_pinned/s_cpinned + subgroup totals (ZERO memoryBarrierBuffer!)
+
+    uint n_miss  = min((s_sg_bm[0] + s_sg_bm[1]) + (s_sg_bm[2] + s_sg_bm[3]), 512u);
+    uint n_hit   = (s_sg_bh[0] + s_sg_bh[1]) + (s_sg_bh[2] + s_sg_bh[3]);
+    uint n_cmiss = min((s_sg_cm[0] + s_sg_cm[1]) + (s_sg_cm[2] + s_sg_cm[3]), 512u);
+    uint n_chit  = (s_sg_ch[0] + s_sg_ch[1]) + (s_sg_ch[2] + s_sg_ch[3]);
+
+    uint hot_mask  = pc.hot_blocks - 1u;
+    uint chot_mask = pc.hot_chunks - 1u;
+    uint cursor    = m_vec.x & hot_mask;
+    uint ccursor   = cm_vec.x & chot_mask;
+
+    if (n_miss > 0u) {
+        uint bm_sg_pfx = 0u;
+        for (uint q = 0u; q < sg_id; ++q) bm_sg_pfx += s_sg_bm[q];
+        uint bo = bm_sg_pfx + bm_in_sg;
+        if (bm0 && bo < 512u) s_miss_blocks[bo++] = bv.x;
+        if (bm1 && bo < 512u) s_miss_blocks[bo++] = bv.y;
+        if (bm2 && bo < 512u) s_miss_blocks[bo++] = bv.z;
+        if (bm3 && bo < 512u) s_miss_blocks[bo++] = bv.w;
+    } else if (tid == 0u) {
+        b_miss.v[0] = 0u;
+        Uvec4RWRef(hd.meta_ptr).v[0] = uvec4(cursor, cur_gen, m_vec.z + n_hit, m_vec.w);
+    }
+
+    if (n_cmiss > 0u) {
+        uint cm_sg_pfx = 0u;
+        for (uint q = 0u; q < sg_id; ++q) cm_sg_pfx += s_sg_cm[q];
+        uint co = cm_sg_pfx + cm_in_sg;
+        if (cm0 && co < 512u) s_miss_chunks[co++] = ch0;
+        if (cm1 && co < 512u) s_miss_chunks[co++] = ch1;
+        if (cm2 && co < 512u) s_miss_chunks[co++] = ch2;
+        if (cm3 && co < 512u) s_miss_chunks[co++] = ch3;
+    } else if (tid == 0u) {
+        c_miss.v[0] = 0u;
+        Uvec4RWRef(hd.cmeta_ptr).v[0] = uvec4(ccursor, cur_cgen, cm_vec.z + n_chit, cm_vec.w);
+    }
+
+    if (n_miss > 0u) {
+        uint found = 0u;
+        for (uint d = 0u; d < pc.hot_blocks; d += 128u) {
+            uint s     = (cursor + d + tid) & hot_mask;
+            // Pure 1-cycle LDS pin check + overlap slot_block[s] load with ballot barrier!
+            bool avail = ((s_pinned[s >> 5u] & (1u << (s & 31u))) == 0u);
+            uint old_b = avail ? slot_block.v[s] : 0xFFFFFFFFu;
+            uvec4 m    = subgroupBallot(avail);
+            uint in_sg  = subgroupBallotExclusiveBitCount(m);
+            uint sg_tot = bitCount(m.x);
+            if (lane == 0u) s_sg_v[sg_id] = sg_tot;
+            barrier(); // #3: publishes BOTH s_miss_blocks[] (iter 0) AND s_sg_v[]!
+
+            uint sg_pfx = 0u;
+            for (uint q = 0u; q < sg_id; ++q) sg_pfx += s_sg_v[q];
+            uint rank = found + sg_pfx + in_sg;
+            if (avail && rank < n_miss) {
+                uint b = s_miss_blocks[rank];
+                if (old_b != 0xFFFFFFFFu && old_b < pc.max_blocks) {
+                    block_slot.v[old_b] = uint16_t(0xFFFFu);
+                }
+                slot_block.v[s]       = b;
+                block_slot.v[b]       = uint16_t(s);
+                b_miss.v[1u + rank]   = b;
+                b_miss.v[513u + rank] = s;
+                if (rank == n_miss - 1u) {
+                    b_miss.v[0] = n_miss;
+                    Uvec4RWRef(hd.meta_ptr).v[0] = uvec4((s + 1u) & hot_mask, cur_gen, m_vec.z + n_hit, m_vec.w + n_miss);
+                }
             }
+            found += (s_sg_v[0] + s_sg_v[1]) + (s_sg_v[2] + s_sg_v[3]);
+            if (found >= n_miss) break;
+            barrier();
         }
     }
-    barrier();
 
-    uint n_miss = min(s_miss_cnt, 512u);
-    uint n_cmiss = min(s_cmiss_cnt, 512u);
-    uint hot_mask = pc.hot_blocks - 1u;
-    uint chot_mask = pc.hot_chunks - 1u;
+    if (n_cmiss > 0u) {
+        if (n_miss > 0u) barrier();
+        uint found = 0u;
+        for (uint d = 0u; d < pc.hot_chunks; d += 128u) {
+            uint cs     = (ccursor + d + tid) & chot_mask;
+            bool avail  = ((s_cpinned[cs >> 5u] & (1u << (cs & 31u))) == 0u);
+            uint old_ch = avail ? cslot_chunk.v[cs] : 0xFFFFFFFFu;
+            uvec4 m     = subgroupBallot(avail);
+            uint in_sg  = subgroupBallotExclusiveBitCount(m);
+            uint sg_tot = bitCount(m.x);
+            if (lane == 0u) s_sg_v[sg_id] = sg_tot;
+            barrier();
 
-    if (tid == 0u) {
-        uint cursor = meta.v[0] & hot_mask;
-        for (uint k = 0u; k < n_miss; ++k) {
-            uint b = s_miss_blocks[k];
-            while (slot_gen.v[cursor] == cur_gen) {
-                cursor = (cursor + 1u) & hot_mask;
+            uint sg_pfx = 0u;
+            for (uint q = 0u; q < sg_id; ++q) sg_pfx += s_sg_v[q];
+            uint rank = found + sg_pfx + in_sg;
+            if (avail && rank < n_cmiss) {
+                uint ch = s_miss_chunks[rank];
+                if (old_ch != 0xFFFFFFFFu && old_ch < pc.max_chunks) {
+                    chunk_slot.v[old_ch] = uint16_t(0xFFFFu);
+                }
+                cslot_chunk.v[cs]     = ch;
+                chunk_slot.v[ch]      = uint16_t(cs);
+                c_miss.v[1u + rank]   = ch;
+                c_miss.v[513u + rank] = cs;
+                if (rank == n_cmiss - 1u) {
+                    c_miss.v[0] = n_cmiss;
+                    Uvec4RWRef(hd.cmeta_ptr).v[0] = uvec4((cs + 1u) & chot_mask, cur_cgen, cm_vec.z + n_chit, cm_vec.w + n_cmiss);
+                }
             }
-            uint victim = cursor;
-            cursor = (cursor + 1u) & hot_mask;
-            uint old_b = slot_block.v[victim];
-            if (old_b != 0xFFFFFFFFu && old_b < pc.max_blocks) {
-                block_slot.v[old_b] = uint16_t(0xFFFFu);
-            }
-            slot_block.v[victim] = b;
-            block_slot.v[b] = uint16_t(victim);
-            slot_gen.v[victim] = cur_gen;
-            b_miss.v[1u + k] = b;
-            b_miss.v[513u + k] = victim;
+            found += (s_sg_v[0] + s_sg_v[1]) + (s_sg_v[2] + s_sg_v[3]);
+            if (found >= n_cmiss) break;
+            barrier();
         }
-        b_miss.v[0] = n_miss;
-        meta.v[0] = cursor;
-        meta.v[1] = cur_gen;
-        meta.v[2] = meta.v[2] + s_hit_cnt;
-        meta.v[3] = meta.v[3] + n_miss;
-
-        uint ccursor = cmeta.v[0] & chot_mask;
-        for (uint k = 0u; k < n_cmiss; ++k) {
-            uint ch = s_miss_chunks[k];
-            while (cslot_gen.v[ccursor] == cur_cgen) {
-                ccursor = (ccursor + 1u) & chot_mask;
-            }
-            uint cvictim = ccursor;
-            ccursor = (ccursor + 1u) & chot_mask;
-            uint old_ch = cslot_chunk.v[cvictim];
-            if (old_ch != 0xFFFFFFFFu && old_ch < pc.max_chunks) {
-                chunk_slot.v[old_ch] = uint16_t(0xFFFFu);
-            }
-            cslot_chunk.v[cvictim] = ch;
-            chunk_slot.v[ch] = uint16_t(cvictim);
-            cslot_gen.v[cvictim] = cur_cgen;
-            c_miss.v[1u + k] = ch;
-            c_miss.v[513u + k] = cvictim;
-        }
-        c_miss.v[0] = n_cmiss;
-        cmeta.v[0] = ccursor;
-        cmeta.v[1] = cur_cgen;
-        cmeta.v[2] = cmeta.v[2] + s_chit_cnt;
-        cmeta.v[3] = cmeta.v[3] + n_cmiss;
     }
 }

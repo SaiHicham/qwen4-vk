@@ -4,6 +4,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
@@ -18,6 +20,12 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32OutRef {
     uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32RWRef {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Uvec4RWRef {
+    uvec4 v[];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Vec2Ref {
     uvec2 v[];
@@ -45,16 +53,16 @@ layout(push_constant) uniform PushConstants {
     uint     pos;
     uint     n_tok;
     uint     max_blocks;
-    uint     mode; // 0=decode update, 1=block scores, 2=top512 select, 3=prefill q_norm+rope, 4=prefill k_pool
+    uint     mode; // 0=decode update, 1=block scores, 2=top512 1-WG, 3=prefill q_norm+rope, 4=prefill k_pool, 5/6/7=multi-WG top512
     float    eps;
     uint     _pad;
-    uint64_t tail_snap_ptr;
+    uint64_t tail_snap_ptr; // also topk_scratch_ptr for modes 5, 6, 7
     uint64_t tail_snap_stride;
 } pc;
 
 shared float s_sg[4];
 shared float s_vec[128];
-shared uint  s_hist[256];
+shared uint  s_hist[1024];
 shared uint  s_sel[512];
 shared uint  s_eq_sg[4];
 shared uint  s_take_sg[4];
@@ -68,6 +76,177 @@ uint order_key(float s) {
     if (isnan(v)) return 0u;
     uint b = floatBitsToUint(v);
     return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
+
+// Monotonic 512-bin mapping covering [2^-8 .. 2^8] (0.0039 .. 256.0) with 18-bit bucket width (3.1% relative width).
+// Bin 0: k < 0xBB800000u (NaN, negatives, 0.0, < 2^-8); Bin 1..510: exact 18-bit ranges; Bin 511: >= ~254.
+uint score_bin_512(uint k) {
+    if (k < 0xBB800000u) return 0u;
+    uint d = (k - 0xBB800000u) >> 18u;
+    return min(d + 1u, 511u);
+}
+
+void bitonic_in_wave_merge(inout uint v0, inout uint v1, inout uint v2, inout uint v3,
+                           uint base_idx, uint lane, uint max_stride, uint size_mask) {
+    bool asc_lane = ((base_idx & size_mask) == 0u);
+    for (uint stride = max_stride; stride >= 4u; stride >>= 1u) {
+        uint lane_xor = stride >> 2u;
+        bool keep_max = (((lane & lane_xor) != 0u) == asc_lane);
+        uint o0 = subgroupShuffleXor(v0, lane_xor);
+        uint o1 = subgroupShuffleXor(v1, lane_xor);
+        uint o2 = subgroupShuffleXor(v2, lane_xor);
+        uint o3 = subgroupShuffleXor(v3, lane_xor);
+        v0 = keep_max ? max(v0, o0) : min(v0, o0);
+        v1 = keep_max ? max(v1, o1) : min(v1, o1);
+        v2 = keep_max ? max(v2, o2) : min(v2, o2);
+        v3 = keep_max ? max(v3, o3) : min(v3, o3);
+    }
+    if (max_stride >= 2u) {
+        uint lo02 = min(v0, v2), hi02 = max(v0, v2);
+        uint lo13 = min(v1, v3), hi13 = max(v1, v3);
+        v0 = asc_lane ? lo02 : hi02;
+        v2 = asc_lane ? hi02 : lo02;
+        v1 = asc_lane ? lo13 : hi13;
+        v3 = asc_lane ? hi13 : lo13;
+    }
+    {
+        bool asc01 = (size_mask == 2u) ? true : asc_lane;
+        bool asc23 = (size_mask == 2u) ? false : asc_lane;
+        uint lo01 = min(v0, v1), hi01 = max(v0, v1);
+        uint lo23 = min(v2, v3), hi23 = max(v2, v3);
+        v0 = asc01 ? lo01 : hi01;
+        v1 = asc01 ? hi01 : lo01;
+        v2 = asc23 ? lo23 : hi23;
+        v3 = asc23 ? hi23 : lo23;
+    }
+}
+
+void sort_512_sel_and_store(uint tid, uint lane, uint sg_id, U32OutRef sel_out) {
+    uint base_idx = sg_id * 128u + lane * 4u;
+    uint v0 = s_sel[base_idx + 0u];
+    uint v1 = s_sel[base_idx + 1u];
+    uint v2 = s_sel[base_idx + 2u];
+    uint v3 = s_sel[base_idx + 3u];
+
+    // Sizes 2, 4, 8, 16, 32, 64, 128 all stay strictly inside each Wave32 (0 barriers!)
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 1u,  2u);
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 2u,  4u);
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 4u,  8u);
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 8u,  16u);
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 16u, 32u);
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 32u, 64u);
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 64u, 128u);
+
+    s_sel[base_idx + 0u] = v0;
+    s_sel[base_idx + 1u] = v1;
+    s_sel[base_idx + 2u] = v2;
+    s_sel[base_idx + 3u] = v3;
+    barrier(); // #1
+
+    // Size 256, stride 128: 256 disjoint in-place pairs across 128 threads
+    {
+        uint a0 = s_sel[tid], b0 = s_sel[tid + 128u];
+        s_sel[tid]        = min(a0, b0);
+        s_sel[tid + 128u] = max(a0, b0);
+        uint a1 = s_sel[256u + tid], b1 = s_sel[384u + tid];
+        s_sel[256u + tid] = max(a1, b1);
+        s_sel[384u + tid] = min(a1, b1);
+    }
+    barrier(); // #2
+
+    v0 = s_sel[base_idx + 0u];
+    v1 = s_sel[base_idx + 1u];
+    v2 = s_sel[base_idx + 2u];
+    v3 = s_sel[base_idx + 3u];
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 64u, 256u);
+    s_sel[base_idx + 0u] = v0;
+    s_sel[base_idx + 1u] = v1;
+    s_sel[base_idx + 2u] = v2;
+    s_sel[base_idx + 3u] = v3;
+    barrier(); // #3
+
+    // Size 512, stride 256: all ascending
+    {
+        uint a0 = s_sel[tid], b0 = s_sel[tid + 256u];
+        s_sel[tid]        = min(a0, b0);
+        s_sel[tid + 256u] = max(a0, b0);
+        uint a1 = s_sel[tid + 128u], b1 = s_sel[tid + 384u];
+        s_sel[tid + 128u] = min(a1, b1);
+        s_sel[tid + 384u] = max(a1, b1);
+    }
+    barrier(); // #4
+
+    // Size 512, stride 128: all ascending
+    {
+        uint a0 = s_sel[tid], b0 = s_sel[tid + 128u];
+        s_sel[tid]        = min(a0, b0);
+        s_sel[tid + 128u] = max(a0, b0);
+        uint a1 = s_sel[256u + tid], b1 = s_sel[384u + tid];
+        s_sel[256u + tid] = min(a1, b1);
+        s_sel[384u + tid] = max(a1, b1);
+    }
+    barrier(); // #5
+
+    v0 = s_sel[base_idx + 0u];
+    v1 = s_sel[base_idx + 1u];
+    v2 = s_sel[base_idx + 2u];
+    v3 = s_sel[base_idx + 3u];
+    bitonic_in_wave_merge(v0, v1, v2, v3, base_idx, lane, 64u, 512u);
+
+    sel_out.v[base_idx + 0u] = v0;
+    sel_out.v[base_idx + 1u] = v1;
+    sel_out.v[base_idx + 2u] = v2;
+    sel_out.v[base_idx + 3u] = v3;
+}
+
+// Compare (ka, ba) vs (kb, bb): true if a ranks strictly BEFORE b (larger k, tie-break smaller b).
+bool kb_before(uint ka, uint ba, uint kb, uint bb) {
+    return (ka > kb) || ((ka == kb) && (ba < bb));
+}
+
+void kb_in_wave_1(inout uint k, inout uint b, uint idx, uint lane, uint max_stride, uint size_mask) {
+    // 1 element/lane (32 elements/Wave32): strides 16, 8, 4, 2, 1 via subgroupShuffleXor (0 barriers!)
+    bool want_first = ((idx & size_mask) == 0u); // true = descending (better first), false = ascending (worse first)
+    for (uint stride = max_stride; stride >= 1u; stride >>= 1u) {
+        bool is_upper = ((lane & stride) != 0u);
+        uint ok = subgroupShuffleXor(k, stride);
+        uint ob = subgroupShuffleXor(b, stride);
+        bool keep_worse = (is_upper == want_first);
+        bool my_better = kb_before(k, b, ok, ob);
+        bool take_other = keep_worse ? my_better : !my_better;
+        if (take_other) { k = ok; b = ob; }
+    }
+}
+
+void find_bin_512(Uvec4RWRef g_hist4, uint tid, uint lane, uint sg_id,
+                  out uint out_bin, out uint out_above, out uint out_cnt) {
+    uint r_tid = 127u - tid;
+    uvec4 h0 = g_hist4.v[r_tid];
+
+    uint tsum = (h0.x + h0.y) + (h0.z + h0.w);
+    uint in_sg = subgroupExclusiveAdd(tsum);
+    uint sg_tot = subgroupAdd(tsum);
+    if (lane == 0u) s_eq_sg[sg_id] = sg_tot;
+    barrier();
+
+    uint sg_pfx = 0u;
+    for (uint s = 0u; s < sg_id; ++s) sg_pfx += s_eq_sg[s];
+    uint hi_above = sg_pfx + in_sg;
+    if (hi_above < 512u && hi_above + tsum >= 512u) {
+        if (hi_above + h0.w >= 512u) {
+            s_digit = r_tid * 4u + 3u; s_above = hi_above; s_eq_cnt = h0.w;
+        } else if (hi_above + h0.w + h0.z >= 512u) {
+            s_digit = r_tid * 4u + 2u; s_above = hi_above + h0.w; s_eq_cnt = h0.z;
+        } else if (hi_above + h0.w + h0.z + h0.y >= 512u) {
+            s_digit = r_tid * 4u + 1u; s_above = hi_above + h0.w + h0.z; s_eq_cnt = h0.y;
+        } else {
+            s_digit = r_tid * 4u + 0u; s_above = hi_above + h0.w + h0.z + h0.y; s_eq_cnt = h0.x;
+        }
+    }
+    barrier();
+    out_bin   = s_digit;
+    out_above = s_above;
+    out_cnt   = s_eq_cnt;
 }
 
 void norm_and_rope_128(uint64_t src_addr, uint64_t norm_addr, uint64_t dst_addr, uint pos_r, bool apply_rope, uint tid, uint lane, uint sg_id) {
@@ -276,9 +455,8 @@ void main() {
             }
         }
     } else if (pc.mode == 2u) {
-        // Dispatch(n_q, 1, 1): 4-pass radix top-512 block selection, sorted ascending
-        // Low-barrier path: vec4 score loads + single barrier-free atomic collect + LDS bitonic sort
-        // (falls back to exact ascending-b tie scan only if ties at threshold exceed eq_budget).
+        // Dispatch(n_q, 1, 1): 1-WG 4-pass radix top-512 block selection (short context & batched prefill),
+        // upgraded with parallel Wave32 256-bin suffix scan and 5-barrier Wave32 register-shuffle bitonic sort.
         uint qi = gl_WorkGroupID.x;
         if (qi >= pc.n_tok) return;
         uint pos_q = pc.pos + qi;
@@ -293,7 +471,6 @@ void main() {
         uint prefix = 0u;
         uint above = 0u;
 
-        // Initialize histogram once before pass 0; cleared right after reading inside tid==0? No, parallel clear is 0 extra barriers before pass.
         for (int shift = 24; shift >= 0; shift -= 8) {
             s_hist[tid] = 0u;
             s_hist[tid + 128u] = 0u;
@@ -302,16 +479,19 @@ void main() {
             uint hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
             uint pfx_m = prefix & hi_mask;
             uint ushift = uint(shift);
-            for (uint v = tid; v < n_vec4; v += 128u) {
-                vec4 sv = sc4.v[v];
-                uint k0 = order_key(sv.x);
-                uint k1 = order_key(sv.y);
-                uint k2 = order_key(sv.z);
-                uint k3 = order_key(sv.w);
-                if ((k0 & hi_mask) == pfx_m) atomicAdd(s_hist[(k0 >> ushift) & 255u], 1u);
-                if ((k1 & hi_mask) == pfx_m) atomicAdd(s_hist[(k1 >> ushift) & 255u], 1u);
-                if ((k2 & hi_mask) == pfx_m) atomicAdd(s_hist[(k2 >> ushift) & 255u], 1u);
-                if ((k3 & hi_mask) == pfx_m) atomicAdd(s_hist[(k3 >> ushift) & 255u], 1u);
+            for (uint v_base = 0u; v_base < n_vec4; v_base += 128u) {
+                uint v = v_base + tid;
+                if (v < n_vec4) {
+                    vec4 sv = sc4.v[v];
+                    uint k0 = order_key(sv.x);
+                    uint k1 = order_key(sv.y);
+                    uint k2 = order_key(sv.z);
+                    uint k3 = order_key(sv.w);
+                    if ((k0 & hi_mask) == pfx_m) atomicAdd(s_hist[(k0 >> ushift) & 255u], 1u);
+                    if ((k1 & hi_mask) == pfx_m) atomicAdd(s_hist[(k1 >> ushift) & 255u], 1u);
+                    if ((k2 & hi_mask) == pfx_m) atomicAdd(s_hist[(k2 >> ushift) & 255u], 1u);
+                    if ((k3 & hi_mask) == pfx_m) atomicAdd(s_hist[(k3 >> ushift) & 255u], 1u);
+                }
             }
             uint tail_b = (n_vec4 << 2u) + tid;
             if (tail_b < n_bid) {
@@ -320,22 +500,32 @@ void main() {
             }
             barrier();
 
-            if (tid == 0u) {
-                uint cum = above;
-                uint d = 255u;
-                while (true) {
-                    uint h = s_hist[d];
-                    if (cum + h >= 512u) break;
-                    cum += h;
-                    if (d == 0u) break;
-                    --d;
+            // Parallel 256-bin suffix scan (2 bins per thread in descending order)
+            uint d_hi = 255u - tid * 2u;
+            uint d_lo = d_hi - 1u;
+            uint h_hi = s_hist[d_hi];
+            uint h_lo = s_hist[d_lo];
+            uint tsum = h_hi + h_lo;
+            uint in_sg = subgroupExclusiveAdd(tsum);
+            uint sg_tot = subgroupAdd(tsum);
+            if (lane == 0u) s_eq_sg[sg_id] = sg_tot;
+            barrier();
+
+            uint sg_pfx = 0u;
+            for (uint s = 0u; s < sg_id; ++s) sg_pfx += s_eq_sg[s];
+            uint cum = above + sg_pfx + in_sg;
+            if (cum < 512u && cum + tsum >= 512u) {
+                if (cum + h_hi >= 512u) {
+                    s_digit = d_hi;
+                    s_above = cum;
+                } else {
+                    s_digit = d_lo;
+                    s_above = cum + h_hi;
                 }
-                s_digit = d;
-                s_above = cum;
-                if (shift == 0) {
-                    s_gt_cnt = 0u;
-                    s_eq_cnt = 0u;
-                }
+            }
+            if (tid == 0u && shift == 0) {
+                s_gt_cnt = 0u;
+                s_eq_cnt = 0u;
             }
             barrier();
 
@@ -376,28 +566,7 @@ void main() {
         barrier();
 
         if (s_eq_cnt <= eq_budget && s_gt_cnt == above) {
-            // Exact fast path: sort 512 selected block IDs ascending in LDS (bitonic sort).
-            // All threads already hold 4 elements per thread? Simple 4-elem-per-thread LDS bitonic sort.
-            for (uint size = 2u; size <= 512u; size <<= 1u) {
-                for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
-                    for (uint i = tid; i < 256u; i += 128u) {
-                        uint pos = ((i / stride) * stride * 2u) + (i % stride);
-                        uint ixj = pos + stride;
-                        uint va = s_sel[pos];
-                        uint vb = s_sel[ixj];
-                        bool asc = ((pos & size) == 0u);
-                        if ((va > vb) == asc) {
-                            s_sel[pos] = vb;
-                            s_sel[ixj] = va;
-                        }
-                    }
-                    barrier();
-                }
-            }
-            sel_out.v[tid]        = s_sel[tid];
-            sel_out.v[tid + 128u] = s_sel[tid + 128u];
-            sel_out.v[tid + 256u] = s_sel[tid + 256u];
-            sel_out.v[tid + 384u] = s_sel[tid + 384u];
+            sort_512_sel_and_store(tid, lane, sg_id, sel_out);
         } else {
             // Tie-overflow fallback (e.g., all identical scores): exact ascending-b selection
             uint eq_taken = 0u;
@@ -504,5 +673,409 @@ void main() {
         tail_rw.v[tid] = t0;
         tail_rw.v[128u + tid] = t1;
         tail_rw.v[256u + tid] = t2;
+    } else if (pc.mode == 5u) {
+        // Stage 2a — Dispatch(G, 1, 1): multi-WG 512-bin fine monotonic histogram (2 KiB LDS, 4 ops/thread).
+        uint n_bid = min((pc.pos + 1u) >> 2u, pc.max_blocks);
+        if (n_bid <= 512u) return;
+
+        s_hist[tid]        = 0u;
+        s_hist[tid + 128u] = 0u;
+        s_hist[tid + 256u] = 0u;
+        s_hist[tid + 384u] = 0u;
+        barrier();
+
+        uint n_vec4 = n_bid >> 2u;
+        uint wg = gl_WorkGroupID.x;
+        uint G  = gl_NumWorkGroups.x;
+        F32Vec4Ref sc4 = F32Vec4Ref(pc.scores_ptr);
+
+        uint b0_local = 0u;
+        for (uint v_base = wg * 128u; v_base < n_vec4; v_base += G * 128u) {
+            uint v = v_base + tid;
+            if (v < n_vec4) {
+                vec4 sv = sc4.v[v];
+                uint c0 = score_bin_512(order_key(sv.x)); if (c0 == 0u) ++b0_local; else atomicAdd(s_hist[c0], 1u);
+                uint c1 = score_bin_512(order_key(sv.y)); if (c1 == 0u) ++b0_local; else atomicAdd(s_hist[c1], 1u);
+                uint c2 = score_bin_512(order_key(sv.z)); if (c2 == 0u) ++b0_local; else atomicAdd(s_hist[c2], 1u);
+                uint c3 = score_bin_512(order_key(sv.w)); if (c3 == 0u) ++b0_local; else atomicAdd(s_hist[c3], 1u);
+            }
+        }
+        if (wg == 0u) {
+            uint tail_b = (n_vec4 << 2u) + tid;
+            if (tail_b < n_bid) {
+                uint c = score_bin_512(order_key(F32Ref(pc.scores_ptr).v[tail_b]));
+                if (c == 0u) ++b0_local; else atomicAdd(s_hist[c], 1u);
+            }
+        }
+        uint b0_sg = subgroupAdd(b0_local);
+        if (lane == 0u && b0_sg != 0u) {
+            atomicAdd(s_hist[0u], b0_sg);
+        }
+        barrier();
+
+        U32RWRef g_hist = U32RWRef(pc.tail_snap_ptr);
+        uint h0 = s_hist[tid];        if (h0 != 0u) atomicAdd(g_hist.v[tid],        h0);
+        uint h1 = s_hist[tid + 128u]; if (h1 != 0u) atomicAdd(g_hist.v[tid + 128u], h1);
+        uint h2 = s_hist[tid + 256u]; if (h2 != 0u) atomicAdd(g_hist.v[tid + 256u], h2);
+        uint h3 = s_hist[tid + 384u]; if (h3 != 0u) atomicAdd(g_hist.v[tid + 384u], h3);
+    } else if (pc.mode == 6u) {
+        // Stage 2b — Dispatch(G, 1, 1): multi-WG parallel threshold lookup (1 uvec4/thread) + coalesced emit.
+        uint n_bid = min((pc.pos + 1u) >> 2u, pc.max_blocks);
+        if (n_bid <= 512u) return;
+
+        uint64_t sb = pc.tail_snap_ptr;
+        Uvec4RWRef g_hist4 = Uvec4RWRef(sb);
+        U32RWRef   g_meta  = U32RWRef(sb + 8192ul);
+        U32RWRef   g_gt    = U32RWRef(sb + 8208ul);
+        U32RWRef   g_eq_k  = U32RWRef(sb + 10256ul);
+        U32RWRef   g_eq_b  = U32RWRef(sb + 10256ul + uint64_t(pc.max_blocks) * 4ul);
+
+        uint b_thr, above_bins, bin_cnt;
+        find_bin_512(g_hist4, tid, lane, sg_id, b_thr, above_bins, bin_cnt);
+
+        uint wg = gl_WorkGroupID.x;
+        uint G  = gl_NumWorkGroups.x;
+        if (wg == 0u && tid == 0u) {
+            g_meta.v[2] = b_thr;
+            g_meta.v[3] = above_bins;
+        }
+
+        uint n_vec4 = n_bid >> 2u;
+        F32Vec4Ref sc4 = F32Vec4Ref(pc.scores_ptr);
+
+        for (uint v_base = wg * 128u; v_base < n_vec4; v_base += G * 128u) {
+            uint v = v_base + tid;
+            bool in_v = (v < n_vec4);
+            vec4 sv = in_v ? sc4.v[v] : vec4(0.0);
+            uint b0 = v << 2u;
+            uint k0 = in_v ? order_key(sv.x) : 0u;
+            uint k1 = in_v ? order_key(sv.y) : 0u;
+            uint k2 = in_v ? order_key(sv.z) : 0u;
+            uint k3 = in_v ? order_key(sv.w) : 0u;
+            uint c0 = in_v ? score_bin_512(k0) : 0u;
+            uint c1 = in_v ? score_bin_512(k1) : 0u;
+            uint c2 = in_v ? score_bin_512(k2) : 0u;
+            uint c3 = in_v ? score_bin_512(k3) : 0u;
+
+            bool g0 = in_v && (c0 > b_thr);
+            bool g1 = in_v && (c1 > b_thr);
+            bool g2 = in_v && (c2 > b_thr);
+            bool g3 = in_v && (c3 > b_thr);
+            uint l_gt = uint(g0) + uint(g1) + uint(g2) + uint(g3);
+            uint gt_sg_tot = subgroupAdd(l_gt);
+            if (gt_sg_tot != 0u) {
+                uint gt_in_sg = subgroupExclusiveAdd(l_gt);
+                uint gt_base = (lane == 0u) ? atomicAdd(g_meta.v[0], gt_sg_tot) : 0u;
+                gt_base = subgroupBroadcastFirst(gt_base) + gt_in_sg;
+                if (g0 && gt_base < 512u) g_gt.v[gt_base++] = b0 + 0u;
+                if (g1 && gt_base < 512u) g_gt.v[gt_base++] = b0 + 1u;
+                if (g2 && gt_base < 512u) g_gt.v[gt_base++] = b0 + 2u;
+                if (g3 && gt_base < 512u) g_gt.v[gt_base++] = b0 + 3u;
+            }
+
+            bool e0 = in_v && (c0 == b_thr);
+            bool e1 = in_v && (c1 == b_thr);
+            bool e2 = in_v && (c2 == b_thr);
+            bool e3 = in_v && (c3 == b_thr);
+            uint l_eq = uint(e0) + uint(e1) + uint(e2) + uint(e3);
+            uint eq_sg_tot = subgroupAdd(l_eq);
+            if (eq_sg_tot != 0u) {
+                uint eq_in_sg = subgroupExclusiveAdd(l_eq);
+                uint eq_base = (lane == 0u) ? atomicAdd(g_meta.v[1], eq_sg_tot) : 0u;
+                eq_base = subgroupBroadcastFirst(eq_base) + eq_in_sg;
+                if (e0 && eq_base < pc.max_blocks) { g_eq_k.v[eq_base] = k0; g_eq_b.v[eq_base] = b0 + 0u; ++eq_base; }
+                if (e1 && eq_base < pc.max_blocks) { g_eq_k.v[eq_base] = k1; g_eq_b.v[eq_base] = b0 + 1u; ++eq_base; }
+                if (e2 && eq_base < pc.max_blocks) { g_eq_k.v[eq_base] = k2; g_eq_b.v[eq_base] = b0 + 2u; ++eq_base; }
+                if (e3 && eq_base < pc.max_blocks) { g_eq_k.v[eq_base] = k3; g_eq_b.v[eq_base] = b0 + 3u; ++eq_base; }
+            }
+        }
+        if (wg == 0u) {
+            uint tail_b = (n_vec4 << 2u) + tid;
+            if (tail_b < n_bid) {
+                uint k = order_key(F32Ref(pc.scores_ptr).v[tail_b]);
+                uint c = score_bin_512(k);
+                if (c > b_thr) {
+                    uint gi = atomicAdd(g_meta.v[0], 1u);
+                    if (gi < 512u) g_gt.v[gi] = tail_b;
+                } else if (c == b_thr) {
+                    uint ei = atomicAdd(g_meta.v[1], 1u);
+                    if (ei < pc.max_blocks) { g_eq_k.v[ei] = k; g_eq_b.v[ei] = tail_b; }
+                }
+            }
+        }
+    } else if (pc.mode == 7u) {
+        // Stage 2c — Dispatch(1, 1, 1): self-clear g_hist[512]+g_meta (1 uvec4/thread!),
+        // refine compact B_thr, exact tie-break, 5-barrier Wave32 sort, emit sel_blocks[0..511].
+        uint n_bid = min((pc.pos + 1u) >> 2u, pc.max_blocks);
+        if (n_bid <= 512u) return;
+
+        uint64_t sb = pc.tail_snap_ptr;
+        Uvec4RWRef g_hist4 = Uvec4RWRef(sb);
+        U32RWRef   g_meta  = U32RWRef(sb + 8192ul);
+        U32RWRef   g_gt    = U32RWRef(sb + 8208ul);
+        U32RWRef   g_eq_k  = U32RWRef(sb + 10256ul);
+        U32RWRef   g_eq_b  = U32RWRef(sb + 10256ul + uint64_t(pc.max_blocks) * 4ul);
+        U32OutRef  sel_out = U32OutRef(pc.sel_blocks_ptr);
+
+        uint bin_cnt    = g_meta.v[1];
+        uint b_thr      = g_meta.v[2];
+        uint above_bins = g_meta.v[3];
+
+        // Self-clear g_hist[512] in ONE single uvec4 store per thread!
+        g_hist4.v[tid] = uvec4(0u);
+
+        for (uint i = tid; i < above_bins; i += 128u) {
+            s_sel[i] = g_gt.v[i];
+        }
+        barrier();
+
+        if (tid == 0u) {
+            g_meta.v[0] = 0u;
+            g_meta.v[1] = 0u;
+            g_meta.v[2] = 0u;
+            g_meta.v[3] = 0u;
+        }
+
+        uint need = 512u - above_bins;
+        if (bin_cnt <= need) {
+            for (uint i = tid; i < bin_cnt; i += 128u) {
+                if (above_bins + i < 512u) s_sel[above_bins + i] = g_eq_b.v[i];
+            }
+            barrier();
+            sort_512_sel_and_store(tid, lane, sg_id, sel_out);
+            return;
+        }
+
+        // Fast zero-atomic Wave32 bitonic select for bin_cnt <= 128 (4 barriers total!)
+        if (bin_cnt <= 128u) {
+            uint k = (tid < bin_cnt) ? g_eq_k.v[tid] : 0u;
+            uint b = (tid < bin_cnt) ? g_eq_b.v[tid] : 0xFFFFFFFFu;
+            kb_in_wave_1(k, b, tid, lane, 1u,  2u);
+            kb_in_wave_1(k, b, tid, lane, 2u,  4u);
+            kb_in_wave_1(k, b, tid, lane, 4u,  8u);
+            kb_in_wave_1(k, b, tid, lane, 8u,  16u);
+            kb_in_wave_1(k, b, tid, lane, 16u, 32u);
+            // Reuse s_hist[0..127] for k, s_hist[128..255] for b!
+            s_hist[tid]        = k;
+            s_hist[128u + tid] = b;
+            barrier();
+            // Size 64, stride 32 (64 disjoint pairs: 0..31 <-> 32..63 desc, 64..95 <-> 96..127 asc)
+            if (tid < 64u) {
+                uint p = (tid < 32u) ? tid : (tid + 32u);
+                uint q = p + 32u;
+                bool wf = (tid < 32u);
+                uint kp = s_hist[p], bp = s_hist[128u + p];
+                uint kq = s_hist[q], bq = s_hist[128u + q];
+                if (wf != kb_before(kp, bp, kq, bq)) {
+                    s_hist[p] = kq; s_hist[128u + p] = bq;
+                    s_hist[q] = kp; s_hist[128u + q] = bp;
+                }
+            }
+            barrier();
+            k = s_hist[tid]; b = s_hist[128u + tid];
+            kb_in_wave_1(k, b, tid, lane, 16u, 64u);
+            s_hist[tid] = k; s_hist[128u + tid] = b;
+            barrier();
+            // Size 128, stride 64 (all descending: better first)
+            if (tid < 64u) {
+                uint p = tid, q = tid + 64u;
+                uint kp = s_hist[p], bp = s_hist[128u + p];
+                uint kq = s_hist[q], bq = s_hist[128u + q];
+                if (!kb_before(kp, bp, kq, bq)) {
+                    s_hist[p] = kq; s_hist[128u + p] = bq;
+                    s_hist[q] = kp; s_hist[128u + q] = bp;
+                }
+            }
+            barrier();
+            // Size 128, stride 32 (all descending)
+            if (tid < 64u) {
+                uint p = (tid < 32u) ? tid : (tid + 32u);
+                uint q = p + 32u;
+                uint kp = s_hist[p], bp = s_hist[128u + p];
+                uint kq = s_hist[q], bq = s_hist[128u + q];
+                if (!kb_before(kp, bp, kq, bq)) {
+                    s_hist[p] = kq; s_hist[128u + p] = bq;
+                    s_hist[q] = kp; s_hist[128u + q] = bp;
+                }
+            }
+            barrier();
+            k = s_hist[tid]; b = s_hist[128u + tid];
+            kb_in_wave_1(k, b, tid, lane, 16u, 128u);
+            if (tid < need && above_bins + tid < 512u) {
+                s_sel[above_bins + tid] = b;
+            }
+            barrier();
+            sort_512_sel_and_store(tid, lane, sg_id, sel_out);
+            return;
+        }
+
+        uint thr = 0u;
+        uint above = above_bins;
+        bool reg_cached = (bin_cnt <= 512u);
+        uint rk0 = (reg_cached && tid        < bin_cnt) ? g_eq_k.v[tid]        : 0u;
+        uint rk1 = (reg_cached && tid + 128u < bin_cnt) ? g_eq_k.v[tid + 128u] : 0u;
+        uint rk2 = (reg_cached && tid + 256u < bin_cnt) ? g_eq_k.v[tid + 256u] : 0u;
+        uint rk3 = (reg_cached && tid + 384u < bin_cnt) ? g_eq_k.v[tid + 384u] : 0u;
+
+        if (b_thr >= 1u && b_thr <= 510u) {
+            // Exact 18-bit range: 2x 9-bit (512-bin) passes (4 bins/thread, VGPR-cached for <=512 items!)
+            uint base_key = 0xBB800000u + ((b_thr - 1u) << 18u);
+            uint prefix = base_key;
+            uint r_tid = 127u - tid;
+            for (int shift = 9; shift >= 0; shift -= 9) {
+                s_hist[tid]        = 0u;
+                s_hist[tid + 128u] = 0u;
+                s_hist[tid + 256u] = 0u;
+                s_hist[tid + 384u] = 0u;
+                barrier();
+
+                uint ushift  = uint(shift);
+                uint hi_mask = 0xFFFFFE00u;
+                uint pfx_m   = prefix & hi_mask;
+                if (reg_cached) {
+                    if (tid        < bin_cnt && (shift == 9 || (rk0 & hi_mask) == pfx_m)) atomicAdd(s_hist[(rk0 >> ushift) & 511u], 1u);
+                    if (tid + 128u < bin_cnt && (shift == 9 || (rk1 & hi_mask) == pfx_m)) atomicAdd(s_hist[(rk1 >> ushift) & 511u], 1u);
+                    if (tid + 256u < bin_cnt && (shift == 9 || (rk2 & hi_mask) == pfx_m)) atomicAdd(s_hist[(rk2 >> ushift) & 511u], 1u);
+                    if (tid + 384u < bin_cnt && (shift == 9 || (rk3 & hi_mask) == pfx_m)) atomicAdd(s_hist[(rk3 >> ushift) & 511u], 1u);
+                } else {
+                    for (uint i = tid; i < bin_cnt; i += 128u) {
+                        uint k = g_eq_k.v[i];
+                        if (shift == 9 || (k & hi_mask) == pfx_m) {
+                            atomicAdd(s_hist[(k >> ushift) & 511u], 1u);
+                        }
+                    }
+                }
+                barrier();
+
+                uint h0 = s_hist[r_tid * 4u + 0u];
+                uint h1 = s_hist[r_tid * 4u + 1u];
+                uint h2 = s_hist[r_tid * 4u + 2u];
+                uint h3 = s_hist[r_tid * 4u + 3u];
+                uint tsum = (h0 + h1) + (h2 + h3);
+                uint in_sg = subgroupExclusiveAdd(tsum);
+                uint sg_tot = subgroupAdd(tsum);
+                if (lane == 0u) s_eq_sg[sg_id] = sg_tot;
+                barrier();
+
+                uint sg_pfx = 0u;
+                for (uint s = 0u; s < sg_id; ++s) sg_pfx += s_eq_sg[s];
+                uint cum = above + sg_pfx + in_sg;
+                if (cum < 512u && cum + tsum >= 512u) {
+                    if (cum + h3 >= 512u) {
+                        s_digit = r_tid * 4u + 3u; s_above = cum;
+                    } else if (cum + h3 + h2 >= 512u) {
+                        s_digit = r_tid * 4u + 2u; s_above = cum + h3;
+                    } else if (cum + h3 + h2 + h1 >= 512u) {
+                        s_digit = r_tid * 4u + 1u; s_above = cum + h3 + h2;
+                    } else {
+                        s_digit = r_tid * 4u + 0u; s_above = cum + h3 + h2 + h1;
+                    }
+                }
+                if (tid == 0u && shift == 0) {
+                    s_gt_cnt = above_bins;
+                    s_eq_cnt = 0u;
+                }
+                barrier();
+
+                prefix |= (s_digit << ushift);
+                above = s_above;
+            }
+            thr = prefix;
+        } else {
+            // Extreme bucket (bin 0 or bin 1023): exact 4x 8-bit radix on g_eq[0..bin_cnt-1]
+            uint prefix = 0u;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                s_hist[tid] = 0u;
+                s_hist[tid + 128u] = 0u;
+                barrier();
+
+                uint ushift = uint(shift);
+                uint hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
+                uint pfx_m = prefix & hi_mask;
+                for (uint i = tid; i < bin_cnt; i += 128u) {
+                    uint k = g_eq_k.v[i];
+                    if ((k & hi_mask) == pfx_m) {
+                        atomicAdd(s_hist[(k >> ushift) & 255u], 1u);
+                    }
+                }
+                barrier();
+
+                uint d_hi = 255u - tid * 2u;
+                uint d_lo = d_hi - 1u;
+                uint h_hi = s_hist[d_hi];
+                uint h_lo = s_hist[d_lo];
+                uint tsum = h_hi + h_lo;
+                uint in_sg = subgroupExclusiveAdd(tsum);
+                uint sg_tot = subgroupAdd(tsum);
+                if (lane == 0u) s_eq_sg[sg_id] = sg_tot;
+                barrier();
+
+                uint sg_pfx = 0u;
+                for (uint s = 0u; s < sg_id; ++s) sg_pfx += s_eq_sg[s];
+                uint cum = above + sg_pfx + in_sg;
+                if (cum < 512u && cum + tsum >= 512u) {
+                    if (cum + h_hi >= 512u) {
+                        s_digit = d_hi;
+                        s_above = cum;
+                    } else {
+                        s_digit = d_lo;
+                        s_above = cum + h_hi;
+                    }
+                }
+                if (tid == 0u && shift == 0) {
+                    s_gt_cnt = above_bins;
+                    s_eq_cnt = 0u;
+                }
+                barrier();
+
+                prefix |= (s_digit << ushift);
+                above = s_above;
+            }
+            thr = prefix;
+        }
+
+        uint eq_budget = 512u - above;
+        if (reg_cached) {
+            if (tid        < bin_cnt) { if (rk0 > thr) { uint idx = atomicAdd(s_gt_cnt, 1u); if (idx < 512u) s_sel[idx] = g_eq_b.v[tid];        } else if (rk0 == thr) { uint eidx = atomicAdd(s_eq_cnt, 1u); if (eidx < eq_budget && above + eidx < 512u) s_sel[above + eidx] = g_eq_b.v[tid];        } }
+            if (tid + 128u < bin_cnt) { if (rk1 > thr) { uint idx = atomicAdd(s_gt_cnt, 1u); if (idx < 512u) s_sel[idx] = g_eq_b.v[tid + 128u]; } else if (rk1 == thr) { uint eidx = atomicAdd(s_eq_cnt, 1u); if (eidx < eq_budget && above + eidx < 512u) s_sel[above + eidx] = g_eq_b.v[tid + 128u]; } }
+            if (tid + 256u < bin_cnt) { if (rk2 > thr) { uint idx = atomicAdd(s_gt_cnt, 1u); if (idx < 512u) s_sel[idx] = g_eq_b.v[tid + 256u]; } else if (rk2 == thr) { uint eidx = atomicAdd(s_eq_cnt, 1u); if (eidx < eq_budget && above + eidx < 512u) s_sel[above + eidx] = g_eq_b.v[tid + 256u]; } }
+            if (tid + 384u < bin_cnt) { if (rk3 > thr) { uint idx = atomicAdd(s_gt_cnt, 1u); if (idx < 512u) s_sel[idx] = g_eq_b.v[tid + 384u]; } else if (rk3 == thr) { uint eidx = atomicAdd(s_eq_cnt, 1u); if (eidx < eq_budget && above + eidx < 512u) s_sel[above + eidx] = g_eq_b.v[tid + 384u]; } }
+        } else {
+            for (uint i = tid; i < bin_cnt; i += 128u) {
+                uint k = g_eq_k.v[i];
+                if (k > thr) {
+                    uint idx = atomicAdd(s_gt_cnt, 1u);
+                    if (idx < 512u) s_sel[idx] = g_eq_b.v[i];
+                } else if (k == thr) {
+                    uint eidx = atomicAdd(s_eq_cnt, 1u);
+                    if (eidx < eq_budget && above + eidx < 512u) s_sel[above + eidx] = g_eq_b.v[i];
+                }
+            }
+        }
+        barrier();
+
+        if (s_eq_cnt > eq_budget) {
+            F32Ref sc = F32Ref(pc.scores_ptr);
+            uint eq_taken = 0u;
+            for (uint base = 0u; base < n_bid && eq_taken < eq_budget; base += 128u) {
+                uint b = base + tid;
+                bool is_eq = (b < n_bid) && (order_key(sc.v[b]) == thr);
+                uint eq_in_sg = subgroupExclusiveAdd(is_eq ? 1u : 0u);
+                uint eq_sg_tot = subgroupAdd(is_eq ? 1u : 0u);
+                if (lane == 0u) s_eq_sg[sg_id] = eq_sg_tot;
+                barrier();
+
+                uint eq_prefix_sg = 0u;
+                for (uint s = 0u; s < sg_id; ++s) eq_prefix_sg += s_eq_sg[s];
+                uint eq_rank = eq_taken + eq_prefix_sg + eq_in_sg;
+                if (is_eq && eq_rank < eq_budget && above + eq_rank < 512u) {
+                    s_sel[above + eq_rank] = b;
+                }
+                eq_taken += (s_eq_sg[0] + s_eq_sg[1]) + (s_eq_sg[2] + s_eq_sg[3]);
+                barrier();
+            }
+        }
+
+        sort_512_sel_and_store(tid, lane, sg_id, sel_out);
     }
 }

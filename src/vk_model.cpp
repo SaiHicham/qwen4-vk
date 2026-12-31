@@ -254,9 +254,11 @@ struct SoftmaxTopK8PC {
     uint32_t hidden_n = 0;
     uint32_t flags = 0;
     uint32_t slot_base_idx = 0;
-    uint32_t _pad0 = 0;
+    uint32_t gate_stride_u32 = 0;
+    uint32_t up_stride_u32 = 0;
+    uint32_t _pad1 = 0;
 };
-static_assert(sizeof(SoftmaxTopK8PC) == 104);
+static_assert(sizeof(SoftmaxTopK8PC) == 112);
 
 struct GdnStepPC {
     uint64_t qkv_z_ptr = 0;
@@ -768,6 +770,7 @@ struct VkQwen4Model::CmdState {
     VkCommandBuffer cmd_a = VK_NULL_HANDLE;
     VkCommandBuffer cmd_b = VK_NULL_HANDLE;
     TimestampQueryPool tpool;
+    GpuTensor d_idx_topk_scratch; // <= 0.26 MiB @ 128K, reused across all 10 QSA layers
 };
 
 enum class DenseProfKind : uint8_t {
@@ -975,7 +978,7 @@ VkQwen4Model::VkQwen4Model(
           const char* s = std::getenv("QWEN4_KV_HOT_BLOCKS");
           if (s == nullptr || s[0] == '\0') return kKvHotBlocks;
           const long v = std::strtol(s, nullptr, 10);
-          if (v >= 2048 && v <= 8192 && (v & (v - 1)) == 0) return static_cast<uint32_t>(v);
+          if (v >= 2048 && v <= 4096 && (v & (v - 1)) == 0) return static_cast<uint32_t>(v);
           return kKvHotBlocks;
       }()),
       kv_promote_wgs_([]() -> uint32_t {
@@ -993,6 +996,10 @@ VkQwen4Model::VkQwen4Model(
           return 16u;
       }()),
       enable_mtp_(enable_mtp) {
+    static_assert(kKvHotBlocks <= 4096u && kKvHotChunks <= 2048u,
+                  "kv_promote_int4_c64 LDS pin bitmaps support at most 4096 block slots and 2048 chunk slots");
+    if (kv_hot_blocks_ > 4096u) kv_hot_blocks_ = 4096u;
+    if (kv_hot_chunks_ > 2048u) kv_hot_chunks_ = 2048u;
     try {
         VkAllocatorConfig acfg;
         acfg.device_slab_bytes = 256ull * 1024ull * 1024ull;
@@ -1525,6 +1532,11 @@ VkQwen4Model::VkQwen4Model(
         d_idx_q_cur_      = alloc_f32_dev(static_cast<uint64_t>(cfg_.idx_n_head) * cfg_.idx_dim);
         d_idx_scores_     = alloc_f32_dev(div_ceil(max_seq_len_, cfg_.idx_block));
         d_idx_sel_blocks_ = alloc_->alloc(MemoryPoolKind::DeviceLocal, kMaxSparseBlocks * sizeof(uint32_t), GgmlType::I32);
+        const uint64_t idx_max_blocks_alloc = d_idx_scores_.bytes / sizeof(float);
+        GpuTensor idx_topk_scratch = alloc_->alloc(
+            MemoryPoolKind::DeviceLocal,
+            10256ull + idx_max_blocks_alloc * 2ull * sizeof(uint32_t),
+            GgmlType::I32);
 
         // Allocate Page 0 (4,096 tokens) of paged int8 QSA KV + pooled indexer keys upfront (< 140 MiB total state)
         ensure_kv_capacity(std::min(max_seq_len_, kKvPageTokens));
@@ -1714,7 +1726,8 @@ VkQwen4Model::VkQwen4Model(
         cmd_state_.reset(new CmdState{
             ctx_->allocate_cmd_buffer(),
             ctx_->allocate_cmd_buffer(),
-            ctx_->create_timestamp_pool(2048)
+            ctx_->create_timestamp_pool(2048),
+            idx_topk_scratch
         });
         reset_state();
     } catch (...) {
@@ -2524,6 +2537,11 @@ void VkQwen4Model::reset_state() {
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkBeginCommandBuffer(cmd, &cbbi), "vkBeginCommandBuffer(reset_state)");
 
+    if (cmd_state_->d_idx_topk_scratch.buffer != VK_NULL_HANDLE) {
+        vkCmdFillBuffer(cmd, cmd_state_->d_idx_topk_scratch.buffer,
+                        cmd_state_->d_idx_topk_scratch.buffer_offset,
+                        cmd_state_->d_idx_topk_scratch.bytes, 0u);
+    }
     for (const auto& st : states_) {
         if (st.gdn_S.buffer != VK_NULL_HANDLE) {
             vkCmdFillBuffer(cmd, st.gdn_S.buffer, st.gdn_S.buffer_offset, st.gdn_S.bytes, 0);
@@ -2697,9 +2715,28 @@ void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& l
             ctx_->cmd_barrier_compute_to_compute(cmd);
 
             const uint32_t pq_i2 = active_prof_ ? active_prof_->mark(cmd) : 0u;
-            ip.mode = 2u;
-            vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
-            vkCmdDispatch(cmd, 1, 1, 1);
+            if (n_bid <= 2048u || cmd_state_->d_idx_topk_scratch.addr == 0ull) {
+                ip.mode = 2u;
+                vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                vkCmdDispatch(cmd, 1, 1, 1);
+            } else {
+                const uint32_t wg_g = std::min<uint32_t>(64u, div_ceil(n_bid, 256u));
+                ip.tail_snap_ptr = cmd_state_->d_idx_topk_scratch.addr;
+                ip.mode = 5u;
+                vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                vkCmdDispatch(cmd, wg_g, 1, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                ip.mode = 6u;
+                vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                vkCmdDispatch(cmd, wg_g, 1, 1);
+                ctx_->cmd_barrier_compute_to_compute(cmd);
+
+                ip.mode = 7u;
+                vkCmdPushConstants(cmd, pipes_.qsa_index.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+                vkCmdDispatch(cmd, 1, 1, 1);
+                ip.tail_snap_ptr = 0ull;
+            }
             if (active_prof_) active_prof_->add(pq_i2, active_prof_->mark(cmd), DenseProfKind::QSA_Idx2);
             ctx_->cmd_barrier_compute_to_compute(cmd);
 
@@ -3228,8 +3265,11 @@ void VkQwen4Model::forward_token(
                 stpc.n_expert       = cfg_.n_expert;
                 stpc.k_used         = cfg_.n_expert_used;
                 stpc.hidden_n       = N;
-                stpc.flags          = 4u;
-                stpc.slot_base_idx  = expert_cache_->layer_slot_base(l);
+                const LayerCacheMeta lmeta = expert_cache_->layer_meta(l);
+                stpc.flags           = 4u;
+                stpc.slot_base_idx   = expert_cache_->layer_slot_base(l);
+                stpc.gate_stride_u32 = static_cast<uint32_t>(lmeta.gate_stride);
+                stpc.up_stride_u32   = static_cast<uint32_t>(lmeta.up_stride);
 
                 record_layer_trunk(l, stpc, l > 0u);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
@@ -3291,8 +3331,11 @@ void VkQwen4Model::forward_token(
                 stpc.n_expert       = cfg_.n_expert;
                 stpc.k_used         = cfg_.n_expert_used;
                 stpc.hidden_n       = N;
-                stpc.flags          = 4u;
-                stpc.slot_base_idx  = expert_cache_->layer_slot_base(l);
+                const LayerCacheMeta lmeta = expert_cache_->layer_meta(l);
+                stpc.flags           = 4u;
+                stpc.slot_base_idx   = expert_cache_->layer_slot_base(l);
+                stpc.gate_stride_u32 = static_cast<uint32_t>(lmeta.gate_stride);
+                stpc.up_stride_u32   = static_cast<uint32_t>(lmeta.up_stride);
 
                 record_layer_trunk(l, stpc, l > 0u);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
