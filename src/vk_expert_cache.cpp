@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -18,6 +19,15 @@ uint32_t env_u32_cache(const char* name, uint32_t default_val) {
     const char* s = std::getenv(name);
     if (!s || !*s) return default_val;
     return static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
+}
+
+float env_f32_cache(const char* name, float default_val) {
+    const char* s = std::getenv(name);
+    if (!s || !*s) return default_val;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || !std::isfinite(v)) return default_val;
+    return v;
 }
 
 uint64_t align_up_256(uint64_t v) {
@@ -100,6 +110,14 @@ VkExpertCache VkExpertCache::create(
 
     VkExpertCache cache;
     cache.ctx_ = &ctx;
+    cache.pf_decay_ = std::clamp(env_f32_cache("QWEN4_EC_PF_DECAY", 0.5f), 0.01f, 1.0f);
+    cache.init_scale_ = std::max(0.0f, env_f32_cache("QWEN4_EC_INIT_SCALE", 4.0f));
+    cache.dec_decay_ = std::clamp(env_f32_cache("QWEN4_EC_DEC_DECAY", 0.999f), 0.5f, 1.0f);
+    cache.min_hits_ = env_u32_cache("QWEN4_EC_MIN_HITS", 2u);
+    cache.guard_ratio_ = std::max(0.0f, env_f32_cache("QWEN4_EC_GUARD_RATIO", 1.0f));
+    cache.max_promos_step_ = env_u32_cache("QWEN4_EC_MAX_PROMOS_STEP", 12u);
+    cache.reset_seen_on_evict_ = (env_u32_cache("QWEN4_EC_RESET_SEEN_ON_EVICT", 1u) != 0u);
+    cache.norm_min_toks_ = env_u32_cache("QWEN4_EC_NORM_MIN_TOKS", 2048u);
 
     try {
         // Determine WDDM-safe VRAM headroom
@@ -434,7 +452,17 @@ VkExpertCache::VkExpertCache(VkExpertCache&& other) noexcept
       hits_(other.hits_),
       misses_(other.misses_),
       promotions_(other.promotions_),
-      evictions_(other.evictions_) {
+      evictions_(other.evictions_),
+      prefill_complete_calls_(other.prefill_complete_calls_),
+      prefill_normalize_calls_(other.prefill_normalize_calls_),
+      pf_decay_(other.pf_decay_),
+      init_scale_(other.init_scale_),
+      dec_decay_(other.dec_decay_),
+      min_hits_(other.min_hits_),
+      guard_ratio_(other.guard_ratio_),
+      max_promos_step_(other.max_promos_step_),
+      reset_seen_on_evict_(other.reset_seen_on_evict_),
+      norm_min_toks_(other.norm_min_toks_) {
     for (uint32_t r = 0; r < kRingSlots; ++r) {
         transfer_cmds_[r] = other.transfer_cmds_[r];
         ring_done_vals_[r] = other.ring_done_vals_[r];
@@ -532,6 +560,8 @@ void VkExpertCache::reset_stats() {
     misses_ = 0;
     promotions_ = 0;
     evictions_ = 0;
+    prefill_complete_calls_ = 0;
+    prefill_normalize_calls_ = 0;
 }
 
 void VkExpertCache::attach_gpu_map(int32_t* mapped_cache_map) {
@@ -631,8 +661,12 @@ void VkExpertCache::reset_cache() {
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& lp = layers_[l];
         std::fill(std::begin(lp.expert_to_slot), std::end(lp.expert_to_slot), -1);
-        std::fill(std::begin(lp.freq), std::end(lp.freq), 0u);
-        lp.access_counter = 0;
+        std::fill(std::begin(lp.score), std::end(lp.score), 0.0f);
+        std::fill(std::begin(lp.decode_seen), std::end(lp.decode_seen), static_cast<uint8_t>(0u));
+        lp.prefill_chunks = 0;
+        lp.prefill_tokens_since_decode = 0;
+        lp.decode_steps = 0;
+        lp.prefill_dirty = false;
         lp.slot_expert.assign(lp.slot_count, -1);
         lp.slot_last_tick.assign(lp.slot_count, 0ull);
         lp.slot_ready_val.assign(lp.slot_count, 0ull);
@@ -652,9 +686,19 @@ ExpertCacheStats VkExpertCache::stats() const {
     st.slots_per_layer = slots_per_layer_;
     st.total_slots = total_slots_;
     uint32_t occ = 0;
+    uint32_t nz_seen = 0;
+    float max_res_score = 0.0f;
+    bool any_dirty = false;
     for (const auto& lp : layers_) {
+        if (lp.prefill_dirty) any_dirty = true;
+        for (uint8_t ds : lp.decode_seen) {
+            if (ds != 0u) ++nz_seen;
+        }
         for (int32_t eid : lp.slot_expert) {
-            if (eid >= 0) ++occ;
+            if (eid >= 0) {
+                ++occ;
+                max_res_score = std::max(max_res_score, lp.score[static_cast<uint32_t>(eid)]);
+            }
         }
     }
     st.resident_slots = occ;
@@ -663,6 +707,11 @@ ExpertCacheStats VkExpertCache::stats() const {
     st.misses = misses_;
     st.promotions = promotions_;
     st.evictions = evictions_;
+    st.prefill_complete_calls = prefill_complete_calls_;
+    st.prefill_normalize_calls = prefill_normalize_calls_;
+    st.nonzero_decode_seen_total = nz_seen;
+    st.max_resident_score = max_res_score;
+    st.any_prefill_dirty = any_dirty;
     return st;
 }
 
@@ -672,25 +721,29 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
     const float top_weights[8],
     bool allow_promotions) {
     ExpertLookupPlan plan{};
+    publish_completed_transfers();
+    if (layers_[layer].prefill_dirty) {
+        on_prefill_complete();
+    }
     LayerPool& lp = layers_[layer];
 
-    static const uint32_t freq_cap = env_u32_cache("QWEN4_FREQ_CAP", 32u);
-    static const uint32_t freq_decay_mask = env_u32_cache("QWEN4_FREQ_DECAY_MASK", 63u);
-
-    ++global_tick_;
-    ++lp.access_counter;
-    if ((lp.access_counter & freq_decay_mask) == 0u) {
-        for (uint32_t& f : lp.freq) {
-            f >>= 1u;
-        }
+    if (layer == 0u || global_tick_ == 0ull) {
+        ++global_tick_;
+    }
+    ++lp.decode_steps;
+    for (float& sc : lp.score) {
+        sc *= dec_decay_;
     }
 
     bool pinned_slot[256] = {};
 
-    // First pass: update LFU frequency and classify hits vs misses, pinning all hit slots.
+    // First pass: update continuous decayed-LFU score and classify hits vs misses, pinning all hit slots.
     for (uint32_t k = 0; k < 8u; ++k) {
         const uint32_t eid = top_ids[k];
-        lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u, freq_cap);
+        lp.score[eid] += 1.0f;
+        if (lp.decode_seen[eid] < 255u) {
+            ++lp.decode_seen[eid];
+        }
         ++lookups_;
 
         const int32_t slot = (lp.slot_count > 0) ? lp.expert_to_slot[eid] : -1;
@@ -725,34 +778,35 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
         return plan;
     }
 
-    // Second pass: allocate free slots first; otherwise apply 2Q admission (freq >= 4) + LFU victim eviction.
+    // Second pass: allocate free slots first; otherwise apply min_hits admission + guarded decayed-LFU victim eviction.
     for (uint32_t m = 0; m < plan.miss_count; ++m) {
         const uint32_t eid = plan.misses[m].expert_id;
         int32_t chosen_slot = -1;
 
         for (uint32_t s = 0; s < lp.slot_count; ++s) {
-            if (!pinned_slot[s] && lp.slot_expert[s] < 0) {
+            if (!pinned_slot[s] && lp.slot_promoting[s] == 0 && lp.slot_expert[s] < 0) {
                 chosen_slot = static_cast<int32_t>(s);
                 break;
             }
         }
 
-        if (chosen_slot < 0 && lp.freq[eid] >= 4u) {
-            uint32_t best_freq = std::numeric_limits<uint32_t>::max();
+        if (chosen_slot < 0 && lp.decode_seen[eid] >= min_hits_) {
+            float best_score = std::numeric_limits<float>::infinity();
             uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
             for (uint32_t s = 0; s < lp.slot_count; ++s) {
-                if (pinned_slot[s]) continue;
+                if (pinned_slot[s] || lp.slot_promoting[s] != 0) continue;
                 const int32_t veid = lp.slot_expert[s];
-                const uint32_t vf = lp.freq[static_cast<uint32_t>(veid)];
+                if (veid < 0) continue;
+                const float vs = lp.score[static_cast<uint32_t>(veid)];
                 const uint64_t vt = lp.slot_last_tick[s];
-                if (vf < best_freq || (vf == best_freq && vt < oldest_tick)) {
-                    best_freq = vf;
+                if (vs < best_score || (vs == best_score && vt < oldest_tick)) {
+                    best_score = vs;
                     oldest_tick = vt;
                     chosen_slot = static_cast<int32_t>(s);
                 }
             }
-            if (chosen_slot >= 0 && lp.freq[eid] <= best_freq) {
-                chosen_slot = -1; // 2Q protection: do not evict hotter resident experts
+            if (chosen_slot >= 0 && lp.score[eid] <= best_score * guard_ratio_) {
+                chosen_slot = -1;
             }
         }
 
@@ -762,6 +816,9 @@ ExpertLookupPlan VkExpertCache::lookup_and_plan(
             if (lp.slot_expert[us] >= 0) {
                 const int32_t old_eid = lp.slot_expert[us];
                 lp.expert_to_slot[static_cast<uint32_t>(old_eid)] = -1;
+                if (reset_seen_on_evict_) {
+                    lp.decode_seen[static_cast<uint32_t>(old_eid)] = 0u;
+                }
                 if (gpu_cache_map_ != nullptr) {
                     gpu_cache_map_[static_cast<size_t>(layer) * 256u + static_cast<uint32_t>(old_eid)] = -1;
                 }
@@ -1032,27 +1089,35 @@ ExpertLookupPlan VkExpertCache::stream_all_to_scratch_async(
     return plan;
 }
 
-PrefillExpertPlan VkExpertCache::plan_prefill_access(uint32_t layer, const uint32_t counts[256]) {
+PrefillExpertPlan VkExpertCache::plan_prefill_access(
+    uint32_t layer,
+    const uint32_t counts[256],
+    uint32_t chunk_tokens,
+    bool mark_prefill) {
     if (layer == 0u) publish_completed_transfers();
     PrefillExpertPlan plan;
     LayerPool& lp = layers_[layer];
 
-    ++global_tick_;
-    ++lp.access_counter;
-    if ((lp.access_counter & 15u) == 0u) {
-        for (uint32_t& f : lp.freq) {
-            f >>= 1u;
-        }
+    if (layer == 0u || global_tick_ == 0ull) {
+        ++global_tick_;
+    }
+    ++lp.prefill_chunks;
+    if (mark_prefill) {
+        lp.prefill_dirty = true;
+        lp.prefill_tokens_since_decode += chunk_tokens;
     }
 
-    static const uint32_t freq_cap = env_u32_cache("QWEN4_FREQ_CAP", 32u);
-    static const uint32_t pf_clamp = env_u32_cache("QWEN4_FREQ_PF_CLAMP", 0u);
-    const uint32_t eff_pf_cap = (pf_clamp > 0u) ? std::min(freq_cap, pf_clamp) : freq_cap;
+    const float decay = (chunk_tokens > 0u)
+        ? std::pow(pf_decay_, static_cast<float>(chunk_tokens) / 2048.0f)
+        : 1.0f;
+    for (float& sc : lp.score) {
+        sc *= decay;
+    }
 
     for (uint32_t eid = 0; eid < 256u; ++eid) {
         const uint32_t c = counts[eid];
         if (c == 0u) continue;
-        lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u * c, eff_pf_cap);
+        lp.score[eid] += static_cast<float>(c);
         lookups_ += c;
 
         const int32_t slot = (lp.slot_count > 0) ? lp.expert_to_slot[eid] : -1;
@@ -1081,6 +1146,70 @@ PrefillExpertPlan VkExpertCache::plan_prefill_access(uint32_t layer, const uint3
     return plan;
 }
 
+void VkExpertCache::on_prefill_complete() {
+    bool any_dirty = false;
+    for (const auto& lp : layers_) {
+        if (lp.prefill_dirty) {
+            any_dirty = true;
+            break;
+        }
+    }
+    if (!any_dirty) return;
+
+    ++prefill_complete_calls_;
+    flush_pending_promotions();
+
+    bool any_normalized = false;
+    for (auto& lp : layers_) {
+        if (!lp.prefill_dirty) continue;
+        if (lp.prefill_tokens_since_decode >= norm_min_toks_) {
+            float max_res = 0.0f;
+            for (uint32_t s = 0; s < lp.slot_count; ++s) {
+                const int32_t eid = lp.slot_expert[s];
+                if (eid >= 0) {
+                    max_res = std::max(max_res, lp.score[static_cast<uint32_t>(eid)]);
+                }
+            }
+            float new_score[256] = {};
+            if (max_res > 0.0f) {
+                for (uint32_t s = 0; s < lp.slot_count; ++s) {
+                    const int32_t eid = lp.slot_expert[s];
+                    if (eid >= 0) {
+                        const uint32_t ue = static_cast<uint32_t>(eid);
+                        const float norm = std::clamp(lp.score[ue] / max_res, 0.0f, 1.0f);
+                        new_score[ue] = init_scale_ * (0.5f + 0.5f * norm);
+                    }
+                }
+            }
+            std::copy(std::begin(new_score), std::end(new_score), std::begin(lp.score));
+            std::fill(std::begin(lp.decode_seen), std::end(lp.decode_seen), static_cast<uint8_t>(0u));
+            any_normalized = true;
+        }
+        lp.prefill_dirty = false;
+        lp.prefill_tokens_since_decode = 0u;
+    }
+    if (any_normalized) {
+        ++prefill_normalize_calls_;
+    }
+}
+
+void VkExpertCache::on_session_reset() {
+    flush_pending_promotions();
+    for (auto& lp : layers_) {
+        lp.prefill_dirty = false;
+        lp.prefill_tokens_since_decode = 0u;
+        std::fill(std::begin(lp.decode_seen), std::end(lp.decode_seen), static_cast<uint8_t>(0u));
+        std::fill(std::begin(lp.score), std::end(lp.score), 0.0f);
+        // Tiny tie-break prior for already-resident weights without letting old session scores dominate new prompts.
+        for (uint32_t s = 0; s < lp.slot_count; ++s) {
+            const int32_t eid = lp.slot_expert[s];
+            if (eid >= 0) {
+                lp.score[static_cast<uint32_t>(eid)] = 0.25f;
+            }
+        }
+    }
+}
+
 void VkExpertCache::mark_slots_compute_fence(
     uint32_t layer,
     const uint32_t* slots,
@@ -1101,15 +1230,15 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
     LayerPool& lp = layers_[layer];
     if (lp.slot_count == 0 || plan.misses.empty()) return 0;
 
+    // Do NOT pin plan.hits slots: vk_model.cpp already waited for last_moe_val compute completion,
+    // and we also wait on slot_compute_val[us] below before overwriting any evicted slot.
+    // pinned_slot only guards against assigning two misses to the same slot inside this call.
     bool pinned_slot[256] = {};
-    for (const auto& h : plan.hits) {
-        pinned_slot[h.cache_slot] = true;
-    }
 
-    std::vector<std::pair<uint32_t, uint32_t>> cand;
+    std::vector<std::pair<uint32_t, float>> cand;
     cand.reserve(plan.misses.size());
     for (const auto& m : plan.misses) {
-        cand.emplace_back(m.expert_id, lp.freq[m.expert_id] + m.token_count * 4u);
+        cand.emplace_back(m.expert_id, lp.score[m.expert_id]);
     }
     std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
         if (a.second != b.second) return a.second > b.second;
@@ -1131,21 +1260,21 @@ uint32_t VkExpertCache::promote_prefill_misses_async(
                 break;
             }
         }
-        if (chosen_slot < 0 && lp.freq[eid] >= 4u) {
-            uint32_t best_freq = std::numeric_limits<uint32_t>::max();
+        if (chosen_slot < 0) {
+            float best_score = std::numeric_limits<float>::infinity();
             uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
             for (uint32_t s = 0; s < lp.slot_count; ++s) {
                 if (pinned_slot[s] || lp.slot_promoting[s] != 0) continue;
                 const int32_t veid = lp.slot_expert[s];
-                const uint32_t vf = lp.freq[static_cast<uint32_t>(veid)];
+                const float vs = lp.score[static_cast<uint32_t>(veid)];
                 const uint64_t vt = lp.slot_last_tick[s];
-                if (vf < best_freq || (vf == best_freq && vt < oldest_tick)) {
-                    best_freq = vf;
+                if (vs < best_score || (vs == best_score && vt < oldest_tick)) {
+                    best_score = vs;
                     oldest_tick = vt;
                     chosen_slot = static_cast<int32_t>(s);
                 }
             }
-            if (chosen_slot >= 0 && lp.freq[eid] <= best_freq) {
+            if (chosen_slot >= 0 && lp.score[eid] <= best_score) {
                 chosen_slot = -1;
             }
         }
@@ -1273,43 +1402,76 @@ TokenExpertStats VkExpertCache::record_layers_batch_and_promote(
     publish_completed_transfers();
 
     TokenExpertStats out{};
+    if (count == 0u) return out;
+
+    for (uint32_t idx = 0; idx < count; ++idx) {
+        if (layers_[layer_indices[idx]].prefill_dirty) {
+            on_prefill_complete();
+            break;
+        }
+    }
+
+    struct CandPromo {
+        uint32_t layer;
+        uint32_t eid;
+        uint32_t slot;
+        float margin;
+        uint64_t victim_tick;
+        bool is_free;
+    };
     struct PromoItem {
         uint32_t layer;
         uint32_t eid;
         uint32_t slot;
     };
-    std::vector<PromoItem> promos;
-    promos.reserve(64);
 
-    static const uint32_t freq_cap = env_u32_cache("QWEN4_FREQ_CAP", 32u);
-    static const uint32_t freq_decay_mask = env_u32_cache("QWEN4_FREQ_DECAY_MASK", 63u);
+    struct StepMisses {
+        uint32_t eids[8] = {};
+        uint32_t count = 0;
+    };
 
+    const size_t n_layers = layers_.size();
+    const size_t mask_sz = n_layers * 256u;
+    std::vector<uint8_t> slot_pinned(mask_sz, 0u);
+    std::vector<uint8_t> slot_reserved(mask_sz, 0u);
+    std::vector<uint8_t> eid_queued(mask_sz, 0u);
+    std::vector<StepMisses> step_misses(count);
+    std::vector<uint32_t> layer_occ(n_layers, 0u);
+    std::vector<CandPromo> cands;
+    cands.reserve(64);
+
+    // Increment global_tick_ once per call so equal-age slots across L0..L39 share identical timestamps.
+    ++global_tick_;
+    uint32_t batch_tokens = 1u;
+
+    // Phase 1a: decay scores, accumulate routed counts/stats, and pin ALL hit slots across the entire batch.
     for (uint32_t idx = 0; idx < count; ++idx) {
         const uint32_t l = layer_indices[idx];
+        const size_t l_off = static_cast<size_t>(l) * 256u;
         LayerPool& lp = layers_[l];
         const uint32_t* top_ids = chosen_ids_flat + static_cast<size_t>(idx) * 8u;
 
-        ++global_tick_;
-        ++lp.access_counter;
-        if ((lp.access_counter & freq_decay_mask) == 0u) {
-            for (uint32_t& f : lp.freq) {
-                f >>= 1u;
-            }
+        const uint32_t occ = ++layer_occ[l];
+        if (occ > batch_tokens) batch_tokens = occ;
+
+        ++lp.decode_steps;
+        for (float& sc : lp.score) {
+            sc *= dec_decay_;
         }
 
-        bool pinned_slot[256] = {};
-        uint32_t miss_eids[8] = {};
-        uint32_t miss_count = 0;
-
+        StepMisses& sm = step_misses[idx];
         for (uint32_t k = 0; k < 8u; ++k) {
             const uint32_t eid = top_ids[k];
-            lp.freq[eid] = std::min<uint32_t>(lp.freq[eid] + 2u, freq_cap);
+            lp.score[eid] += 1.0f;
+            if (lp.decode_seen[eid] < 255u) {
+                ++lp.decode_seen[eid];
+            }
             ++lookups_;
 
             const int32_t slot = (lp.slot_count > 0) ? lp.expert_to_slot[eid] : -1;
             if (slot >= 0) {
                 const uint32_t us = static_cast<uint32_t>(slot);
-                pinned_slot[us] = true;
+                slot_pinned[l_off + us] = 1u;
                 lp.slot_last_tick[us] = global_tick_;
                 if (lp.slot_promoting[us] == 0) {
                     ++hits_;
@@ -1320,65 +1482,129 @@ TokenExpertStats VkExpertCache::record_layers_batch_and_promote(
                     ++out.misses;
                 }
             } else {
-                miss_eids[miss_count++] = eid;
+                sm.eids[sm.count++] = eid;
                 ++misses_;
                 ++out.misses;
             }
         }
+    }
 
-        if (lp.slot_count == 0 || miss_count == 0) {
+    // Phase 1b: gather miss candidates against the COMPLETE slot_pinned bitmap (prevents repeated-layer eviction of later hits).
+    for (uint32_t idx = 0; idx < count; ++idx) {
+        const uint32_t l = layer_indices[idx];
+        const size_t l_off = static_cast<size_t>(l) * 256u;
+        LayerPool& lp = layers_[l];
+        StepMisses& sm = step_misses[idx];
+
+        if (lp.slot_count == 0 || sm.count == 0) {
             continue;
         }
 
-        for (uint32_t m = 0; m < miss_count; ++m) {
-            const uint32_t eid = miss_eids[m];
+        std::sort(sm.eids, sm.eids + sm.count, [&lp](uint32_t a, uint32_t b) {
+            if (lp.score[a] != lp.score[b]) return lp.score[a] > lp.score[b];
+            return a < b;
+        });
+
+        for (uint32_t m = 0; m < sm.count; ++m) {
+            const uint32_t eid = sm.eids[m];
+            if (eid_queued[l_off + eid] != 0u) continue;
+
             int32_t chosen_slot = -1;
+            bool is_free = false;
+            float margin = 0.0f;
+            uint64_t victim_tick = 0ull;
 
             for (uint32_t s = 0; s < lp.slot_count; ++s) {
-                if (!pinned_slot[s] && lp.slot_promoting[s] == 0 && lp.slot_expert[s] < 0) {
+                if (slot_pinned[l_off + s] == 0u &&
+                    slot_reserved[l_off + s] == 0u &&
+                    lp.slot_promoting[s] == 0 &&
+                    lp.slot_expert[s] < 0) {
                     chosen_slot = static_cast<int32_t>(s);
+                    is_free = true;
+                    margin = lp.score[eid]; // is_free is compared first; no 1e9f offset (preserves float32 precision)
                     break;
                 }
             }
 
-            if (chosen_slot < 0 && lp.freq[eid] >= 4u) {
-                uint32_t best_freq = std::numeric_limits<uint32_t>::max();
+            if (chosen_slot < 0 && lp.decode_seen[eid] >= min_hits_) {
+                float best_score = std::numeric_limits<float>::infinity();
                 uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
                 for (uint32_t s = 0; s < lp.slot_count; ++s) {
-                    if (pinned_slot[s] || lp.slot_promoting[s] != 0) continue;
+                    if (slot_pinned[l_off + s] != 0u ||
+                        slot_reserved[l_off + s] != 0u ||
+                        lp.slot_promoting[s] != 0) {
+                        continue;
+                    }
                     const int32_t veid = lp.slot_expert[s];
-                    const uint32_t vf = lp.freq[static_cast<uint32_t>(veid)];
+                    if (veid < 0) continue;
+                    const float vs = lp.score[static_cast<uint32_t>(veid)];
                     const uint64_t vt = lp.slot_last_tick[s];
-                    if (vf < best_freq || (vf == best_freq && vt < oldest_tick)) {
-                        best_freq = vf;
+                    if (vs < best_score || (vs == best_score && vt < oldest_tick)) {
+                        best_score = vs;
                         oldest_tick = vt;
                         chosen_slot = static_cast<int32_t>(s);
                     }
                 }
-                if (chosen_slot >= 0 && lp.freq[eid] <= best_freq) {
+                if (chosen_slot >= 0 && lp.score[eid] > best_score * guard_ratio_) {
+                    margin = lp.score[eid] - best_score;
+                    victim_tick = oldest_tick;
+                } else {
                     chosen_slot = -1;
                 }
             }
 
             if (chosen_slot >= 0) {
                 const uint32_t us = static_cast<uint32_t>(chosen_slot);
-                pinned_slot[us] = true;
-                if (lp.slot_expert[us] >= 0) {
-                    const int32_t old_eid = lp.slot_expert[us];
-                    lp.expert_to_slot[static_cast<uint32_t>(old_eid)] = -1;
-                    if (gpu_cache_map_ != nullptr) {
-                        gpu_cache_map_[static_cast<size_t>(l) * 256u + static_cast<uint32_t>(old_eid)] = -1;
-                    }
-                    ++evictions_;
-                }
-                lp.slot_expert[us] = static_cast<int32_t>(eid);
-                lp.expert_to_slot[eid] = chosen_slot;
-                lp.slot_promoting[us] = 1; // Async-publish: GPU continues via host BDA until SDMA completes
-                lp.slot_last_tick[us] = global_tick_;
-                ++promotions_;
-                promos.push_back({l, eid, us});
+                slot_reserved[l_off + us] = 1u;
+                eid_queued[l_off + eid] = 1u;
+                cands.push_back({l, eid, us, margin, victim_tick, is_free});
             }
         }
+    }
+
+    // Phase 2: apply global per-step SDMA contention cap (scaled by batch_tokens for batched same-layer MTP calls)
+    // with a rotating layer tie-break cursor, then commit winning promotions.
+    const uint32_t eff_max_promos = (max_promos_step_ > 0u) ? (max_promos_step_ * batch_tokens) : 0u;
+    if (eff_max_promos > 0u && cands.size() > eff_max_promos) {
+        const uint32_t n_layers_u = std::max<uint32_t>(1u, static_cast<uint32_t>(n_layers));
+        const uint32_t tie_cursor = static_cast<uint32_t>(global_tick_);
+        std::partial_sort(
+            cands.begin(),
+            cands.begin() + static_cast<std::ptrdiff_t>(eff_max_promos),
+            cands.end(),
+            [n_layers_u, tie_cursor](const CandPromo& a, const CandPromo& b) {
+                if (a.is_free != b.is_free) return a.is_free > b.is_free;
+                if (a.margin != b.margin) return a.margin > b.margin;
+                if (a.victim_tick != b.victim_tick) return a.victim_tick < b.victim_tick;
+                const uint32_t ra = (a.layer + tie_cursor) % n_layers_u;
+                const uint32_t rb = (b.layer + tie_cursor) % n_layers_u;
+                if (ra != rb) return ra < rb;
+                return a.eid < b.eid;
+            });
+        cands.resize(eff_max_promos);
+    }
+
+    std::vector<PromoItem> promos;
+    promos.reserve(cands.size());
+    for (const CandPromo& c : cands) {
+        LayerPool& lp = layers_[c.layer];
+        if (lp.slot_expert[c.slot] >= 0) {
+            const uint32_t old_eid = static_cast<uint32_t>(lp.slot_expert[c.slot]);
+            lp.expert_to_slot[old_eid] = -1;
+            if (reset_seen_on_evict_) {
+                lp.decode_seen[old_eid] = 0u;
+            }
+            if (gpu_cache_map_ != nullptr) {
+                gpu_cache_map_[static_cast<size_t>(c.layer) * 256u + old_eid] = -1;
+            }
+            ++evictions_;
+        }
+        lp.slot_expert[c.slot] = static_cast<int32_t>(c.eid);
+        lp.expert_to_slot[c.eid] = static_cast<int32_t>(c.slot);
+        lp.slot_promoting[c.slot] = 1; // Async-publish: GPU continues via host BDA until SDMA completes
+        lp.slot_last_tick[c.slot] = global_tick_;
+        ++promotions_;
+        promos.push_back({c.layer, c.eid, c.slot});
     }
     out.promotions = static_cast<uint32_t>(promos.size());
     if (promos.empty()) {

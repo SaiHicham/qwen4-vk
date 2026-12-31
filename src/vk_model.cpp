@@ -2572,6 +2572,9 @@ void VkQwen4Model::reset_state() {
     mtp_pos_ = 0;
     committed_q_len_ = 0;
     mtp_committed_q_len_ = 0;
+    if (expert_cache_) {
+        expert_cache_->on_session_reset();
+    }
 }
 
 void VkQwen4Model::record_qsa_block(VkCommandBuffer cmd, const VkLayerWeights& lw,
@@ -3326,6 +3329,9 @@ void VkQwen4Model::forward_token(
                         pos_, tok_hits, tok_misses, tok_promos, chosen_ptr[0]);
         }
     } else {
+        if (expert_cache_) {
+            expert_cache_->flush_pending_promotions();
+        }
         for (uint32_t l = 0; l < cfg_.n_trunk_layers; ++l) {
             const VkLayerWeights& lw = layers_[l];
 
@@ -5681,7 +5687,7 @@ void VkQwen4Model::forward_prefill(
             };
 
             if (moe_mode_ == MoeExecMode::HybridSplitCache) {
-                plan = expert_cache_->plan_prefill_access(l, counts);
+                plan = expert_cache_->plan_prefill_access(l, counts, B, !pf_tentative_rows);
                 hit_slots.reserve(plan.hits.size());
                 const uint64_t exp_bytes_l = row_bytes_g + row_bytes_u + row_bytes_d;
 
@@ -6172,9 +6178,10 @@ void VkQwen4Model::forward_prefill(
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
                 busy_b_val = done_hits;
                 last_moe_val = done_hits;
-                if (moe_mode_ == MoeExecMode::HybridSplitCache && !hit_slots.empty()) {
-                    expert_cache_->mark_slots_compute_fence(
-                        l, hit_slots.data(), static_cast<uint32_t>(hit_slots.size()), done_hits);
+                if (moe_mode_ == MoeExecMode::HybridSplitCache && hit_mbs_in_cmd_b > 0u && !hit_slots.empty()) {
+                    const uint32_t cmd_b_slot_cnt = static_cast<uint32_t>(
+                        std::min(hit_slots.size(), hit_mbs_in_cmd_b * 8u));
+                    expert_cache_->mark_slots_compute_fence(l, hit_slots.data(), cmd_b_slot_cnt, done_hits);
                 }
                 if (do_tl) std::printf("[TL l=20] after_cmd_b_submit=%.2f ms\n", tl_ms());
             }
@@ -6264,11 +6271,13 @@ void VkQwen4Model::forward_prefill(
                     moe_qspans.emplace_back(sq0, sq1);
                     moe_qspan_is_hit.push_back(0u);
                 }
+                int64_t interleaved_h = -1;
                 if (pf_interleave_hits) {
                     const size_t rem_hits = hit_mbs.size() - hit_mbs_in_cmd_b;
                     const size_t start_s = pf_interleave_back ? (stream_mbs.size() - rem_hits) : 0u;
                     if (s >= start_s && (s - start_s) < rem_hits) {
                         const size_t h = hit_mbs_in_cmd_b + (s - start_s);
+                        interleaved_h = static_cast<int64_t>(h);
                         const uint32_t hq0 = emit_ts ? q_moe_cursor++ : 0u;
                         if (emit_ts) tpool.write(cmd_s, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, hq0);
                         record_mb_gpu(cmd_s, static_cast<uint32_t>(h), mb_global++, hit_mbs[h]);
@@ -6290,6 +6299,13 @@ void VkQwen4Model::forward_prefill(
                 busy_ref = done_s;
                 last_moe_val = done_s;
                 pf_half_compute_val_[cur_half] = done_s;
+                if (moe_mode_ == MoeExecMode::HybridSplitCache && interleaved_h >= 0 && !hit_slots.empty()) {
+                    const size_t s0 = static_cast<size_t>(interleaved_h) * 8u;
+                    if (s0 < hit_slots.size()) {
+                        const uint32_t sc = static_cast<uint32_t>(std::min<size_t>(8u, hit_slots.size() - s0));
+                        expert_cache_->mark_slots_compute_fence(l, hit_slots.data() + s0, sc, done_s);
+                    }
+                }
 
                 if (s + 1u < stream_mbs.size()) {
                     const uint32_t next_half = static_cast<uint32_t>((s + 1u) & 3u);
@@ -6480,6 +6496,14 @@ void VkQwen4Model::forward_prefill(
             committed_q_len_ = pos_ & ~(kInt4ChunkTokens - 1u);
         }
         pf_last_rows_ = B;
+    }
+
+    if (expert_cache_ && total_toks > 0u) {
+        if (compute_last_logits && !pf_tentative_rows) {
+            expert_cache_->on_prefill_complete();
+        } else if (pf_tentative_rows && !expert_cache_->has_host_bda()) {
+            expert_cache_->flush_pending_promotions();
+        }
     }
 
     last_scratch_compute_val_ = std::max(

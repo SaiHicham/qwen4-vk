@@ -88,6 +88,12 @@ struct ExpertCacheStats {
     uint64_t promotions = 0;
     uint64_t evictions = 0;
 
+    uint64_t prefill_complete_calls = 0;
+    uint64_t prefill_normalize_calls = 0;
+    uint32_t nonzero_decode_seen_total = 0;
+    float max_resident_score = 0.0f;
+    bool any_prefill_dirty = false;
+
     double hit_rate_pct() const {
         return lookups ? (100.0 * static_cast<double>(hits) / static_cast<double>(lookups)) : 0.0;
     }
@@ -142,8 +148,12 @@ public:
         const float top_weights[8],
         uint64_t last_scratch_compute_val);
 
-    // Prefill batched planning: updates LFU+2Q stats for active experts and classifies cached hits vs misses.
-    PrefillExpertPlan plan_prefill_access(uint32_t layer, const uint32_t counts[256]);
+    // Prefill batched planning: updates exponential tail-weighted score and classifies hits vs misses.
+    PrefillExpertPlan plan_prefill_access(
+        uint32_t layer,
+        const uint32_t counts[256],
+        uint32_t chunk_tokens = 2048u,
+        bool mark_prefill = true);
 
     // Mark arbitrary array of cache slots as last read by `compute_val`.
     void mark_slots_compute_fence(uint32_t layer, const uint32_t* slots, uint32_t count, uint64_t compute_val);
@@ -169,6 +179,13 @@ public:
         const TensorView& w_gate,
         const TensorView& w_up,
         const TensorView& w_down);
+
+    // Prefill -> decode handoff: flush tail SDMA promotions and normalize resident scores to [0.5*init_scale .. init_scale]
+    // only when accumulated prefill tokens since last decode >= QWEN4_EC_NORM_MIN_TOKS (default 2048).
+    void on_prefill_complete();
+
+    // Reset score/decode_seen/prefill-phase state for a new unrelated session while keeping VRAM weights resident.
+    void on_session_reset();
 
     void reset_stats();
     void reset_cache();
@@ -264,8 +281,12 @@ private:
         uint32_t slot_base_idx = 0;
 
         int32_t expert_to_slot[256] = {};
-        uint32_t freq[256] = {};
-        uint32_t access_counter = 0;
+        float score[256] = {};
+        uint8_t decode_seen[256] = {};
+        uint32_t prefill_chunks = 0;
+        uint32_t prefill_tokens_since_decode = 0;
+        uint32_t decode_steps = 0;
+        bool prefill_dirty = false;
 
         std::vector<int32_t> slot_expert;
         std::vector<uint64_t> slot_last_tick;
@@ -320,6 +341,18 @@ private:
     uint64_t misses_ = 0;
     uint64_t promotions_ = 0;
     uint64_t evictions_ = 0;
+    uint64_t prefill_complete_calls_ = 0;
+    uint64_t prefill_normalize_calls_ = 0;
+
+    // Continuous decayed-LFU + tail-warm prefill policy knobs (env-overridable at create()).
+    float pf_decay_ = 0.5f;
+    float init_scale_ = 4.0f;
+    float dec_decay_ = 0.999f;
+    uint32_t min_hits_ = 2u;
+    float guard_ratio_ = 1.0f;
+    uint32_t max_promos_step_ = 12u;
+    bool reset_seen_on_evict_ = true;
+    uint32_t norm_min_toks_ = 2048u;
 };
 
 } // namespace qwen4
