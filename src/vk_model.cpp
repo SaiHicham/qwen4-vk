@@ -1,4 +1,5 @@
 ﻿#include "qwen4/vk_model.hpp"
+#include "qwen4/vk_greedy.hpp"
 #include "qwen4/quant.hpp"
 
 #include <windows.h>
@@ -55,10 +56,16 @@ struct ArgmaxF32PC {
     uint64_t logits_ptr = 0;
     uint64_t row_ids_bda = 0;
     uint64_t out_ptr = 0;
+    uint64_t scratch_ptr = 0;
     uint32_t N = 0;
     uint32_t step_idx = 0;
 };
-static_assert(sizeof(ArgmaxF32PC) == 32);
+static_assert(sizeof(ArgmaxF32PC) == 40);
+
+struct GreedyArgmaxHook {
+    uint32_t token_id = 0;
+};
+thread_local GreedyArgmaxHook* g_greedy_hook = nullptr;
 
 struct EmbLookupBf16PC {
     uint64_t embd_ptr = 0;
@@ -123,12 +130,17 @@ struct HcWriteRmsNormPC {
     uint64_t inject_ptr = 0;
     uint64_t w_ptr = 0;
     uint64_t y_ptr = 0;
+    uint64_t cpu_moe_ptr = 0;
+    uint64_t sh_out_ptr = 0;
+    uint64_t sh_logit_ptr = 0;
     uint32_t cols = 0;
     uint32_t groups = 0;
     float eps = 1e-6f;
     uint32_t inject_stride = 0;
+    uint32_t flags = 0;
+    uint32_t _pad = 0;
 };
-static_assert(sizeof(HcWriteRmsNormPC) == 56);
+static_assert(sizeof(HcWriteRmsNormPC) == 88);
 
 struct Bf16GemvPack4PC {
     uint64_t a0_ptr = 0;
@@ -771,6 +783,9 @@ struct VkQwen4Model::CmdState {
     VkCommandBuffer cmd_b = VK_NULL_HANDLE;
     TimestampQueryPool tpool;
     GpuTensor d_idx_topk_scratch; // <= 0.26 MiB @ 128K, reused across all 10 QSA layers
+    GpuTensor d_argmax_scratch;   // 8 KiB (up to 8 rows x 1 KiB/row, max 64 WGs/row)
+    GpuTensor d_argmax_out;       // 64 B DeviceLocal scalar output
+    GpuTensor hc_argmax_out;      // 64 B HostCached scalar readback
 };
 
 enum class DenseProfKind : uint8_t {
@@ -1537,6 +1552,9 @@ VkQwen4Model::VkQwen4Model(
             MemoryPoolKind::DeviceLocal,
             10256ull + idx_max_blocks_alloc * 2ull * sizeof(uint32_t),
             GgmlType::I32);
+        GpuTensor argmax_scratch = alloc_->alloc(MemoryPoolKind::DeviceLocal, 8192ull, GgmlType::I32);
+        GpuTensor argmax_out     = alloc_->alloc(MemoryPoolKind::DeviceLocal, 64ull, GgmlType::I8);
+        GpuTensor hc_argmax_out  = alloc_->alloc(MemoryPoolKind::HostCached, 64ull, GgmlType::I8);
 
         // Allocate Page 0 (4,096 tokens) of paged int8 QSA KV + pooled indexer keys upfront (< 140 MiB total state)
         ensure_kv_capacity(std::min(max_seq_len_, kKvPageTokens));
@@ -1727,7 +1745,10 @@ VkQwen4Model::VkQwen4Model(
             ctx_->allocate_cmd_buffer(),
             ctx_->allocate_cmd_buffer(),
             ctx_->create_timestamp_pool(2048),
-            idx_topk_scratch
+            idx_topk_scratch,
+            argmax_scratch,
+            argmax_out,
+            hc_argmax_out
         });
         reset_state();
     } catch (...) {
@@ -2185,7 +2206,7 @@ void VkQwen4Model::cmd_hc_read(
         pc.raw_stride = down_n;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_down_silu.pipeline);
         vkCmdPushConstants(cmd, pipes_.hc_down_silu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, down_n, 1, 1);
+        vkCmdDispatch(cmd, div_ceil(down_n, 2u), 1, 1);
         if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Down);
         ctx_->cmd_barrier_compute_to_compute(cmd);
     } else {
@@ -2223,7 +2244,7 @@ void VkQwen4Model::cmd_hc_read(
         pc.out_stride = N;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_up_mix.pipeline);
         vkCmdPushConstants(cmd, pipes_.hc_up_mix.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+        vkCmdDispatch(cmd, div_ceil(N, 16u), 1, 1);
         if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Up);
     } else {
         cmd_gemv(cmd, w_up, LR, D, d_hc_lo_.addr, d_hc_gate_raw_.addr);
@@ -2272,18 +2293,18 @@ void VkQwen4Model::cmd_hc_write_rms_norm(
     uint32_t inject_stride) const {
     const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     HcWriteRmsNormPC pc{};
-    pc.r_ptr         = r_addr;
-    pc.block_out_ptr = block_out;
-    pc.inject_ptr    = inject_addr;
-    pc.w_ptr         = w_norm_addr;
-    pc.y_ptr         = y_addr;
-    pc.cols          = cfg_.n_embd;
-    pc.groups        = cfg_.hc;
-    pc.eps           = cfg_.rms_eps;
-    pc.inject_stride = inject_stride;
+    pc.r_ptr          = r_addr;
+    pc.block_out_ptr  = block_out;
+    pc.inject_ptr     = inject_addr;
+    pc.w_ptr          = w_norm_addr;
+    pc.y_ptr          = y_addr;
+    pc.cols           = cfg_.n_embd;
+    pc.groups         = cfg_.hc;
+    pc.eps            = cfg_.rms_eps;
+    pc.inject_stride  = inject_stride;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write_rms_norm.pipeline);
     vkCmdPushConstants(cmd, pipes_.hc_write_rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(cmd, cfg_.hc, 1, 1);
+    vkCmdDispatch(cmd, cfg_.hc, 1u, 1u);
     if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_WriteRN);
 }
 
@@ -2541,6 +2562,11 @@ void VkQwen4Model::reset_state() {
         vkCmdFillBuffer(cmd, cmd_state_->d_idx_topk_scratch.buffer,
                         cmd_state_->d_idx_topk_scratch.buffer_offset,
                         cmd_state_->d_idx_topk_scratch.bytes, 0u);
+    }
+    if (cmd_state_->d_argmax_scratch.buffer != VK_NULL_HANDLE) {
+        vkCmdFillBuffer(cmd, cmd_state_->d_argmax_scratch.buffer,
+                        cmd_state_->d_argmax_scratch.buffer_offset,
+                        cmd_state_->d_argmax_scratch.bytes, 0u);
     }
     for (const auto& st : states_) {
         if (st.gdn_S.buffer != VK_NULL_HANDLE) {
@@ -3174,15 +3200,63 @@ void VkQwen4Model::forward_token(
         cmd_gemv(cmd_a, lw.ffn_down_shexp, cfg_.n_ff_shexp, N, d_sh_gate_.addr, d_sh_out_.addr);
     };
 
-    auto record_final_head = [&](bool flush_compute_with_logits) {
-        if (compute_logits && logits_out != nullptr) {
-            cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr,
-                                  output_hc_norm_.addr, d_xn_.addr, 0u);
+    auto record_hc_write_rms_norm_moe = [&](VkCommandBuffer cmd,
+                                            VkDeviceAddress r_addr,
+                                            VkDeviceAddress inj_addr,
+                                            VkDeviceAddress w_norm_addr,
+                                            VkDeviceAddress y_addr,
+                                            bool has_gpu,
+                                            bool has_cpu,
+                                            uint32_t inject_stride) {
+        const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
+        HcWriteRmsNormPC pc{};
+        pc.r_ptr          = r_addr;
+        pc.block_out_ptr  = d_gpu_moe_sum_.addr;
+        pc.inject_ptr     = inj_addr;
+        pc.w_ptr          = w_norm_addr;
+        pc.y_ptr          = y_addr;
+        pc.cpu_moe_ptr    = rb_routed_sum_.addr;
+        pc.sh_out_ptr     = d_sh_out_.addr;
+        pc.sh_logit_ptr   = d_sh_scalar_logit_.addr;
+        pc.cols           = cfg_.n_embd;
+        pc.groups         = cfg_.hc;
+        pc.eps            = cfg_.rms_eps;
+        pc.inject_stride  = inject_stride;
+        pc.flags          = 1u | (has_gpu ? 2u : 0u) | (has_cpu ? 4u : 0u);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write_rms_norm.pipeline);
+        vkCmdPushConstants(cmd, pipes_.hc_write_rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, cfg_.hc, 1u, 1u);
+        if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_WriteRN);
+    };
+
+    const bool want_argmax = compute_logits && (g_greedy_hook != nullptr) &&
+                             (cmd_state_->d_argmax_out.buffer != VK_NULL_HANDLE) &&
+                             (cmd_state_->hc_argmax_out.buffer != VK_NULL_HANDLE);
+    const bool want_logits = compute_logits && (logits_out != nullptr);
+
+    auto record_final_head = [&](bool flush_compute_with_logits, bool moe_has_gpu, bool moe_has_cpu) {
+        if (want_logits || want_argmax) {
+            record_hc_write_rms_norm_moe(cmd_a, d_R_.addr, inject_addr,
+                                         output_hc_norm_.addr, d_xn_.addr,
+                                         moe_has_gpu, moe_has_cpu, 0u);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
             cmd_hc_read(cmd_a, d_R_.addr, output_hc_norm_, output_hc_down_, output_hc_up_,
                         false, d_final_hidden_.addr, true);
             ctx_->cmd_barrier_compute_to_compute(cmd_a);
             cmd_gemv(cmd_a, output_, N, cfg_.vocab_size, d_final_hidden_.addr, d_logits_.addr);
+            if (want_argmax) {
+                ctx_->cmd_barrier_compute_to_compute(cmd_a);
+                ArgmaxF32PC apc{};
+                apc.logits_ptr  = d_logits_.addr;
+                apc.row_ids_bda = 0ull;
+                apc.out_ptr     = cmd_state_->d_argmax_out.addr;
+                apc.scratch_ptr = cmd_state_->d_argmax_scratch.addr;
+                apc.N           = cfg_.vocab_size | 0x80000000u;
+                apc.step_idx    = 0u;
+                vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.argmax_f32.pipeline);
+                vkCmdPushConstants(cmd_a, pipes_.argmax_f32.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(apc), &apc);
+                vkCmdDispatch(cmd_a, 32u, 1u, 1u);
+            }
             {
                 VkMemoryBarrier2 mb{};
                 mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -3196,18 +3270,27 @@ void VkQwen4Model::forward_token(
                 dep.pMemoryBarriers = &mb;
                 vkCmdPipelineBarrier2(cmd_a, &dep);
             }
-            {
+            if (want_logits) {
                 VkBufferCopy copy_lg{};
                 copy_lg.srcOffset = d_logits_.buffer_offset;
                 copy_lg.dstOffset = hc_logits_.buffer_offset;
                 copy_lg.size = static_cast<uint64_t>(cfg_.vocab_size) * sizeof(float);
                 vkCmdCopyBuffer(cmd_a, d_logits_.buffer, hc_logits_.buffer, 1, &copy_lg);
             }
+            if (want_argmax) {
+                VkBufferCopy copy_am4{};
+                copy_am4.srcOffset = cmd_state_->d_argmax_out.buffer_offset;
+                copy_am4.dstOffset = cmd_state_->hc_argmax_out.buffer_offset;
+                copy_am4.size = sizeof(uint32_t);
+                vkCmdCopyBuffer(cmd_a, cmd_state_->d_argmax_out.buffer, cmd_state_->hc_argmax_out.buffer, 1, &copy_am4);
+            }
             ctx_->cmd_barrier_transfer_to_host(cmd_a);
             if (flush_compute_with_logits) {
                 ctx_->cmd_barrier_compute_to_host(cmd_a);
             }
         } else {
+            cmd_split_moe_merge(cmd_a, moe_has_gpu, moe_has_cpu);
+            ctx_->cmd_barrier_compute_to_compute(cmd_a);
             cmd_hc_write(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr);
             ctx_->cmd_barrier_compute_to_host(cmd_a);
         }
@@ -3238,13 +3321,11 @@ void VkQwen4Model::forward_token(
                     vkCmdCopyBuffer(cmd_a, rb_init_R_.buffer, d_R_.buffer, 1, &copy_r);
                     ctx_->cmd_barrier_transfer_to_compute(cmd_a);
                 } else {
-                    cmd_split_moe_merge(cmd_a, true, false);
-                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
                     const VkDeviceAddress next_norm =
                         layers_[l].has_ple ? layers_[l].ple_norm_query.addr : layers_[l].hc_attn_norm.addr;
                     const VkDeviceAddress next_y =
                         layers_[l].has_ple ? d_ple_query_.addr : d_xn_.addr;
-                    cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr, next_norm, next_y, 0u);
+                    record_hc_write_rms_norm_moe(cmd_a, d_R_.addr, inject_addr, next_norm, next_y, true, false, 0u);
                     ctx_->cmd_barrier_compute_to_compute(cmd_a);
                 }
 
@@ -3286,9 +3367,7 @@ void VkQwen4Model::forward_token(
                 prev_q = mq1;
             }
 
-            cmd_split_moe_merge(cmd_a, true, false);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-            record_final_head(true);
+            record_final_head(true, true, false);
 
             const uint32_t dq1 = q_cur++;
             tpool.write(cmd_a, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, dq1);
@@ -3304,13 +3383,11 @@ void VkQwen4Model::forward_token(
                     vkCmdCopyBuffer(cmd_a, rb_init_R_.buffer, d_R_.buffer, 1, &copy_r);
                     ctx_->cmd_barrier_transfer_to_compute(cmd_a);
                 } else {
-                    cmd_split_moe_merge(cmd_a, true, false);
-                    ctx_->cmd_barrier_compute_to_compute(cmd_a);
                     const VkDeviceAddress next_norm =
                         layers_[l].has_ple ? layers_[l].ple_norm_query.addr : layers_[l].hc_attn_norm.addr;
                     const VkDeviceAddress next_y =
                         layers_[l].has_ple ? d_ple_query_.addr : d_xn_.addr;
-                    cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr, next_norm, next_y, 0u);
+                    record_hc_write_rms_norm_moe(cmd_a, d_R_.addr, inject_addr, next_norm, next_y, true, false, 0u);
                     ctx_->cmd_barrier_compute_to_compute(cmd_a);
                 }
 
@@ -3343,9 +3420,7 @@ void VkQwen4Model::forward_token(
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
             }
 
-            cmd_split_moe_merge(cmd_a, true, false);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-            record_final_head(true);
+            record_final_head(true, true, false);
         }
 
         vk_check(vkEndCommandBuffer(cmd_a), "vkEndCommandBuffer(single_cb)");
@@ -3414,14 +3489,11 @@ void VkQwen4Model::forward_token(
                 if (!pending_gpu_moe) {
                     ctx_->cmd_barrier_compute_to_compute(cmd_a);
                 }
-                cmd_split_moe_merge(cmd_a, prev_has_gpu, prev_has_cpu);
-                ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
                 const VkDeviceAddress next_norm =
                     lw.has_ple ? lw.ple_norm_query.addr : lw.hc_attn_norm.addr;
                 const VkDeviceAddress next_y =
                     lw.has_ple ? d_ple_query_.addr : d_xn_.addr;
-                cmd_hc_write_rms_norm(cmd_a, d_R_.addr, d_block_out_.addr, inject_addr, next_norm, next_y, 0u);
+                record_hc_write_rms_norm_moe(cmd_a, d_R_.addr, inject_addr, next_norm, next_y, prev_has_gpu, prev_has_cpu, 0u);
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
             }
 
@@ -3624,10 +3696,7 @@ void VkQwen4Model::forward_token(
             if (!pending_gpu_moe) {
                 ctx_->cmd_barrier_compute_to_compute(cmd_a);
             }
-            cmd_split_moe_merge(cmd_a, prev_has_gpu, prev_has_cpu);
-            ctx_->cmd_barrier_compute_to_compute(cmd_a);
-
-            record_final_head(false);
+            record_final_head(false, prev_has_gpu, prev_has_cpu);
 
             if (emit_ts) {
                 const uint32_t dq1 = q_cur++;
@@ -3730,6 +3799,11 @@ void VkQwen4Model::forward_token(
         std::memcpy(logits_out->data(), hc_logits_.mapped,
                     static_cast<size_t>(cfg_.vocab_size) * sizeof(float));
     }
+    if (want_argmax) {
+        uint32_t tid = 0u;
+        std::memcpy(&tid, cmd_state_->hc_argmax_out.mapped, sizeof(uint32_t));
+        g_greedy_hook->token_id = tid;
+    }
 
     pos_ += 1;
     if (kv_mode_ != KvCacheMode::Int8G8 && (pos_ & (kInt4ChunkTokens - 1u)) == 0u) {
@@ -3753,6 +3827,24 @@ void VkQwen4Model::forward_token(
         timings_out->moe_misses        = tok_misses;
         timings_out->moe_promotions    = tok_promos;
     }
+}
+
+int32_t vk_forward_token_greedy(VkQwen4Model& model,
+                                int32_t token_id,
+                                VkForwardTimings* timings_out,
+                                bool trace,
+                                std::vector<float>* verify_logits_out) {
+    GreedyArgmaxHook hook{};
+    GreedyArgmaxHook* prev = g_greedy_hook;
+    g_greedy_hook = &hook;
+    try {
+        model.forward_token(token_id, true, verify_logits_out, timings_out, trace);
+    } catch (...) {
+        g_greedy_hook = prev;
+        throw;
+    }
+    g_greedy_hook = prev;
+    return static_cast<int32_t>(hook.token_id);
 }
 
 bool VkQwen4Model::verify_synthetic_8k_qsa(bool trace) {
@@ -4638,7 +4730,7 @@ void VkQwen4Model::cmd_hc_read_batch_gemv(
                         pipes_.hc_down_silu_multi;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, down_n, 1, 1);
+        vkCmdDispatch(cmd, (B <= 1u) ? div_ceil(down_n, 2u) : down_n, 1, 1);
         if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Down);
         ctx_->cmd_barrier_compute_to_compute(cmd);
     } else {
@@ -4681,7 +4773,7 @@ void VkQwen4Model::cmd_hc_read_batch_gemv(
                         pipes_.hc_up_mix_multi;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
         vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, div_ceil(N, 4u), 1, 1);
+        vkCmdDispatch(cmd, (B <= 1u) ? div_ceil(N, 16u) : div_ceil(N, 4u), 1, 1);
         if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_Up);
         ctx_->cmd_barrier_compute_to_compute(cmd);
     } else {
@@ -4734,18 +4826,18 @@ void VkQwen4Model::cmd_hc_write_rms_norm_batch(
     uint32_t inject_stride) const {
     const uint32_t pq0 = active_prof_ ? active_prof_->mark(cmd) : 0u;
     HcWriteRmsNormPC pc{};
-    pc.r_ptr         = r_addr;
-    pc.block_out_ptr = block_out;
-    pc.inject_ptr    = inject_addr;
-    pc.w_ptr         = w_norm_addr;
-    pc.y_ptr         = y_addr;
-    pc.cols          = cfg_.n_embd;
-    pc.groups        = cfg_.hc;
-    pc.eps           = cfg_.rms_eps;
-    pc.inject_stride = inject_stride;
+    pc.r_ptr          = r_addr;
+    pc.block_out_ptr  = block_out;
+    pc.inject_ptr     = inject_addr;
+    pc.w_ptr          = w_norm_addr;
+    pc.y_ptr          = y_addr;
+    pc.cols           = cfg_.n_embd;
+    pc.groups         = cfg_.hc;
+    pc.eps            = cfg_.rms_eps;
+    pc.inject_stride  = inject_stride;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.hc_write_rms_norm.pipeline);
     vkCmdPushConstants(cmd, pipes_.hc_write_rms_norm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(cmd, cfg_.hc, B, 1);
+    vkCmdDispatch(cmd, cfg_.hc, B, 1u);
     if (active_prof_) active_prof_->add(pq0, active_prof_->mark(cmd), DenseProfKind::HC_WriteRN);
 }
 
@@ -7319,11 +7411,12 @@ void VkQwen4Model::forward_verify(
             apc.logits_ptr  = pf_w_f16_addr_;
             apc.row_ids_bda = 0ull;
             apc.out_ptr     = d_draft_out_.addr;
+            apc.scratch_ptr = (B <= 8u) ? cmd_state_->d_argmax_scratch.addr : 0ull;
             apc.N           = cfg_.vocab_size | 0x80000000u;
             apc.step_idx    = 0u;
             vkCmdBindPipeline(cmd_a, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.argmax_f32.pipeline);
             vkCmdPushConstants(cmd_a, pipes_.argmax_f32.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(apc), &apc);
-            vkCmdDispatch(cmd_a, 1u, B, 1u);
+            vkCmdDispatch(cmd_a, (B <= 8u) ? 32u : 1u, B, 1u);
         }
         {
             VkMemoryBarrier2 mb{};
@@ -7804,6 +7897,7 @@ void VkQwen4Model::record_mtp_step_body(
             apc.logits_ptr  = d_logits_.addr;
             apc.row_ids_bda = row_ids_bda;
             apc.out_ptr     = d_draft_out_.addr;
+            apc.scratch_ptr = 0ull;
             apc.N           = out_n;
             apc.step_idx    = step_idx;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes_.argmax_f32.pipeline);

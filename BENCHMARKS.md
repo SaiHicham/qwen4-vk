@@ -33,7 +33,7 @@ GPU0:
 ### `qwen4_inspect.exe --vk-probe` Output
 Command:
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_inspect.exe --vk-probe
+build\qwen4_inspect.exe --vk-probe
 ```
 
 Verbatim output:
@@ -78,7 +78,7 @@ Prompt tokens (both engines): `[760 ("The"), 6511 (" capital"), 314 (" of"), 933
 #### 2.1 `qwen4_ref.exe --ggml-act-quant` (matching `llama.cpp` CPU `Q8_K` / `Q8_0` / `BF16` activation rounding)
 Command:
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_ref.exe --ggml-act-quant --shards "C:\Users\Khalid\Documents\Projects\MOELocally\models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" "C:\Users\Khalid\Documents\Projects\MOELocally\models\ngram-qwen4\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf" --prompt "The capital of France is"
+build\qwen4_ref.exe --ggml-act-quant --shards "models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" "models\ngram-qwen4\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf" --prompt "The capital of France is"
 ```
 
 Verbatim output:
@@ -109,7 +109,7 @@ Top-10 Next-Token Logits:
 #### 2.2 `qwen4_ref.exe` (Pure FP32 activations)
 Command:
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_ref.exe --shards "C:\Users\Khalid\Documents\Projects\MOELocally\models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" "C:\Users\Khalid\Documents\Projects\MOELocally\models\ngram-qwen4\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf" --prompt "The capital of France is"
+build\qwen4_ref.exe --shards "models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf" "models\ngram-qwen4\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf" --prompt "The capital of France is"
 ```
 
 Verbatim output:
@@ -197,14 +197,14 @@ All 6 compute shaders compiled with `glslc.exe --target-env=vulkan1.3 -O` passed
 
 Command (Vulkan validation layers active):
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_vk_bench.exe --validation --iters 10 --warmup 2
+build\qwen4_vk_bench.exe --validation --iters 10 --warmup 2
 ```
 Result: `Validation Summary : errors=0, warnings=0`, `Overall Gate : PASS`.
 
 ### Full Release Microbenchmark (`100` Timed Iterations, `10` Warmup)
 Command:
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_vk_bench.exe --iters 100 --warmup 10
+build\qwen4_vk_bench.exe --iters 100 --warmup 10
 ```
 
 Verbatim output:
@@ -224,7 +224,7 @@ Memory Budget (Before Upload):
   heap[0] HOST_RAM     size=31.92 GiB budget=31.17 GiB usage=64.32 MiB
   heap[1] DEVICE_LOCAL size=7.98 GiB budget=7.19 GiB usage=0.00 MiB
   Allocator Pools: DeviceLocal slabs=0 reserved=0.00 MiB used=0.00 MiB | ReBAR slabs=0 reserved=0.00 MiB used=0.00 MiB
-Loaded GGUF Shard  : C:\Users\Khalid\Documents\Projects\MOELocally\models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf (911 tensors)
+Loaded GGUF Shard  : models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf (911 tensors)
 Memory Budget (After Upload):
   heap[0] HOST_RAM     size=31.92 GiB budget=31.17 GiB usage=64.32 MiB
   heap[1] DEVICE_LOCAL size=7.98 GiB budget=7.19 GiB usage=694.12 MiB
@@ -264,14 +264,14 @@ All 15 compute shaders (`bf16_gemv`, `f32_gemv`, `q8_0_gemv`, `q4_k_gemv`, `q5_k
 
 Command (Vulkan validation layers enabled on `"The"`):
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_vk_ref.exe --validation --prompt "The"
+build\qwen4_vk_ref.exe --validation --prompt "The"
 ```
 Result: `Validation Summary : errors=0, warnings=0`, `max |dlogit|=3.8147e-06`, `Top-10 Parity : 10/10 exact ID+rank match`, `Overall Gate : PASS`.
 
 ### Full Release Parity & Timing Run (`"The"` and `"The capital of France is"`)
 Command:
 ```cmd
-C:\Users\Khalid\Documents\Projects\MOELocally\qwen4-vk\build\qwen4_vk_ref.exe
+build\qwen4_vk_ref.exe
 ```
 
 Verbatim output:

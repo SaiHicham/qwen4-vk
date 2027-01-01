@@ -4,6 +4,7 @@
 #include "qwen4/tokenizer.hpp"
 #include "qwen4/vk_ctx.hpp"
 #include "qwen4/vk_model.hpp"
+#include "qwen4/vk_greedy.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -241,20 +242,24 @@ PassMetrics run_vk_pass(
     }
 
     if (decode_tokens > 0 && !logits.empty()) {
-        for (uint32_t d = 0; d < decode_tokens; ++d) {
-            int32_t next_id = 0;
-            float best_val = logits[0];
-            for (size_t v = 1; v < logits.size(); ++v) {
-                if (logits[v] > best_val) {
-                    best_val = logits[v];
-                    next_id = static_cast<int32_t>(v);
-                }
+        int32_t next_id = 0;
+        float best_val = logits[0];
+        for (size_t v = 1; v < logits.size(); ++v) {
+            if (logits[v] > best_val) {
+                best_val = logits[v];
+                next_id = static_cast<int32_t>(v);
             }
+        }
+        for (uint32_t d = 0; d < decode_tokens; ++d) {
             pm.generated_text += tok.decode_token(next_id);
 
             const bool need_next = (d + 1 < decode_tokens);
             VkForwardTimings t{};
-            vk_model.forward_token(next_id, need_next, need_next ? &logits : nullptr, &t, trace && (d == 0));
+            if (need_next) {
+                next_id = vk_forward_token_greedy(vk_model, next_id, &t, trace && (d == 0));
+            } else {
+                vk_model.forward_token(next_id, false, nullptr, &t, trace && (d == 0));
+            }
             pm.decode_total_ms     += t.total_ms;
             pm.gpu_dense_ms        += t.gpu_dense_ms;
             pm.gpu_moe_ms          += t.gpu_moe_ms;
@@ -604,7 +609,7 @@ BatchedBenchPass run_batched_bench_pass(
     std::vector<float> logits;
     vk_model.forward_prefill(ids, gen_n > 0, gen_n > 0 ? &logits : nullptr, &bp.prefill, false);
 
-    for (uint32_t d = 0; d < gen_n; ++d) {
+    if (gen_n > 0 && !logits.empty()) {
         int32_t next_id = 0;
         float best_val = logits[0];
         for (size_t v = 1; v < logits.size(); ++v) {
@@ -613,14 +618,20 @@ BatchedBenchPass run_batched_bench_pass(
                 next_id = static_cast<int32_t>(v);
             }
         }
-        bp.generated_text += tok.decode_token(next_id);
+        for (uint32_t d = 0; d < gen_n; ++d) {
+            bp.generated_text += tok.decode_token(next_id);
 
-        const bool need_next = (d + 1 < gen_n);
-        VkForwardTimings ft{};
-        vk_model.forward_token(next_id, need_next, need_next ? &logits : nullptr, &ft, false);
-        bp.decode_total_ms += ft.total_ms;
-        bp.decode_hits += ft.moe_hits;
-        bp.decode_misses += ft.moe_misses;
+            const bool need_next = (d + 1 < gen_n);
+            VkForwardTimings ft{};
+            if (need_next) {
+                next_id = vk_forward_token_greedy(vk_model, next_id, &ft, false);
+            } else {
+                vk_model.forward_token(next_id, false, nullptr, &ft, false);
+            }
+            bp.decode_total_ms += ft.total_ms;
+            bp.decode_hits += ft.moe_hits;
+            bp.decode_misses += ft.moe_misses;
+        }
     }
     return bp;
 }
@@ -844,8 +855,7 @@ SpecMetrics run_spec_pass(VkQwen4Model& vk_model, const Tokenizer& tok,
         if (!spec_on || latched_off) {
             VkForwardTimings t{};
             const auto ts0 = clk::now();
-            vk_model.forward_token(x, true, &logits, &t);
-            x = argmax_restricted(logits, nullptr);
+            x = vk_forward_token_greedy(vk_model, x, &t);
             const double s0_ms = std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
             sm.total_ms += t.total_ms;
             sm.hits += t.moe_hits;
@@ -1234,9 +1244,6 @@ std::vector<int32_t> build_repo_token_stream(const Tokenizer& tok, size_t target
         const fs::path alt = fs::path(QWEN4_DEFAULT_SHADER_DIR).parent_path().parent_path();
         if (fs::exists(alt / "include" / "qwen4" / "vk_ctx.hpp")) {
             repo_root = alt;
-        } else {
-            const fs::path alt2 = "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\qwen4-vk";
-            if (fs::exists(alt2 / "include" / "qwen4" / "vk_ctx.hpp")) repo_root = alt2;
         }
     }
     const std::vector<const char*> rel_files = {
@@ -1519,10 +1526,10 @@ int main(int argc, char** argv) {
     try {
         std::vector<std::string> shards;
         std::string model_path =
-            "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\models\\Qwen4-35B-A3B-GSQ-RCO-GGUF\\"
+            "models/Qwen4-35B-A3B-GSQ-RCO-GGUF/"
             "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
         std::string ple_path =
-            "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\models\\ngram-qwen4\\ngram\\"
+            "models/ngram-qwen4/ngram/"
             "Qwen4-35B-A3B-ngram-Q8_0.gguf";
         std::string shader_dir = QWEN4_DEFAULT_SHADER_DIR;
         std::vector<std::string> prompts;
@@ -1774,13 +1781,13 @@ int main(int argc, char** argv) {
             const auto ecs0 = vk_model.expert_cache_stats();
             vk_model.set_profile_timestamps(true);
             vk_model.reset_qsa_timing_accum();
+            int32_t nid = argmax_restricted(logits, nullptr);
             for (uint32_t d = 0; d < gen_n; ++d) {
-                const int32_t nid = argmax_restricted(logits, nullptr);
                 gen += tok.decode_token(nid);
                 if (d + 1 < gen_n) {
                     VkForwardTimings ft{};
                     const auto td0 = clk::now();
-                    vk_model.forward_token(nid, true, &logits, &ft, false);
+                    nid = vk_forward_token_greedy(vk_model, nid, &ft, false);
                     dec_ms += std::chrono::duration<double, std::milli>(clk::now() - td0).count();
                     dh += ft.moe_hits;
                     dm += ft.moe_misses;
@@ -1842,10 +1849,10 @@ int main(int argc, char** argv) {
             const double mean_nll = nll_sum / static_cast<double>(n_pred);
             const double ppl = std::exp(mean_nll);
             std::string cont;
+            int32_t nid = argmax_restricted(logits, nullptr);
             for (int d = 0; d < 48; ++d) {
-                const int32_t nid = argmax_restricted(logits, nullptr);
                 cont += tok.decode_token(nid);
-                if (d + 1 < 48) vk_model.forward_token(nid, true, &logits, nullptr, false);
+                if (d + 1 < 48) nid = vk_forward_token_greedy(vk_model, nid, nullptr, false);
             }
             std::printf("[ppl] file=%s tokens=%zu kv=%s mean_nll=%.6f ppl=%.4f eval_ms=%.1f\n",
                         ppl_file.c_str(), ids.size(), kv_cache_mode_name(vk_model.kv_cache_mode()),
@@ -1880,15 +1887,15 @@ int main(int argc, char** argv) {
                 uint64_t dh = 0, dm = 0;
                 double dec_ms_tot = 0.0;
                 const uint32_t prof_start = (gen_n > 8u) ? (gen_n - 8u) : 0u;
+                int32_t nid = argmax_restricted(logits, nullptr);
                 for (uint32_t d = 0; d < gen_n; ++d) {
                     if (d == prof_start) {
                         vk_model.reset_qsa_timing_accum();
                         vk_model.set_profile_timestamps(true);
                     }
-                    const int32_t nid = argmax_restricted(logits, nullptr);
                     VkForwardTimings ft{};
                     const auto td0 = clk::now();
-                    vk_model.forward_token(nid, true, &logits, &ft, false);
+                    nid = vk_forward_token_greedy(vk_model, nid, &ft, false);
                     const double dt = std::chrono::duration<double, std::milli>(clk::now() - td0).count();
                     if (d < prof_start) step_ms.push_back(dt);
                     dec_ms_tot += dt;

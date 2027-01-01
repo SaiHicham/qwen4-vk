@@ -6,8 +6,8 @@ Generated directly by `qwen4_inspect.exe` via zero-copy `CreateFileMapping` / `M
 
 | Shard | Path | File Size | Version | Tensors | KV Count | Alignment | Data Start | `split.no` / `split.count` |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 0 | `C:\Users\Khalid\Documents\Projects\MOELocally\models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15537914144 B (14.471 GiB) | 3 | 911 | 68 | 32 | 11006752 | 0 / 2 (total 912) |
-| 1 | `C:\Users\Khalid\Documents\Projects\MOELocally\models\ngram-qwen4\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21760487616 B (20.266 GiB) | 3 | 1 | 3 | 32 | 192 | 1 / 2 (total 912) |
+| 0 | `models\Qwen4-35B-A3B-GSQ-RCO-GGUF\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` | 15537914144 B (14.471 GiB) | 3 | 911 | 68 | 32 | 11006752 | 0 / 2 (total 912) |
+| 1 | `models\ngram-qwen4\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf` | 21760487616 B (20.266 GiB) | 3 | 1 | 3 | 32 | 192 | 1 / 2 (total 912) |
 
 - **Total Mapped File Footprint:** `37298401760` B (`34.737 GiB`)
 - **Total Tensor Payload:** `37287394816` B (`34.727 GiB`)

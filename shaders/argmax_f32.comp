@@ -4,14 +4,28 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_memory_scope_semantics : require
 
-layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+// Multi-WG Wave32 argmax_f32 with exact lowest-token-ID tie-breaking.
+// Supports:
+//  - Multi-WG zero-spin last-WG-finishes (!need_prob && n_wg > 1 && scratch_ptr != 0, n_wg <= 64)
+//  - Single-WG !need_prob fallback (n_wg == 1 || scratch_ptr == 0)
+//  - Single-WG need_prob path (draft_mtp_steps, exp(d) for d > -16.0)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
     float v[];
 };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer F32Vec4Ref {
+    vec4 v[];
+};
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Ref {
+    uint v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer ScratchF32Ref {
+    float v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer ScratchU32Ref {
     uint v[];
 };
 struct DraftStepResult {
@@ -25,65 +39,136 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Dr
 layout(push_constant) uniform PushConstants {
     uint64_t logits_ptr;
     uint64_t row_ids_bda; // 0 -> real_id = idx; else U32Ref(row_ids_bda).v[idx]
-    uint64_t out_ptr;     // DraftOutRef[step_idx]
-    uint N;
+    uint64_t out_ptr;     // DraftOutRef[step_idx + row]
+    uint64_t scratch_ptr; // 1024 B/row: v[0..63]=wg_m, v[64..127]=wg_i, v[128]=arrive_cnt
+    uint N;               // bit31=1 -> !need_prob
     uint step_idx;
 } pc;
 
-shared float s_val[8];
-shared uint  s_idx[8];
+shared float s_val[4];
+shared uint  s_idx[4];
 shared float s_gmax;
 shared uint  s_best_idx;
+shared uint  s_is_last;
 
 void main() {
-    uint lane = gl_LocalInvocationID.x;
+    uint lane  = gl_LocalInvocationID.x;
     uint sg_id = gl_LocalInvocationID.y;
-    uint tid = sg_id * 32u + lane;
-    uint row = gl_WorkGroupID.y;
-    uint n_elem = pc.N & 0x7FFFFFFFu;
+    uint tid   = sg_id * 32u + lane;
+    uint wg    = gl_WorkGroupID.x;
+    uint n_wg  = gl_NumWorkGroups.x;
+    uint row   = gl_WorkGroupID.y;
+    uint n_elem    = pc.N & 0x7FFFFFFFu;
     bool need_prob = (pc.N & 0x80000000u) == 0u;
+    bool use_multi_wg = !need_prob && (n_wg > 1u) && (n_wg <= 64u) && (pc.scratch_ptr != 0ul);
 
-    F32Ref lg = F32Ref(pc.logits_ptr + uint64_t(row) * uint64_t(n_elem) * 4ul);
+    uint64_t row_ptr = pc.logits_ptr + uint64_t(row) * uint64_t(n_elem) * 4ul;
+    bool aligned16 = ((row_ptr & 15ul) == 0ul) && (n_elem >= 4u);
 
-    float lmax = -3.402823466e38;
-    uint  lidx = 0u;
-    for (uint i = tid; i < n_elem; i += 256u) {
-        float v = lg.v[i];
-        if (v > lmax) {
-            lmax = v;
-            lidx = i;
+    float lmax = uintBitsToFloat(0xFF800000u); // -inf
+    uint  lidx = 0xFFFFFFFFu;
+
+    if (aligned16) {
+        uint n4     = n_elem >> 2u;
+        uint chunk4 = (n4 + n_wg - 1u) / n_wg;
+        uint i4_beg = wg * chunk4;
+        uint i4_end = min(n4, i4_beg + chunk4);
+        F32Vec4Ref lg4 = F32Vec4Ref(row_ptr);
+        for (uint i4 = i4_beg + tid; i4 < i4_end; i4 += 128u) {
+            vec4 vv = lg4.v[i4];
+            uint b  = i4 << 2u;
+            if (vv.x > lmax || (vv.x == lmax && b < lidx))        { lmax = vv.x; lidx = b; }
+            if (vv.y > lmax || (vv.y == lmax && (b + 1u) < lidx)) { lmax = vv.y; lidx = b + 1u; }
+            if (vv.z > lmax || (vv.z == lmax && (b + 2u) < lidx)) { lmax = vv.z; lidx = b + 2u; }
+            if (vv.w > lmax || (vv.w == lmax && (b + 3u) < lidx)) { lmax = vv.w; lidx = b + 3u; }
+        }
+        if (wg + 1u == n_wg) {
+            uint i = (n4 << 2u) + tid;
+            if (i < n_elem) {
+                float v = F32Ref(row_ptr).v[i];
+                if (v > lmax || (v == lmax && i < lidx)) { lmax = v; lidx = i; }
+            }
+        }
+    } else {
+        uint chunk = (n_elem + n_wg - 1u) / n_wg;
+        uint i_beg = wg * chunk;
+        uint i_end = min(n_elem, i_beg + chunk);
+        F32Ref lg = F32Ref(row_ptr);
+        for (uint i = i_beg + tid; i < i_end; i += 128u) {
+            float v = lg.v[i];
+            if (v > lmax || (v == lmax && i < lidx)) { lmax = v; lidx = i; }
         }
     }
 
     float sg_m = subgroupMax(lmax);
-    uvec4 tie_mask = subgroupBallot(lmax == sg_m);
-    uint  win_lane = findLSB(tie_mask.x);
-    uint  sg_best  = subgroupBroadcast(lidx, win_lane);
+    uint  sg_c = (lmax == sg_m) ? lidx : 0xFFFFFFFFu;
+    uint  sg_b = subgroupMin(sg_c);
     if (lane == 0u) {
         s_val[sg_id] = sg_m;
-        s_idx[sg_id] = sg_best;
+        s_idx[sg_id] = sg_b;
     }
     barrier();
 
     if (tid == 0u) {
         float gm = s_val[0];
         uint  bi = s_idx[0];
-        for (uint s = 1u; s < 8u; ++s) {
-            float v = s_val[s];
+        for (uint s = 1u; s < 4u; ++s) {
+            float v   = s_val[s];
             uint  idx = s_idx[s];
             if (v > gm || (v == gm && idx < bi)) {
                 gm = v;
                 bi = idx;
             }
         }
-        s_gmax = gm;
+        s_gmax     = gm;
         s_best_idx = bi;
+
+        if (use_multi_wg) {
+            uint64_t sc_base = pc.scratch_ptr + uint64_t(row) * 1024ul;
+            ScratchF32Ref sc_f = ScratchF32Ref(sc_base);
+            ScratchU32Ref sc_u = ScratchU32Ref(sc_base);
+            sc_f.v[wg]       = gm;
+            sc_u.v[64u + wg] = bi;
+            memoryBarrierBuffer();
+            uint arrived = atomicAdd(sc_u.v[128u], 1u,
+                                     gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+            s_is_last = (arrived + 1u == n_wg) ? 1u : 0u;
+        }
     }
     barrier();
 
     if (!need_prob) {
-        if (tid == 0u) {
-            uint bi = s_best_idx;
+        if (use_multi_wg) {
+            if (s_is_last == 0u) return;
+            if (sg_id == 0u) {
+                memoryBarrierBuffer();
+                uint64_t sc_base = pc.scratch_ptr + uint64_t(row) * 1024ul;
+                ScratchF32Ref sc_f = ScratchF32Ref(sc_base);
+                ScratchU32Ref sc_u = ScratchU32Ref(sc_base);
+                float rm = uintBitsToFloat(0xFF800000u);
+                uint  ri = 0xFFFFFFFFu;
+                for (uint w = lane; w < n_wg; w += 32u) {
+                    float v   = sc_f.v[w];
+                    uint  idx = sc_u.v[64u + w];
+                    if (v > rm || (v == rm && idx < ri)) { rm = v; ri = idx; }
+                }
+                float fm = subgroupMax(rm);
+                uint  fc = (rm == fm) ? ri : 0xFFFFFFFFu;
+                uint  fi = subgroupMin(fc);
+                if (lane == 0u) {
+                    atomicStore(sc_u.v[128u], 0u,
+                                gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+                    if (fi == 0xFFFFFFFFu) fi = 0u;
+                    uint real_id = (pc.row_ids_bda != 0ul) ? U32Ref(pc.row_ids_bda).v[fi] : fi;
+                    DraftOutRef(pc.out_ptr).v[pc.step_idx + row].token_id = real_id;
+                    DraftOutRef(pc.out_ptr).v[pc.step_idx + row].prob     = fm;
+                }
+            }
+            return;
+        }
+
+        if (wg == 0u && tid == 0u) {
+            uint bi = (s_best_idx == 0xFFFFFFFFu) ? 0u : s_best_idx;
             uint real_id = (pc.row_ids_bda != 0ul) ? U32Ref(pc.row_ids_bda).v[bi] : bi;
             DraftOutRef(pc.out_ptr).v[pc.step_idx + row].token_id = real_id;
             DraftOutRef(pc.out_ptr).v[pc.step_idx + row].prob     = 0.0;
@@ -91,12 +176,29 @@ void main() {
         return;
     }
 
+    // Single-WG need_prob path (draft_mtp_steps)
     float gmax = s_gmax;
     float lsum = 0.0;
-    for (uint i = tid; i < n_elem; i += 256u) {
-        float d = lg.v[i] - gmax;
-        if (d > -16.0) {
-            lsum += exp(d);
+    if (aligned16) {
+        uint n4 = n_elem >> 2u;
+        F32Vec4Ref lg4 = F32Vec4Ref(row_ptr);
+        for (uint i4 = tid; i4 < n4; i4 += 128u) {
+            vec4 d = lg4.v[i4] - vec4(gmax);
+            if (d.x > -16.0) lsum += exp(d.x);
+            if (d.y > -16.0) lsum += exp(d.y);
+            if (d.z > -16.0) lsum += exp(d.z);
+            if (d.w > -16.0) lsum += exp(d.w);
+        }
+        uint ti = (n4 << 2u) + tid;
+        if (ti < n_elem) {
+            float d = F32Ref(row_ptr).v[ti] - gmax;
+            if (d > -16.0) lsum += exp(d);
+        }
+    } else {
+        F32Ref lg = F32Ref(row_ptr);
+        for (uint i = tid; i < n_elem; i += 128u) {
+            float d = lg.v[i] - gmax;
+            if (d > -16.0) lsum += exp(d);
         }
     }
 
@@ -107,10 +209,9 @@ void main() {
     barrier();
 
     if (tid == 0u) {
-        float total_sum = ((s_val[0] + s_val[1]) + (s_val[2] + s_val[3])) +
-                          ((s_val[4] + s_val[5]) + (s_val[6] + s_val[7]));
+        float total_sum = (s_val[0] + s_val[1]) + (s_val[2] + s_val[3]);
         float prob = (total_sum > 0.0) ? (1.0 / total_sum) : 0.0;
-        uint bi = s_best_idx;
+        uint bi = (s_best_idx == 0xFFFFFFFFu) ? 0u : s_best_idx;
         uint real_id = (pc.row_ids_bda != 0ul) ? U32Ref(pc.row_ids_bda).v[bi] : bi;
         DraftOutRef(pc.out_ptr).v[pc.step_idx + row].token_id = real_id;
         DraftOutRef(pc.out_ptr).v[pc.step_idx + row].prob     = prob;

@@ -946,7 +946,7 @@ int run_coop_gemm_suite(
 int main(int argc, char** argv) {
     try {
         std::string shard_path =
-            "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\models\\Qwen4-35B-A3B-GSQ-RCO-GGUF\\"
+            "models/Qwen4-35B-A3B-GSQ-RCO-GGUF/"
             "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
         std::string shader_dir = QWEN4_DEFAULT_SHADER_DIR;
         uint32_t iters = 100;

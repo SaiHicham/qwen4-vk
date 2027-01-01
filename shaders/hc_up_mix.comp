@@ -22,9 +22,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Ref {
     float v[];
 };
-layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Vec4Ref {
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer F32Vec4Ref {
     vec4 v[];
 };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer F32Vec4OutRef { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutRef {
     float v[];
 };
@@ -44,10 +45,18 @@ layout(push_constant) uniform PushConstants {
     uint _pad;
 } pc;
 
+vec4 unpack_i8x4(uint u) {
+    int pw = int(u);
+    return vec4(
+        float(bitfieldExtract(pw,  0, 8)),
+        float(bitfieldExtract(pw,  8, 8)),
+        float(bitfieldExtract(pw, 16, 8)),
+        float(bitfieldExtract(pw, 24, 8)));
+}
+
 void main() {
-    uint d = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
     uint lane = gl_LocalInvocationID.x;
-    if (d >= pc.N_embd) return;
+    uint sg_id = gl_LocalInvocationID.y;
 
     uint n_blocks = pc.K >> 5u;
     uint64_t row_bytes = uint64_t(n_blocks) * 34ul;
@@ -55,37 +64,137 @@ void main() {
     uint grp = lane & 7u;
     float inv_hc = 1.0 / float(pc.HC);
 
-    if (n_blocks == 1u && pc.HC == 4u) {
-        uint c = blk_lane; // 0..3 stream in parallel across all 32 lanes
-        uint off = c * pc.N_embd + d;
-        Q8BlockRef blk = Q8BlockRef(pc.a_ptr + uint64_t(off) * 34ul);
-        uint lo = uint(blk.qs16[grp * 2u]);
-        uint hi = uint(blk.qs16[grp * 2u + 1u]);
-        int pw = int(lo | (hi << 16u));
-        vec4 wv = vec4(
-            float(bitfieldExtract(pw,  0, 8)),
-            float(bitfieldExtract(pw,  8, 8)),
-            float(bitfieldExtract(pw, 16, 8)),
-            float(bitfieldExtract(pw, 24, 8)));
-        float dd = float(blk.d);
-        F32Vec4Ref lo4 = F32Vec4Ref(pc.hc_lo_ptr);
+    // Fast path for Qwen4 trunk single-token decode (n_blocks == 8, HC == 4):
+    // 4 d-rows/wave (16 d-rows/WG -> 128 WGs x 4 waves = 512 waves), outer c=0..3,
+    // interleaved (d0,d1) and (d2,d3) U32Ref loads reusing le/lo across 16 rows (0-ULP).
+    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
+        uint d0 = (gl_WorkGroupID.x * 4u + sg_id) * 4u;
+        if (d0 >= pc.N_embd) return;
 
-        if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
-            float acc = dd * dot(wv, lo4.v[grp]);
-            acc += subgroupShuffleXor(acc, 1u);
-            acc += subgroupShuffleXor(acc, 2u);
-            acc += subgroupShuffleXor(acc, 4u);
-            float res = (grp == 0u) ? (F32Ref(pc.xn_ptr).v[off] * (1.0 / (1.0 + exp(-acc)))) : 0.0;
-            float r0 = subgroupBroadcast(res, 0u);
-            float r1 = subgroupBroadcast(res, 8u);
-            float r2 = subgroupBroadcast(res, 16u);
-            float r3 = subgroupBroadcast(res, 24u);
+        F32Vec4Ref lo4 = F32Vec4Ref(pc.hc_lo_ptr);
+        F32Ref xn = F32Ref(pc.xn_ptr);
+        if (n_blocks == 8u && pc.HC == 4u && ((pc.a_ptr & 3ul) == 0ul) && ((pc.xn_ptr & 15ul) == 0ul) && ((pc.out_ptr & 15ul) == 0ul) && ((pc.N_embd & 3u) == 0u) && (d0 + 3u < pc.N_embd)) {
+            uint xi_e = (blk_lane << 4u) + grp;
+            vec4 le = lo4.v[xi_e];
+            vec4 lo = lo4.v[xi_e + 8u];
+            float mix0 = 0.0, mix1 = 0.0, mix2 = 0.0, mix3 = 0.0;
+            for (uint c = 0u; c < 4u; ++c) {
+                uint c_off = c * pc.N_embd + d0;
+                uint64_t base = pc.a_ptr + uint64_t(c_off) * 272ul + uint64_t(blk_lane) * 68ul;
+                vec4 xnv = (lane == 0u) ? F32Vec4Ref(pc.xn_ptr + uint64_t(c_off) * 4ul).v[0] : vec4(0.0);
+                U32Ref p0 = U32Ref(base + 0ul);
+                uint w0_0 = p0.v[0], w8_0 = p0.v[8], wc_0 = p0.v[grp], wn_0 = p0.v[grp + 1u], po_0 = p0.v[9u + grp];
+                U32Ref p1 = U32Ref(base + 272ul);
+                uint w0_1 = p1.v[0], w8_1 = p1.v[8], wc_1 = p1.v[grp], wn_1 = p1.v[grp + 1u], po_1 = p1.v[9u + grp];
+                U32Ref p2 = U32Ref(base + 544ul);
+                uint w0_2 = p2.v[0], w8_2 = p2.v[8], wc_2 = p2.v[grp], wn_2 = p2.v[grp + 1u], po_2 = p2.v[9u + grp];
+                U32Ref p3 = U32Ref(base + 816ul);
+                uint w0_3 = p3.v[0], w8_3 = p3.v[8], wc_3 = p3.v[grp], wn_3 = p3.v[grp + 1u], po_3 = p3.v[9u + grp];
+
+                {
+                    float d_e = unpackHalf2x16(w0_0).x;
+                    float d_o = unpackHalf2x16(w8_0).y;
+                    vec4 wve = unpack_i8x4((wc_0 >> 16u) | (wn_0 << 16u));
+                    vec4 wvo = unpack_i8x4(po_0);
+                    float acc = d_e * dot(wve, le) + d_o * dot(wvo, lo);
+                    acc = subgroupAdd(acc);
+                    if (lane == 0u) mix0 += xnv.x * (1.0 / (1.0 + exp(-acc)));
+                }
+                {
+                    float d_e = unpackHalf2x16(w0_1).x;
+                    float d_o = unpackHalf2x16(w8_1).y;
+                    vec4 wve = unpack_i8x4((wc_1 >> 16u) | (wn_1 << 16u));
+                    vec4 wvo = unpack_i8x4(po_1);
+                    float acc = d_e * dot(wve, le) + d_o * dot(wvo, lo);
+                    acc = subgroupAdd(acc);
+                    if (lane == 0u) mix1 += xnv.y * (1.0 / (1.0 + exp(-acc)));
+                }
+                {
+                    float d_e = unpackHalf2x16(w0_2).x;
+                    float d_o = unpackHalf2x16(w8_2).y;
+                    vec4 wve = unpack_i8x4((wc_2 >> 16u) | (wn_2 << 16u));
+                    vec4 wvo = unpack_i8x4(po_2);
+                    float acc = d_e * dot(wve, le) + d_o * dot(wvo, lo);
+                    acc = subgroupAdd(acc);
+                    if (lane == 0u) mix2 += xnv.z * (1.0 / (1.0 + exp(-acc)));
+                }
+                {
+                    float d_e = unpackHalf2x16(w0_3).x;
+                    float d_o = unpackHalf2x16(w8_3).y;
+                    vec4 wve = unpack_i8x4((wc_3 >> 16u) | (wn_3 << 16u));
+                    vec4 wvo = unpack_i8x4(po_3);
+                    float acc = d_e * dot(wve, le) + d_o * dot(wvo, lo);
+                    acc = subgroupAdd(acc);
+                    if (lane == 0u) mix3 += xnv.w * (1.0 / (1.0 + exp(-acc)));
+                }
+            }
             if (lane == 0u) {
-                OutRef(pc.out_ptr).v[d] = (((r0 + r1) + r2) + r3) * inv_hc;
+                F32Vec4OutRef(pc.out_ptr).v[d0 >> 2u] = vec4(mix0, mix1, mix2, mix3) * inv_hc;
             }
             return;
         }
 
+        // Tail / non-n_blocks==8 fallback (up to 4 d-rows/wave)
+        for (uint k = 0u; k < 4u; ++k) {
+            uint d = d0 + k;
+            if (d >= pc.N_embd) break;
+            if (n_blocks == 1u && pc.HC == 4u) {
+                uint c = blk_lane;
+                uint off = c * pc.N_embd + d;
+                Q8BlockRef blk = Q8BlockRef(pc.a_ptr + uint64_t(off) * 34ul);
+                uint lo = uint(blk.qs16[grp * 2u]);
+                uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                vec4 wv = unpack_i8x4(lo | (hi << 16u));
+                float acc = float(blk.d) * dot(wv, lo4.v[grp]);
+                acc += subgroupShuffleXor(acc, 1u);
+                acc += subgroupShuffleXor(acc, 2u);
+                acc += subgroupShuffleXor(acc, 4u);
+                float res = (grp == 0u) ? (xn.v[off] * (1.0 / (1.0 + exp(-acc)))) : 0.0;
+                float r0 = subgroupBroadcast(res, 0u);
+                float r1 = subgroupBroadcast(res, 8u);
+                float r2 = subgroupBroadcast(res, 16u);
+                float r3 = subgroupBroadcast(res, 24u);
+                if (lane == 0u) OutRef(pc.out_ptr).v[d] = (((r0 + r1) + r2) + r3) * inv_hc;
+            } else {
+                float mix_acc = 0.0;
+                for (uint c = 0u; c < pc.HC; ++c) {
+                    uint off = c * pc.N_embd + d;
+                    uint64_t row_ptr = pc.a_ptr + uint64_t(off) * row_bytes;
+                    float acc = 0.0;
+                    for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+                        uint b = b0 + blk_lane;
+                        if (b < n_blocks) {
+                            Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
+                            uint lo = uint(blk.qs16[grp * 2u]);
+                            uint hi = uint(blk.qs16[grp * 2u + 1u]);
+                            vec4 wv = unpack_i8x4(lo | (hi << 16u));
+                            acc += float(blk.d) * dot(wv, lo4.v[b * 8u + grp]);
+                        }
+                    }
+                    acc = subgroupAdd(acc);
+                    if (lane == 0u) {
+                        mix_acc += xn.v[off] * (1.0 / (1.0 + exp(-acc)));
+                    }
+                }
+                if (lane == 0u) OutRef(pc.out_ptr).v[d] = mix_acc * inv_hc;
+            }
+        }
+        return;
+    }
+
+    // SPEC_MULTI_ROW != 0u (forward_verify batch_m = 2..4, 4 d-rows/WG)
+    uint d = gl_WorkGroupID.x * 4u + sg_id;
+    if (d >= pc.N_embd) return;
+
+    if (n_blocks == 1u && pc.HC == 4u) {
+        uint c = blk_lane;
+        uint off = c * pc.N_embd + d;
+        Q8BlockRef blk = Q8BlockRef(pc.a_ptr + uint64_t(off) * 34ul);
+        uint lo = uint(blk.qs16[grp * 2u]);
+        uint hi = uint(blk.qs16[grp * 2u + 1u]);
+        vec4 wv = unpack_i8x4(lo | (hi << 16u));
+        float dd = float(blk.d);
+        F32Vec4Ref lo4 = F32Vec4Ref(pc.hc_lo_ptr);
         uint lo_s4 = pc.lo_stride >> 2u;
         vec4 acc = vec4(0.0);
         acc.x = dd * dot(wv, lo4.v[grp]);
@@ -122,53 +231,14 @@ void main() {
         return;
     }
 
-    // Fast path for Qwen4 trunk (n_blocks == 8, HC == 4):
-    // 4-byte-aligned 68-byte Q8_0 block pairs (17 uint32), preload hc_lo once across c=0..3.
     if (n_blocks == 8u && pc.HC == 4u && ((pc.a_ptr & 3ul) == 0ul)) {
         F32Vec4Ref lo4 = F32Vec4Ref(pc.hc_lo_ptr);
         F32Ref xn = F32Ref(pc.xn_ptr);
         uint lo_s4 = pc.lo_stride >> 2u;
-        uint p = blk_lane; // 0..3 pair index
+        uint p = blk_lane;
         uint xi_e = (p << 4u) + grp;
         uint xi_o = xi_e + 8u;
         uint p_off_u32 = p * 17u;
-
-        if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
-            vec4 le = lo4.v[xi_e];
-            vec4 lo = lo4.v[xi_o];
-            float mix_acc = 0.0;
-            for (uint c = 0u; c < 4u; ++c) {
-                uint off = c * pc.N_embd + d;
-                U32Ref pu = U32Ref(pc.a_ptr + uint64_t(off) * 272ul + uint64_t(p_off_u32) * 4ul);
-                uint w0 = pu.v[0];
-                uint w8 = pu.v[8];
-                float d_e = unpackHalf2x16(w0).x;
-                float d_o = unpackHalf2x16(w8).y;
-                uint wc = pu.v[grp];
-                uint wn = pu.v[grp + 1u];
-                int pwe = int((wc >> 16u) | (wn << 16u));
-                int pwo = int(pu.v[9u + grp]);
-                vec4 wve = vec4(
-                    float(bitfieldExtract(pwe,  0, 8)),
-                    float(bitfieldExtract(pwe,  8, 8)),
-                    float(bitfieldExtract(pwe, 16, 8)),
-                    float(bitfieldExtract(pwe, 24, 8)));
-                vec4 wvo = vec4(
-                    float(bitfieldExtract(pwo,  0, 8)),
-                    float(bitfieldExtract(pwo,  8, 8)),
-                    float(bitfieldExtract(pwo, 16, 8)),
-                    float(bitfieldExtract(pwo, 24, 8)));
-                float acc = d_e * dot(wve, le) + d_o * dot(wvo, lo);
-                acc = subgroupAdd(acc);
-                if (lane == 0u) {
-                    mix_acc += xn.v[off] * (1.0 / (1.0 + exp(-acc)));
-                }
-            }
-            if (lane == 0u) {
-                OutRef(pc.out_ptr).v[d] = mix_acc * inv_hc;
-            }
-            return;
-        }
 
         if (SPEC_MULTI_ROW == 2u) {
             vec4 le0 = lo4.v[xi_e], lo0 = lo4.v[xi_o];
@@ -183,24 +253,16 @@ void main() {
                 float d_o = unpackHalf2x16(w8).y;
                 uint wc = pu.v[grp];
                 uint wn = pu.v[grp + 1u];
-                int pwe = int((wc >> 16u) | (wn << 16u));
-                int pwo = int(pu.v[9u + grp]);
+                uint pwe = (wc >> 16u) | (wn << 16u);
+                uint pwo = pu.v[9u + grp];
                 vec2 acc;
                 {
-                    vec4 wve = vec4(
-                        float(bitfieldExtract(pwe,  0, 8)),
-                        float(bitfieldExtract(pwe,  8, 8)),
-                        float(bitfieldExtract(pwe, 16, 8)),
-                        float(bitfieldExtract(pwe, 24, 8)));
+                    vec4 wve = unpack_i8x4(pwe);
                     acc.x = d_e * dot(wve, le0);
                     acc.y = d_e * dot(wve, le1);
                 }
                 {
-                    vec4 wvo = vec4(
-                        float(bitfieldExtract(pwo,  0, 8)),
-                        float(bitfieldExtract(pwo,  8, 8)),
-                        float(bitfieldExtract(pwo, 16, 8)),
-                        float(bitfieldExtract(pwo, 24, 8)));
+                    vec4 wvo = unpack_i8x4(pwo);
                     acc.x += d_o * dot(wvo, lo0);
                     acc.y += d_o * dot(wvo, lo1);
                 }
@@ -230,25 +292,17 @@ void main() {
                 float d_o = unpackHalf2x16(w8).y;
                 uint wc = pu.v[grp];
                 uint wn = pu.v[grp + 1u];
-                int pwe = int((wc >> 16u) | (wn << 16u));
-                int pwo = int(pu.v[9u + grp]);
+                uint pwe = (wc >> 16u) | (wn << 16u);
+                uint pwo = pu.v[9u + grp];
                 vec3 acc;
                 {
-                    vec4 wve = vec4(
-                        float(bitfieldExtract(pwe,  0, 8)),
-                        float(bitfieldExtract(pwe,  8, 8)),
-                        float(bitfieldExtract(pwe, 16, 8)),
-                        float(bitfieldExtract(pwe, 24, 8)));
+                    vec4 wve = unpack_i8x4(pwe);
                     acc.x = d_e * dot(wve, lo4.v[xi_e]);
                     acc.y = d_e * dot(wve, lo4.v[lo_s4 + xi_e]);
                     acc.z = d_e * dot(wve, lo4.v[2u * lo_s4 + xi_e]);
                 }
                 {
-                    vec4 wvo = vec4(
-                        float(bitfieldExtract(pwo,  0, 8)),
-                        float(bitfieldExtract(pwo,  8, 8)),
-                        float(bitfieldExtract(pwo, 16, 8)),
-                        float(bitfieldExtract(pwo, 24, 8)));
+                    vec4 wvo = unpack_i8x4(pwo);
                     acc.x += d_o * dot(wvo, lo4.v[xi_o]);
                     acc.y += d_o * dot(wvo, lo4.v[lo_s4 + xi_o]);
                     acc.z += d_o * dot(wvo, lo4.v[2u * lo_s4 + xi_o]);
@@ -282,26 +336,18 @@ void main() {
                 float d_o = unpackHalf2x16(w8).y;
                 uint wc = pu.v[grp];
                 uint wn = pu.v[grp + 1u];
-                int pwe = int((wc >> 16u) | (wn << 16u));
-                int pwo = int(pu.v[9u + grp]);
+                uint pwe = (wc >> 16u) | (wn << 16u);
+                uint pwo = pu.v[9u + grp];
                 vec4 acc;
                 {
-                    vec4 wve = vec4(
-                        float(bitfieldExtract(pwe,  0, 8)),
-                        float(bitfieldExtract(pwe,  8, 8)),
-                        float(bitfieldExtract(pwe, 16, 8)),
-                        float(bitfieldExtract(pwe, 24, 8)));
+                    vec4 wve = unpack_i8x4(pwe);
                     acc.x = d_e * dot(wve, lo4.v[xi_e]);
                     acc.y = d_e * dot(wve, lo4.v[lo_s4 + xi_e]);
                     acc.z = d_e * dot(wve, lo4.v[2u * lo_s4 + xi_e]);
                     acc.w = d_e * dot(wve, lo4.v[3u * lo_s4 + xi_e]);
                 }
                 {
-                    vec4 wvo = vec4(
-                        float(bitfieldExtract(pwo,  0, 8)),
-                        float(bitfieldExtract(pwo,  8, 8)),
-                        float(bitfieldExtract(pwo, 16, 8)),
-                        float(bitfieldExtract(pwo, 24, 8)));
+                    vec4 wvo = unpack_i8x4(pwo);
                     acc.x += d_o * dot(wvo, lo4.v[xi_o]);
                     acc.y += d_o * dot(wvo, lo4.v[lo_s4 + xi_o]);
                     acc.z += d_o * dot(wvo, lo4.v[2u * lo_s4 + xi_o]);
@@ -329,40 +375,6 @@ void main() {
         }
     }
 
-    if (SPEC_MULTI_ROW == 0u || pc.batch_m <= 1u) {
-        F32Vec4Ref x4 = F32Vec4Ref(pc.hc_lo_ptr);
-        float mix_acc = 0.0;
-        for (uint c = 0u; c < pc.HC; ++c) {
-            uint off = c * pc.N_embd + d;
-            uint64_t row_ptr = pc.a_ptr + uint64_t(off) * row_bytes;
-            float acc = 0.0;
-            for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
-                uint b = b0 + blk_lane;
-                if (b < n_blocks) {
-                    Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
-                    uint lo = uint(blk.qs16[grp * 2u]);
-                    uint hi = uint(blk.qs16[grp * 2u + 1u]);
-                    int pw = int(lo | (hi << 16u));
-                    vec4 wv = vec4(
-                        float(bitfieldExtract(pw,  0, 8)),
-                        float(bitfieldExtract(pw,  8, 8)),
-                        float(bitfieldExtract(pw, 16, 8)),
-                        float(bitfieldExtract(pw, 24, 8)));
-                    acc += float(blk.d) * dot(wv, x4.v[b * 8u + grp]);
-                }
-            }
-            acc = subgroupAdd(acc);
-            if (lane == 0u) {
-                float xn_v = F32Ref(pc.xn_ptr).v[off];
-                mix_acc += xn_v * (1.0 / (1.0 + exp(-acc)));
-            }
-        }
-        if (lane == 0u) {
-            OutRef(pc.out_ptr).v[d] = mix_acc * inv_hc;
-        }
-        return;
-    }
-
     const uint64_t xs = uint64_t(pc.lo_stride) * 4ul;
     const uint64_t xns = uint64_t(pc.xn_stride) * 4ul;
     const uint64_t os = uint64_t(pc.out_stride) * 4ul;
@@ -378,12 +390,7 @@ void main() {
                 Q8BlockRef blk = Q8BlockRef(row_ptr + uint64_t(b) * 34ul);
                 uint lo = uint(blk.qs16[grp * 2u]);
                 uint hi = uint(blk.qs16[grp * 2u + 1u]);
-                int pw = int(lo | (hi << 16u));
-                vec4 wv = vec4(
-                    float(bitfieldExtract(pw,  0, 8)),
-                    float(bitfieldExtract(pw,  8, 8)),
-                    float(bitfieldExtract(pw, 16, 8)),
-                    float(bitfieldExtract(pw, 24, 8)));
+                vec4 wv = unpack_i8x4(lo | (hi << 16u));
                 const float dd = float(blk.d);
                 uint xi = b * 8u + grp;
                 acc.x += dd * dot(wv, F32Vec4Ref(pc.hc_lo_ptr).v[xi]);

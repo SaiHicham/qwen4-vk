@@ -15,6 +15,7 @@
 #include "qwen4/tokenizer.hpp"
 #include "qwen4/vk_ctx.hpp"
 #include "qwen4/vk_model.hpp"
+#include "qwen4/vk_greedy.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -1048,11 +1049,17 @@ GenResult Generator::generate(const std::vector<int32_t>& prompt, int max_tokens
         const int cur_spec = spec_on ? std::min(spec_, rem - 1) : 0;
         if (cur_spec <= 0) {
             VkForwardTimings ft{};
-            model_.forward_token(next, true, &logits, &ft);
+            const bool is_greedy = (sp.temperature <= 0.0f) ||
+                                   (sp.top_k == 1 && sp.presence_penalty == 0.0f && sp.repetition_penalty == 1.0f);
             seq_tokens.push_back(next);
             ++gen_seen[next];
+            if (is_greedy) {
+                next = vk_forward_token_greedy(model_, next, &ft);
+            } else {
+                model_.forward_token(next, true, &logits, &ft);
+                next = sample_token(logits, sp, rng, &gen_seen);
+            }
             res.decode_ms += ft.total_ms;
-            next = sample_token(logits, sp, rng, &gen_seen);
             continue;
         }
 
@@ -1690,10 +1697,10 @@ KvCacheMode parse_kv_mode(const std::string& raw) {
 int main(int argc, char** argv) {
     try {
         std::string model_path =
-            "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\models\\Qwen4-35B-A3B-GSQ-RCO-GGUF\\"
+            "models/Qwen4-35B-A3B-GSQ-RCO-GGUF/"
             "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
         std::string ple_path =
-            "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\models\\ngram-qwen4\\ngram\\Qwen4-35B-A3B-ngram-Q8_0.gguf";
+            "models/ngram-qwen4/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf";
         std::vector<std::string> shards;
         std::string shader_dir = QWEN4_DEFAULT_SHADER_DIR;
         uint32_t max_seq = 32768;
@@ -1756,7 +1763,6 @@ int main(int argc, char** argv) {
                 vocab = load_draft_vocab_bin(draft_vocab_path, false);
             } else {
                 for (const char* cand : {
-                         "C:\\Users\\Khalid\\Documents\\Projects\\MOELocally\\strata-rx7600\\terminal\\data\\draft_vocab_en.bin",
                          "..\\strata-rx7600\\terminal\\data\\draft_vocab_en.bin",
                          "data\\draft_vocab_en.bin"}) {
                     vocab = load_draft_vocab_bin(cand, true);
