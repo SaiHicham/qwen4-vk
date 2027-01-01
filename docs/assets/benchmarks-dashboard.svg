@@ -1,0 +1,206 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="456" viewBox="0 0 960 456" role="img" aria-label="qwen4-vk verified benchmark dashboard on AMD Radeon RX 7600 8 GB">
+  <defs>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+      .bg { fill: #121716; }
+      .chrome { fill: #1b2220; }
+      .card { fill: #151c1a; stroke: #2f3b37; stroke-width: 1; }
+      .dim { fill: #7f918b; }
+      .fg { fill: #e6efec; }
+      .muted { fill: #a7b8b2; }
+      .green { fill: #2ed496; }
+      .green-dim { fill: #1f332c; }
+      .amber { fill: #e5b357; }
+      .amber-dim { fill: #332c1d; }
+      .divider { stroke: #26312d; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <!-- Outer window frame -->
+  <rect x="0.5" y="0.5" width="959" height="455" rx="8" class="bg" stroke="#2f3b37" stroke-width="1"/>
+  <path d="M1 8.5 Q1 1 8.5 1 H951.5 Q959 1 959 8.5 V34 H1 Z" class="chrome"/>
+  <line x1="1" y1="34" x2="959" y2="34" class="divider"/>
+
+  <!-- Window title -->
+  <circle cx="18" cy="17.5" r="4" fill="#3a4743"/>
+  <circle cx="32" cy="17.5" r="4" fill="#3a4743"/>
+  <circle cx="46" cy="17.5" r="4" fill="#3a4743"/>
+  <text x="480" y="21.5" text-anchor="middle" class="mono muted" font-size="12" font-weight="600">qwen4-vk · RX 7600 (gfx1102, 8 GB) · Vulkan 1.3 Wave32 · No ROCm</text>
+
+  <!-- Header bar -->
+  <text x="22" y="60" class="mono green" font-size="13" font-weight="700">QWEN4-VK</text>
+  <text x="102" y="60" class="mono fg" font-size="13">Overview</text>
+  <text x="186" y="60" class="mono muted" font-size="12">Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS + Q8_0 PLE</text>
+  <circle cx="776" cy="55.5" r="3.5" class="green"/>
+  <text x="786" y="60" class="mono green" font-size="12">0 validation errors</text>
+  <text x="938" y="60" text-anchor="end" class="mono green" font-size="12" font-weight="700">[PASS]</text>
+
+  <line x1="22" y1="74" x2="938" y2="74" class="divider"/>
+
+  <!-- Sub-header progress strip -->
+  <text x="22" y="96" class="mono green" font-size="12">Verified gates</text>
+  <text x="142" y="96" class="mono muted" font-size="12">Parity</text>
+  <text x="200" y="96" class="mono muted" font-size="12">Decode</text>
+  <text x="258" y="96" class="mono muted" font-size="12">Prefill</text>
+  <text x="320" y="96" class="mono green" font-size="12">[int4_asym_c64]</text>
+  <text x="442" y="96" class="mono muted" font-size="12">NIAH</text>
+  <text x="938" y="96" text-anchor="end" class="mono fg" font-size="12">NIAH 3/3 (32K / 64K / 128K) · 100%</text>
+
+  <!-- Full-width segmented green bar -->
+  <g transform="translate(22,106)">
+    <rect x="0" y="0" width="916" height="12" rx="1" class="green-dim"/>
+    <!-- 61 segments of 13px with 2px gap -->
+    <g class="green">
+      <rect x="0" y="0" width="13" height="12"/><rect x="15" y="0" width="13" height="12"/><rect x="30" y="0" width="13" height="12"/><rect x="45" y="0" width="13" height="12"/><rect x="60" y="0" width="13" height="12"/><rect x="75" y="0" width="13" height="12"/><rect x="90" y="0" width="13" height="12"/><rect x="105" y="0" width="13" height="12"/><rect x="120" y="0" width="13" height="12"/><rect x="135" y="0" width="13" height="12"/>
+      <rect x="150" y="0" width="13" height="12"/><rect x="165" y="0" width="13" height="12"/><rect x="180" y="0" width="13" height="12"/><rect x="195" y="0" width="13" height="12"/><rect x="210" y="0" width="13" height="12"/><rect x="225" y="0" width="13" height="12"/><rect x="240" y="0" width="13" height="12"/><rect x="255" y="0" width="13" height="12"/><rect x="270" y="0" width="13" height="12"/><rect x="285" y="0" width="13" height="12"/>
+      <rect x="300" y="0" width="13" height="12"/><rect x="315" y="0" width="13" height="12"/><rect x="330" y="0" width="13" height="12"/><rect x="345" y="0" width="13" height="12"/><rect x="360" y="0" width="13" height="12"/><rect x="375" y="0" width="13" height="12"/><rect x="390" y="0" width="13" height="12"/><rect x="405" y="0" width="13" height="12"/><rect x="420" y="0" width="13" height="12"/><rect x="435" y="0" width="13" height="12"/>
+      <rect x="450" y="0" width="13" height="12"/><rect x="465" y="0" width="13" height="12"/><rect x="480" y="0" width="13" height="12"/><rect x="495" y="0" width="13" height="12"/><rect x="510" y="0" width="13" height="12"/><rect x="525" y="0" width="13" height="12"/><rect x="540" y="0" width="13" height="12"/><rect x="555" y="0" width="13" height="12"/><rect x="570" y="0" width="13" height="12"/><rect x="585" y="0" width="13" height="12"/>
+      <rect x="600" y="0" width="13" height="12"/><rect x="615" y="0" width="13" height="12"/><rect x="630" y="0" width="13" height="12"/><rect x="645" y="0" width="13" height="12"/><rect x="660" y="0" width="13" height="12"/><rect x="675" y="0" width="13" height="12"/><rect x="690" y="0" width="13" height="12"/><rect x="705" y="0" width="13" height="12"/><rect x="720" y="0" width="13" height="12"/><rect x="735" y="0" width="13" height="12"/>
+      <rect x="750" y="0" width="13" height="12"/><rect x="765" y="0" width="13" height="12"/><rect x="780" y="0" width="13" height="12"/><rect x="795" y="0" width="13" height="12"/><rect x="810" y="0" width="13" height="12"/><rect x="825" y="0" width="13" height="12"/><rect x="840" y="0" width="13" height="12"/><rect x="855" y="0" width="13" height="12"/><rect x="870" y="0" width="13" height="12"/><rect x="885" y="0" width="13" height="12"/>
+      <rect x="900" y="0" width="16" height="12"/>
+    </g>
+  </g>
+
+  <!-- 4 KPI Cards (width=217, gap=16 -> 22, 255, 488, 721) -->
+  <!-- Card 1: Decode Prose -->
+  <g transform="translate(22,138)">
+    <rect x="0" y="0" width="217" height="104" rx="4" class="card"/>
+    <rect x="10" y="-7" width="102" height="14" class="bg"/>
+    <text x="15" y="4" class="mono muted" font-size="11">Decode (Prose)</text>
+    <text x="14" y="34" class="mono fg" font-size="22" font-weight="700">70.23 <tspan font-size="13" font-weight="400" class="muted">tok/s</tspan></text>
+    <text x="14" y="53" class="mono dim" font-size="11">spec=3 · draft_vocab_en</text>
+    <!-- Segmented bar (18/18 green scaled vs 70.23) -->
+    <g transform="translate(14,74)">
+      <rect x="0" y="0" width="189" height="14" class="green-dim"/>
+      <g class="green">
+        <rect x="0" y="0" width="9" height="14"/><rect x="11" y="0" width="9" height="14"/><rect x="22" y="0" width="9" height="14"/><rect x="33" y="0" width="9" height="14"/><rect x="44" y="0" width="9" height="14"/><rect x="55" y="0" width="9" height="14"/><rect x="66" y="0" width="9" height="14"/><rect x="77" y="0" width="9" height="14"/><rect x="88" y="0" width="9" height="14"/><rect x="99" y="0" width="9" height="14"/>
+        <rect x="110" y="0" width="9" height="14"/><rect x="121" y="0" width="9" height="14"/><rect x="132" y="0" width="9" height="14"/><rect x="143" y="0" width="9" height="14"/><rect x="154" y="0" width="9" height="14"/><rect x="165" y="0" width="9" height="14"/><rect x="176" y="0" width="13" height="14"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Card 2: Decode Coding -->
+  <g transform="translate(255,138)">
+    <rect x="0" y="0" width="217" height="104" rx="4" class="card"/>
+    <rect x="10" y="-7" width="108" height="14" class="bg"/>
+    <text x="15" y="4" class="mono muted" font-size="11">Decode (Coding)</text>
+    <text x="14" y="34" class="mono fg" font-size="22" font-weight="700">45.32 <tspan font-size="13" font-weight="400" class="muted">tok/s</tspan></text>
+    <text x="14" y="53" class="mono dim" font-size="11">spec=2 en · 40.38 (--spec 0)</text>
+    <!-- 11/17 green (~65% of 70.23) -->
+    <g transform="translate(14,74)">
+      <rect x="0" y="0" width="189" height="14" class="green-dim"/>
+      <g class="green">
+        <rect x="0" y="0" width="9" height="14"/><rect x="11" y="0" width="9" height="14"/><rect x="22" y="0" width="9" height="14"/><rect x="33" y="0" width="9" height="14"/><rect x="44" y="0" width="9" height="14"/><rect x="55" y="0" width="9" height="14"/><rect x="66" y="0" width="9" height="14"/><rect x="77" y="0" width="9" height="14"/><rect x="88" y="0" width="9" height="14"/><rect x="99" y="0" width="9" height="14"/>
+        <rect x="110" y="0" width="9" height="14"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Card 3: Prefill -->
+  <g transform="translate(488,138)">
+    <rect x="0" y="0" width="217" height="104" rx="4" class="card"/>
+    <rect x="10" y="-7" width="102" height="14" class="bg"/>
+    <text x="15" y="4" class="mono muted" font-size="11">Prefill (32K)</text>
+    <text x="14" y="34" class="mono fg" font-size="22" font-weight="700">939.73 <tspan font-size="13" font-weight="400" class="muted">tok/s</tspan></text>
+    <text x="14" y="53" class="mono dim" font-size="11">880.11 tok/s @ 128K (int4_c64)</text>
+    <!-- 3-step spark bar: 32K=940, 64K=931, 128K=880 -->
+    <g transform="translate(14,74)">
+      <rect x="0" y="0" width="189" height="14" class="green-dim"/>
+      <g class="green">
+        <rect x="0" y="0" width="9" height="14"/><rect x="11" y="0" width="9" height="14"/><rect x="22" y="0" width="9" height="14"/><rect x="33" y="0" width="9" height="14"/><rect x="44" y="0" width="9" height="14"/><rect x="55" y="0" width="9" height="14"/><rect x="66" y="0" width="9" height="14"/><rect x="77" y="0" width="9" height="14"/><rect x="88" y="0" width="9" height="14"/><rect x="99" y="0" width="9" height="14"/>
+        <rect x="110" y="0" width="9" height="14"/><rect x="121" y="0" width="9" height="14"/><rect x="132" y="0" width="9" height="14"/><rect x="143" y="0" width="9" height="14"/><rect x="154" y="0" width="9" height="14"/><rect x="165" y="0" width="9" height="14"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Card 4: Logit Parity (amber highlight) -->
+  <g transform="translate(721,138)">
+    <rect x="0" y="0" width="217" height="104" rx="4" class="card"/>
+    <rect x="10" y="-7" width="114" height="14" class="bg"/>
+    <text x="15" y="4" class="mono muted" font-size="11">Parity (int8-g8)</text>
+    <text x="14" y="34" class="mono fg" font-size="22" font-weight="700">3.34e-6</text>
+    <text x="14" y="53" class="mono dim" font-size="11">max |dlogit| · 10/10 Top-10</text>
+    <g transform="translate(14,74)">
+      <rect x="0" y="0" width="189" height="14" class="amber-dim"/>
+      <g class="amber">
+        <rect x="0" y="8" width="9" height="6"/><rect x="11" y="8" width="9" height="6"/><rect x="22" y="8" width="9" height="6"/><rect x="33" y="8" width="9" height="6"/><rect x="44" y="8" width="9" height="6"/><rect x="55" y="8" width="9" height="6"/><rect x="66" y="8" width="9" height="6"/><rect x="77" y="8" width="9" height="6"/><rect x="88" y="8" width="9" height="6"/><rect x="99" y="8" width="9" height="6"/>
+        <rect x="110" y="8" width="9" height="6"/><rect x="121" y="8" width="9" height="6"/><rect x="132" y="8" width="9" height="6"/><rect x="143" y="8" width="9" height="6"/><rect x="154" y="8" width="9" height="6"/><rect x="165" y="8" width="9" height="6"/><rect x="176" y="8" width="13" height="6"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Bottom Left: 128K int4_asym_c64 KV Cache Savings -->
+  <g transform="translate(22,268)">
+    <text x="0" y="12" class="mono green" font-size="12" font-weight="600">int4_asym_c64 KV Savings (128K, spec=0)</text>
+
+    <!-- Row 1: GPU-resident VRAM -->
+    <text x="0" y="38" class="mono fg" font-size="11.5">KV VRAM (OFFLOAD=0)</text>
+    <text x="415" y="38" text-anchor="end" class="mono muted" font-size="11.5">1,680 -&gt; <tspan class="green" font-weight="700">802.50 MiB</tspan> (-52.2%)</text>
+    <rect x="0" y="45" width="415" height="11" rx="1" fill="#2a3532"/>
+    <rect x="0" y="45" width="198" height="11" rx="1" class="green"/>
+
+    <!-- Row 2: Host RAM KV -->
+    <text x="0" y="82" class="mono fg" font-size="11.5">Host KV (OFFLOAD=1)</text>
+    <text x="415" y="82" text-anchor="end" class="mono muted" font-size="11.5">1,600 -&gt; <tspan class="green" font-weight="700">720.00 MiB</tspan> (-55.0%)</text>
+    <rect x="0" y="89" width="415" height="11" rx="1" fill="#2a3532"/>
+    <rect x="0" y="89" width="187" height="11" rx="1" class="green"/>
+
+    <!-- Row 3: GPU-resident Decode uplift -->
+    <text x="0" y="126" class="mono fg" font-size="11.5">Decode (OFFLOAD=0)</text>
+    <text x="415" y="126" text-anchor="end" class="mono muted" font-size="11.5">20.53 -&gt; <tspan class="green" font-weight="700">23.87 tok/s</tspan> (+16.3%)</text>
+    <rect x="0" y="133" width="415" height="11" rx="1" class="green-dim"/>
+    <rect x="0" y="133" width="357" height="11" rx="1" fill="#2f5246"/>
+    <rect x="0" y="133" width="415" height="11" rx="1" fill="none" stroke="#2ed496" stroke-width="0.75"/>
+  </g>
+
+  <!-- Vertical separator -->
+  <line x1="462" y1="274" x2="462" y2="412" class="divider"/>
+
+  <!-- Bottom Right: Recent Verified Runs table -->
+  <g transform="translate(486,268)">
+    <text x="0" y="12" class="mono green" font-size="12" font-weight="600">Verified runs (RX 7600 8 GB)</text>
+
+    <text x="0" y="38" class="mono dim" font-size="11">WORKLOAD</text>
+    <text x="148" y="38" class="mono dim" font-size="11">MODE</text>
+    <text x="248" y="38" class="mono dim" font-size="11">CTX</text>
+    <text x="380" y="38" text-anchor="end" class="mono dim" font-size="11">RESULT</text>
+    <text x="452" y="38" text-anchor="end" class="mono dim" font-size="11">GATE</text>
+
+    <line x1="0" y1="45" x2="452" y2="45" class="divider"/>
+
+    <text x="0" y="64" class="mono fg" font-size="11.5">Prose decode</text>
+    <text x="148" y="64" class="mono muted" font-size="11.5">spec=3 en</text>
+    <text x="248" y="64" class="mono muted" font-size="11.5">short</text>
+    <text x="380" y="64" text-anchor="end" class="mono fg" font-size="11.5">70.23 tok/s</text>
+    <text x="452" y="64" text-anchor="end" class="mono green" font-size="11.5">PASS</text>
+
+    <text x="0" y="84" class="mono fg" font-size="11.5">Coding decode</text>
+    <text x="148" y="84" class="mono muted" font-size="11.5">spec=2 en</text>
+    <text x="248" y="84" class="mono muted" font-size="11.5">warm</text>
+    <text x="380" y="84" text-anchor="end" class="mono fg" font-size="11.5">45.32 tok/s</text>
+    <text x="452" y="84" text-anchor="end" class="mono green" font-size="11.5">PASS</text>
+
+    <text x="0" y="104" class="mono fg" font-size="11.5">Coding decode</text>
+    <text x="148" y="104" class="mono muted" font-size="11.5">spec=0</text>
+    <text x="248" y="104" class="mono muted" font-size="11.5">warm</text>
+    <text x="380" y="104" text-anchor="end" class="mono fg" font-size="11.5">40.38 tok/s</text>
+    <text x="452" y="104" text-anchor="end" class="mono green" font-size="11.5">PASS</text>
+
+    <text x="0" y="124" class="mono fg" font-size="11.5">Prefill NIAH</text>
+    <text x="148" y="124" class="mono muted" font-size="11.5">int4_c64</text>
+    <text x="248" y="124" class="mono muted" font-size="11.5">32K</text>
+    <text x="380" y="124" text-anchor="end" class="mono fg" font-size="11.5">939.73 tok/s</text>
+    <text x="452" y="124" text-anchor="end" class="mono green" font-size="11.5">PASS</text>
+
+    <text x="0" y="144" class="mono fg" font-size="11.5">Prefill NIAH</text>
+    <text x="148" y="144" class="mono muted" font-size="11.5">int4_c64</text>
+    <text x="248" y="144" class="mono muted" font-size="11.5">128K</text>
+    <text x="380" y="144" text-anchor="end" class="mono fg" font-size="11.5">880.11 tok/s</text>
+    <text x="452" y="144" text-anchor="end" class="mono green" font-size="11.5">PASS</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="1" y1="426" x2="959" y2="426" class="divider"/>
+  <text x="22" y="444" class="mono dim" font-size="10.5">Sources: BENCHMARKS.md §7.8 · INT4_KV_REPORT.md · qwen4_vk_ref --validation --prompt "The"</text>
+  <text x="938" y="444" text-anchor="end" class="mono dim" font-size="10.5">79 expert slots/layer (--spec 0) · 5,590.62 MiB peak VRAM</text>
+</svg>
